@@ -107,6 +107,11 @@ SERVER_TABLE_KINDS = {
     "Skin.iff": "skin",
     "HairStyle.iff": "hair_style",
     "SetItem.iff": "set_item",
+    # Not a shop table: `Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17).
+    # It is shipped verbatim so the server reads the same prices the client's character screen
+    # shows; without it every upgrade is refused with "no enchant". Fifteen tables, under the
+    # server's sixteen-file manifest bound (`pangya_data::MAX_MANIFEST_FILES`).
+    "Enchant.iff": "enchant",
 }
 
 

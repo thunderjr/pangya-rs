@@ -97,7 +97,9 @@ manifest_version = 3
 [[files]]
 filename = "Character.iff"
 sha256 = "<digest>"
-kind = "character"      # character | club_set | ball | consumable | character_part | course | enchant
+kind = "character"      # character | club_set | ball | consumable | character_part | course |
+                        # caddie | caddie_item | mascot | card | furniture | skin | hair_style |
+                        # set_item | enchant
 count = 10
 binding = 0
 version = 13
@@ -107,6 +109,10 @@ record_size = 380
 `Item.iff` maps to `kind = "consumable"`, `Part.iff` to `kind = "character_part"` and
 `Enchant.iff` to `kind = "enchant"`. `character`, `club_set`, and `ball` are required; the rest
 are optional.
+
+`scripts/author-client-iff.py` (run by `scripts/publish-shop.sh` → `sync-client-shop.sh`)
+writes all fifteen of these tables, `Enchant.iff` included, from the authored `pangya_gb.iff`, so
+a shop publish ships upgrade prices without a hand-edited manifest.
 
 `Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17). Without it every
 upgrade is refused with SuperSS-Dev's "no enchant" status `0x05200504` — the client stays
