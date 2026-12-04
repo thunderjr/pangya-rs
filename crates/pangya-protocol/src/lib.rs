@@ -20,6 +20,7 @@ mod registry;
 mod social;
 mod us852_bootstrap;
 mod us852_match;
+mod us852_match_relay;
 mod us852_room;
 mod writer;
 
@@ -135,6 +136,11 @@ pub use us852_match::{
     RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
     RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailRateTable, RetailShotCommitRelay,
     RetailShotSync, RetailStanding, RetailTurnEnd, RetailTurnStart, RetailWeather,
+};
+pub use us852_match_relay::{
+    RETAIL_MAX_CLUB_INDEX, RetailAimRotateRequest, RetailClubChangeAnnounce,
+    RetailClubChangeRequest, RetailItemUseAnnounce, RetailItemUseRequest, RetailPauseAnnounce,
+    RetailPauseRequest, RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest,
 };
 pub use us852_room::{
     MAX_RETAIL_PURCHASE_ITEMS, MAX_RETAIL_ROOM_SETTING_CHANGES, MAX_ROOM_PLAYERS,
