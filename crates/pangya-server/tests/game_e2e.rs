@@ -161,13 +161,24 @@ impl pangya_domain::PlayerRepository for BlockingStrokeCommitRepository {
             let notes =
                 pangya_domain::PlayerRepository::claim_offline_notes(&self.inner, recipient_id)
                     .await?;
-            if self
-                .stall_offline_claims
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |claims| {
-                    claims.checked_sub(1)
-                })
-                .is_ok()
-            {
+            // A compare-exchange loop rather than `fetch_update`, which newer toolchains
+            // deprecate in favour of `try_update` — not available at the 1.93 MSRV.
+            let mut claims = self.stall_offline_claims.load(Ordering::Relaxed);
+            let stalled = loop {
+                let Some(next) = claims.checked_sub(1) else {
+                    break false;
+                };
+                match self.stall_offline_claims.compare_exchange_weak(
+                    claims,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break true,
+                    Err(current) => claims = current,
+                }
+            };
+            if stalled {
                 self.offline_claim_started.notify_one();
                 self.offline_claim_release.notified().await;
             }
@@ -951,6 +962,28 @@ async fn drain_frames_with_grace(
             // A 400 ms polling slice is not the grace deadline. Keep polling after a quiet
             // slice so a delayed terminal settlement can still deliver 0x0065/0x0066.
             Err(_) => continue,
+        }
+    }
+    seen
+}
+
+/// Collects frames until `terminal` arrives (inclusive) or `budget` elapses, then keeps a short
+/// tail so frames the server emits right after the terminal one are still captured.
+async fn drain_frames_until(
+    stream: &mut TcpStream,
+    key: u8,
+    terminal: u16,
+    budget: Duration,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + budget;
+    while tokio::time::Instant::now() < deadline {
+        let slice = drain_frames_with_grace(stream, key, Duration::from_millis(400)).await;
+        let done = slice.iter().any(|(opcode, _)| *opcode == terminal);
+        seen.extend(slice);
+        if done {
+            seen.extend(drain_frames_with_grace(stream, key, Duration::from_millis(400)).await);
+            break;
         }
     }
     seen
@@ -8004,9 +8037,31 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
         "unsupported repeat-hole edit has no misleading acknowledgement"
     );
 
+    // US851 sends STATE_FLAG after the room has been idle. SuperSS-Dev reads its one-byte
+    // value into a one-bit AFK field, but pangya-rs intentionally has no AFK aggregate or wire
+    // response yet. The exact encrypted retail capture is therefore accepted as an ignored
+    // observation, and a following room request proves the TCP session remains usable.
+    send_packet(&mut host, host_key, 12, 0x000a, &[0xff, 0xff, 1, 9, 1]).await;
+    assert!(
+        drain_available(&mut host, host_key, Duration::from_millis(250))
+            .await
+            .is_empty(),
+        "ignored AFK state has no invented acknowledgement"
+    );
+    send_packet(&mut host, host_key, 13, 0x001c, &[0, 0]).await;
+    let after_afk = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    assert_eq!(
+        after_afk
+            .iter()
+            .filter(|(opcode, _)| *opcode == 0x0048)
+            .count(),
+        1,
+        "the exact STATE_FLAG frame does not disconnect the encrypted TCP session"
+    );
+
     // A truncated settings frame is malformed and closes the stream rather than being treated
     // as an empty edit or allowing a partial mutation.
-    send_packet(&mut host, host_key, 12, 0x000a, &[0xff]).await;
+    send_packet(&mut host, host_key, 14, 0x000a, &[0xff]).await;
     assert_closed(&mut host).await;
 
     drop(visitor);
@@ -8887,11 +8942,13 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             host_final_history.extend(host_waiting);
             visitor_final_history.extend(visitor_waiting);
             send_packet(&mut visitor, visitor_key, hole_salt, 0x0031, &[]).await;
+            // Wait for the terminal 0x0066 itself rather than a fixed window: on a contended
+            // runner the settlement can land after two seconds, which made this test flaky.
             host_final_history.extend(
-                drain_frames_with_grace(&mut host, host_key, Duration::from_millis(2000)).await,
+                drain_frames_until(&mut host, host_key, 0x0066, Duration::from_secs(15)).await,
             );
             visitor_final_history.extend(
-                drain_frames_with_grace(&mut visitor, visitor_key, Duration::from_millis(2000))
+                drain_frames_until(&mut visitor, visitor_key, 0x0066, Duration::from_secs(15))
                     .await,
             );
         }

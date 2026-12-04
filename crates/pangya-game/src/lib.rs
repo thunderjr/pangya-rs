@@ -6305,7 +6305,7 @@ where
         bytes: usize,
     ) -> Result<(), GameRuntimeError> {
         let now = Instant::now();
-        let weight = u64::try_from(bytes).map_or(u64::MAX, |value| value);
+        let weight = u64::try_from(bytes).unwrap_or(u64::MAX);
         for (decision, class) in [
             (
                 self.global_packets.check((), now),
@@ -8602,6 +8602,14 @@ where
                         RetailRoomSettingChange::NaturalWind(enabled) => {
                             profile_update.natural_wind = enabled
                         }
+                        RetailRoomSettingChange::StateAfk(_is_afk) => {
+                            // SuperSS-Dev room.cpp:1450-1535 stores STATE_FLAG in its room
+                            // aggregate, but this service has no corresponding aggregate field
+                            // or authoritative response shape. Observe and ignore it rather than
+                            // disconnecting the retail client or claiming the state was applied.
+                            self.observer.unknown(GameUnknownObservation::Ignored);
+                            return Ok(state);
+                        }
                         RetailRoomSettingChange::Artifact(_artifact_id) => {
                             // PacketDoc carries the catalog id, but the checked gameplay
                             // references provide no authoritative effect or reward semantics.
@@ -10262,7 +10270,7 @@ impl LocalRateWindow {
         self.packets = self.packets.saturating_add(1);
         self.bytes = self
             .bytes
-            .saturating_add(u64::try_from(bytes).map_or(u64::MAX, |value| value));
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         self.packets <= packet_limit && self.bytes <= byte_limit
     }
 }
