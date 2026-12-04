@@ -507,8 +507,8 @@ impl Catalog {
             .opaque
             .get(start..start.checked_add(2 * CHARACTER_STAT_COUNT)?)?;
         let mut slots = [0_u16; CHARACTER_STAT_COUNT];
-        for (slot, pair) in slots.iter_mut().zip(bytes.chunks_exact(2)) {
-            *slot = u16::from_le_bytes([pair[0], pair[1]]);
+        for (index, slot) in slots.iter_mut().enumerate() {
+            *slot = u16::from_le_bytes([*bytes.get(2 * index)?, *bytes.get(2 * index + 1)?]);
         }
         Some(slots)
     }
