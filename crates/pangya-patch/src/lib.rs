@@ -952,7 +952,7 @@ fn decode_hex(value: &str, expected: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(expected);
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in value.as_bytes().as_chunks::<2>().0 {
         let digit = |b: u8| match b {
             b'0'..=b'9' => Some(b - b'0'),
             b'a'..=b'f' => Some(b - b'a' + 10),
@@ -968,15 +968,14 @@ fn decode_hex(value: &str, expected: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 fn xtea_stream(key: [u32; 4], data: &mut [u8], encrypt: bool) {
-    for part in data.chunks_exact_mut(8) {
-        let mut b = [0; 8];
-        b.copy_from_slice(part);
+    for part in data.as_chunks_mut::<8>().0 {
+        let mut b = *part;
         if encrypt {
             xtea_encrypt(key, &mut b)
         } else {
             xtea_decrypt(key, &mut b)
         }
-        part.copy_from_slice(&b)
+        *part = b;
     }
 }
 fn mix(v: u32, sum: u32, key: u32) -> u32 {
