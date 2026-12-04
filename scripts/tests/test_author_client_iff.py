@@ -132,11 +132,20 @@ class AuthorClientIffTests(unittest.TestCase):
 
             # A production run writes the server tables from this exact authored ZIP, never
             # from a separately edited copy.
+            # Server-only tables are written at their real client widths, narrower than any
+            # priced shop record, so the unpriced path is exercised as a real publish runs it.
+            server_only_widths = {"Enchant.iff": 16, "QuestItem.iff": 196, "QuestStuff.iff": 192}
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":
                     continue
                 with zipfile.ZipFile(destination, "a", zipfile.ZIP_DEFLATED) as archive:
-                    archive.writestr(required, table([(0x10000003, 1, 0x20)]))
+                    if required in server_only_widths:
+                        width = server_only_widths[required]
+                        archive.writestr(
+                            required, struct.pack("<HHI", 2, 0, 13) + bytes(2 * width)
+                        )
+                    else:
+                        archive.writestr(required, table([(0x10000003, 1, 0x20)]))
             server_dir = root / "server-iff"
             server_report = author.write_server_iff_directory(destination, server_dir)
             self.assertEqual((server_dir / "ClubSet.iff").read_bytes(), authored)
@@ -145,7 +154,12 @@ class AuthorClientIffTests(unittest.TestCase):
             # Stat upgrade prices ship with every publish (issue #17).
             self.assertIn('filename = "Enchant.iff"', (server_dir / "manifest.toml").read_text())
             self.assertIn('kind = "enchant"', (server_dir / "manifest.toml").read_text())
-            self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 16)
+            # Daily quest tables ship with every publish (issue #8).
+            for filename, kind in (("QuestItem.iff", "quest_item"), ("QuestStuff.iff", "quest_stuff")):
+                self.assertIn(f'filename = "{filename}"', (server_dir / "manifest.toml").read_text())
+                self.assertIn(f'kind = "{kind}"', (server_dir / "manifest.toml").read_text())
+            self.assertIn("record_size = 196", (server_dir / "manifest.toml").read_text())
+            self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 24)
 
             retail_pak = author.build_retail_pak(
                 "data/pangya_gb.iff", destination.read_bytes(), "us"

@@ -61,6 +61,7 @@ use pangya_domain::{
     StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
+use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
 use pangya_login::{
     CapacityRegistry, FixedWindowLimiter, KeyedCapacityGuard, KeyedCapacityRegistry, RateDecision,
     RegistryError, RegistryGuard, generate_handover, parse_handover,
@@ -86,20 +87,20 @@ use pangya_protocol::{
     RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
     RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
     RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCookieBalanceRequest,
-    RetailDailyQuestDelta, RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment,
-    RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate,
-    RetailEquipmentUpdated, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
-    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
-    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
-    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
-    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailLoginBonusClaimRequest,
-    RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant, RetailLoginBonusRequest,
-    RetailLoginBonusStatus, RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed,
-    RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer,
-    RetailMatchStart, RetailMessageServerList, RetailMessageServerListRequest,
-    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
-    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
+    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
+    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailFinishHole,
+    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
+    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant,
+    RetailLoginBonusRequest, RetailLoginBonusStatus, RetailMascotMessageResult,
+    RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo,
+    RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
+    RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
+    RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
+    RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
     RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
     RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
     RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerStartHole,
@@ -152,6 +153,11 @@ use pangya_protocol::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
     RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
+};
+use pangya_protocol::{
+    RetailAcceptedQuest, RetailQuestAccept, RetailQuestAccepted, RetailQuestAction,
+    RetailQuestDismiss, RetailQuestIds, RetailQuestIdsResult, RetailQuestObjective,
+    RetailQuestStatus, RetailQuestSubmit, RetailStatusChange, RetailStatusUpdate,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
@@ -1922,6 +1928,11 @@ where
         let mut lounge_actions = LocalRateWindow::new(self.config.limits.rate_window);
         let mut lounge_enters = LocalRateWindow::new(self.config.limits.rate_window);
         let mut user_info_requests = LocalRateWindow::new(self.config.limits.rate_window);
+        let mut quest_requests = LocalRateWindow::new(self.config.limits.rate_window);
+        // The client learns its quest instances from the achievement list a reference server
+        // sends at login (`0x021E`), which this server does not send yet; the first `0x0151` of a
+        // connection announces them instead.
+        let mut quests_announced = false;
         let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
         let mut mail_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
@@ -2790,8 +2801,34 @@ where
                             } else if self.config.retail_bootstrap
                                 && matches!(
                                     frame.opcode,
+                                    RetailDailyQuestRequest::OPCODE
+                                        | <RetailQuestAccept as DecodePacket>::OPCODE
+                                        | <RetailQuestSubmit as DecodePacket>::OPCODE
+                                        | <RetailQuestDismiss as DecodePacket>::OPCODE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if !quest_requests.admit_count(self.config.limits.chat_messages_per_window) {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                if let Err(error) = self
+                                    .handle_retail_daily_quest(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                        &mut quests_announced,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
                                     RetailShopJoin::OPCODE
-                                        | RetailDailyQuestRequest::OPCODE
                                         | RetailMyRoomEnter::OPCODE
                                         | RetailMyRoomInventoryRequest::OPCODE
                                         | <RetailMascotMessageUpdate as DecodePacket>::OPCODE
@@ -7813,22 +7850,6 @@ where
         let account_id = u32::try_from(identity.account_id.get()).unwrap_or(0);
         match opcode {
             RetailShopJoin::OPCODE => self.send(framed, &RetailShopJoined).await,
-            RetailDailyQuestRequest::OPCODE => {
-                decode_packet_payload::<RetailDailyQuestRequest>(
-                    payload,
-                    profile,
-                    ServiceKind::Game,
-                )
-                .map_err(|_| GameRuntimeError::Protocol)?;
-                let server_time = SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |duration| {
-                        u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
-                    });
-                self.send(framed, &RetailDailyQuestDelta { server_time })
-                    .await?;
-                self.send(framed, &RetailDailyQuestState).await
-            }
             RetailLockerInventoryRequest::OPCODE => {
                 self.send(framed, &RetailLockerInventoryResponse).await
             }
@@ -9391,6 +9412,363 @@ where
     }
 
     /// Refuses a purchase without changing anything, reporting the untouched balances.
+    /// Answers the daily quest panel: `0x0151` status, `0x0152` accept, `0x0153` reward claim and
+    /// `0x0154` dismiss, each with SuperSS-Dev's `0x0216` change list and its own result.
+    ///
+    /// A malformed or refused request gets its reference refusal; nothing here disconnects.
+    async fn handle_retail_daily_quest(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        opcode: u16,
+        payload: &[u8],
+        quests_announced: &mut bool,
+    ) -> Result<(), GameRuntimeError> {
+        let profile = &CompatibilityProfile::US_852;
+        let now = self.unix_now();
+        let Some(action) = RetailQuestAction::from_request_opcode(opcode) else {
+            // 0x0151 carries no body (PacketDoc `client/0151.ksy`); extra bytes are ignored
+            // rather than closing the panel's connection.
+            if !payload.is_empty() {
+                tracing::debug!(
+                    payload_bytes = payload.len(),
+                    "daily quest request has a body"
+                );
+            }
+            let server_day = Self::retail_server_day(self.clock.now());
+            let refresh = self
+                .repository
+                .refresh_daily_quests(account_id, server_day, self.daily_quest_candidate())
+                .await
+                .map_err(|_| GameRuntimeError::Snapshot)?;
+            let mut changes = Vec::new();
+            // SuperSS-Dev announces the quests a refresh adds as one-step achievement entries
+            // (`mgr_daily_quest.cpp:86-98`). Without a login achievement list the first panel
+            // open of a connection announces every current quest the same way.
+            let announce_all = !*quests_announced;
+            for quest in &refresh.quests {
+                if !(announce_all || refresh.added.contains(&quest.id)) {
+                    continue;
+                }
+                changes.push(RetailStatusChange {
+                    type_id: quest.quest_type_id,
+                    id: quest_wire_id(quest.id),
+                    before: 0,
+                    after: 1,
+                    delta: 1,
+                });
+                if announce_all {
+                    for counter in &quest.counters {
+                        changes.push(counter_change(counter, 0, counter.value));
+                    }
+                }
+            }
+            *quests_announced = true;
+            self.send(
+                framed,
+                &RetailStatusUpdate {
+                    status_date_unix_time: now,
+                    changes,
+                },
+            )
+            .await?;
+            return self
+                .send(
+                    framed,
+                    &RetailQuestStatus {
+                        refreshed_at: unix_seconds(refresh.refreshed_at),
+                        accepted_at: refresh.accepted_at.map_or(0, unix_seconds),
+                        lineup: refresh.lineup,
+                        removed: refresh.removed.into_iter().map(quest_wire_id).collect(),
+                    },
+                )
+                .await;
+        };
+        let ids = match RetailQuestIds::decode_body(
+            &mut pangya_protocol::PacketReader::new(
+                payload,
+                pangya_protocol::Direction::ClientToServer,
+                ServiceKind::Game,
+                Some(opcode),
+            ),
+            profile,
+        ) {
+            Ok(request) => request.ids.into_iter().map(i64::from).collect::<Vec<_>>(),
+            Err(_) => {
+                tracing::debug!(
+                    opcode,
+                    payload_bytes = payload.len(),
+                    "daily quest request refused"
+                );
+                return self.refuse_daily_quest(framed, action).await;
+            }
+        };
+        match action {
+            RetailQuestAction::Accept => {
+                let Ok(accepted) = self
+                    .repository
+                    .accept_daily_quests(account_id, ids, self.daily_quest_objectives())
+                    .await
+                else {
+                    return self.refuse_daily_quest(framed, action).await;
+                };
+                // SuperSS-Dev announces each new counter at zero before `0x0226`
+                // (`mgr_daily_quest.cpp:233-256`).
+                let changes = accepted
+                    .iter()
+                    .flat_map(|quest| &quest.counters)
+                    .map(|counter| counter_change(counter, 0, 0))
+                    .collect();
+                self.send(
+                    framed,
+                    &RetailStatusUpdate {
+                        status_date_unix_time: now,
+                        changes,
+                    },
+                )
+                .await?;
+                let quests = accepted
+                    .iter()
+                    .map(|quest| RetailAcceptedQuest {
+                        type_id: quest.quest_type_id,
+                        id: quest_wire_id(quest.id),
+                        objectives: quest
+                            .counters
+                            .iter()
+                            .map(|counter| RetailQuestObjective {
+                                objective_type_id: counter.objective_type_id,
+                                counter_type_id: counter.counter_type_id,
+                                counter_id: quest_wire_id(counter.id),
+                                cleared_at: 0,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                self.send(framed, &RetailQuestAccepted::Accepted(quests))
+                    .await
+            }
+            RetailQuestAction::Dismiss => {
+                let Ok(removed) = self.repository.dismiss_daily_quests(account_id, ids).await
+                else {
+                    return self.refuse_daily_quest(framed, action).await;
+                };
+                // Counters go to zero, then `0x0228` lists the dismissed quests
+                // (`mgr_daily_quest.cpp:155-180`).
+                let changes = removed
+                    .iter()
+                    .flat_map(|quest| &quest.counters)
+                    .map(|counter| counter_change(counter, counter.value, 0))
+                    .collect();
+                self.send(
+                    framed,
+                    &RetailStatusUpdate {
+                        status_date_unix_time: now,
+                        changes,
+                    },
+                )
+                .await?;
+                self.send_quest_ids_result(
+                    framed,
+                    RetailQuestIdsResult {
+                        action,
+                        status: 0,
+                        ids: removed
+                            .iter()
+                            .map(|quest| quest_wire_id(quest.id))
+                            .collect(),
+                    },
+                )
+                .await
+            }
+            RetailQuestAction::Submit => {
+                let outcome = self
+                    .repository
+                    .submit_daily_quests(account_id, ids, self.daily_quest_rewards())
+                    .await;
+                let Ok(QuestSubmitOutcome::Rewarded { quests, granted }) = outcome else {
+                    tracing::debug!(?outcome, "daily quest reward refused");
+                    return self.refuse_daily_quest(framed, action).await;
+                };
+                // Granted items, then the removed quests' counters, then `0x0227`
+                // (`mgr_daily_quest.cpp:300-391`).
+                let mut changes: Vec<RetailStatusChange> = granted
+                    .iter()
+                    .map(
+                        |&(inventory_id, type_id, before, after)| RetailStatusChange {
+                            type_id,
+                            id: quest_wire_id(inventory_id),
+                            before,
+                            after,
+                            delta: i32::try_from(after.saturating_sub(before)).unwrap_or(i32::MAX),
+                        },
+                    )
+                    .collect();
+                changes.extend(
+                    quests
+                        .iter()
+                        .flat_map(|quest| &quest.counters)
+                        .map(|counter| counter_change(counter, counter.value, 0)),
+                );
+                self.send(
+                    framed,
+                    &RetailStatusUpdate {
+                        status_date_unix_time: now,
+                        changes,
+                    },
+                )
+                .await?;
+                self.send_quest_ids_result(
+                    framed,
+                    RetailQuestIdsResult {
+                        action,
+                        status: 0,
+                        ids: quests.iter().map(|quest| quest_wire_id(quest.id)).collect(),
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn refuse_daily_quest(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        action: RetailQuestAction,
+    ) -> Result<(), GameRuntimeError> {
+        match action {
+            RetailQuestAction::Accept => self.send(framed, &RetailQuestAccepted::Refused).await,
+            RetailQuestAction::Submit => {
+                self.send_quest_ids_result(
+                    framed,
+                    RetailQuestIdsResult {
+                        action,
+                        status: RetailQuestIdsResult::SUBMIT_FAILED,
+                        ids: Vec::new(),
+                    },
+                )
+                .await
+            }
+            RetailQuestAction::Dismiss => {
+                self.send_quest_ids_result(
+                    framed,
+                    RetailQuestIdsResult {
+                        action,
+                        status: RetailQuestIdsResult::DISMISS_FAILED,
+                        ids: Vec::new(),
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn send_quest_ids_result(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        result: RetailQuestIdsResult,
+    ) -> Result<(), GameRuntimeError> {
+        let mut writer = PacketWriter::default();
+        result
+            .encode_body(&mut writer, &CompatibilityProfile::US_852)
+            .map_err(|_| GameRuntimeError::Protocol)?;
+        self.send_raw(framed, result.opcode(), writer.into_inner())
+            .await
+    }
+
+    fn unix_now(&self) -> u32 {
+        unix_seconds(self.clock.now())
+    }
+
+    /// Draws today's lineup candidate: one easy, one medium and one hard quest, as SuperSS-Dev
+    /// does (`mgr_daily_quest.cpp:649-689`). The U.S. 851 table has no hard (`type 3`) quests,
+    /// where SuperSS-Dev would divide by an empty pool; the hard slot then draws a second,
+    /// different medium quest. Only the first writer of a day stores its candidate.
+    fn daily_quest_candidate(&self) -> Vec<u32> {
+        let quests = self.catalog.daily_quests();
+        let pool = |difficulty: u32| -> Vec<u32> {
+            quests
+                .iter()
+                .filter(|quest| match difficulty {
+                    1 => !matches!(quest.difficulty, 2 | 3),
+                    other => quest.difficulty == other,
+                })
+                .map(|quest| quest.type_id.get())
+                .collect()
+        };
+        let pick = |pool: &[u32], exclude: &[u32]| -> Option<u32> {
+            let open: Vec<u32> = pool
+                .iter()
+                .copied()
+                .filter(|id| !exclude.contains(id))
+                .collect();
+            let index = usize::try_from(OsRng.next_u32()).ok()? % open.len().max(1);
+            open.get(index).copied()
+        };
+        let mut lineup = Vec::new();
+        for difficulty in 1..=3 {
+            let mut chosen = pick(&pool(difficulty), &lineup);
+            if chosen.is_none() && difficulty == 3 {
+                chosen = pick(&pool(2), &lineup);
+            }
+            if let Some(id) = chosen {
+                lineup.push(id);
+            }
+        }
+        lineup
+    }
+
+    /// Objectives of every offerable quest: per objective, `QuestStuff.iff`'s first counter and
+    /// target, the one SuperSS-Dev creates (`mgr_daily_quest.cpp:592-593`). A quest with an
+    /// objective the catalog cannot resolve is left out, so accepting it changes nothing.
+    fn daily_quest_objectives(&self) -> BTreeMap<u32, Vec<QuestObjective>> {
+        self.catalog
+            .daily_quests()
+            .into_iter()
+            .filter_map(|quest| {
+                let objectives = quest
+                    .objectives
+                    .iter()
+                    .map(|stuff| {
+                        let (counter_type_id, target) =
+                            self.catalog.quest_stuff(*stuff)?.first().copied()?;
+                        (target > 0).then_some(QuestObjective {
+                            objective_type_id: stuff.get(),
+                            counter_type_id,
+                            target,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((quest.type_id.get(), objectives))
+            })
+            .collect()
+    }
+
+    /// Rewards of every offerable quest whose bundle is made only of stackable `Item.iff`
+    /// consumables. Other rewards (balls, cards, parts, furniture) are not grantable through
+    /// this path yet, so such a quest is left out and its claim is refused unchanged.
+    fn daily_quest_rewards(&self) -> BTreeMap<u32, Vec<QuestRewardGrant>> {
+        self.catalog
+            .daily_quests()
+            .into_iter()
+            .filter_map(|quest| {
+                let bundle = self.catalog.quest_stuff(quest.reward?)?;
+                let grants = bundle
+                    .into_iter()
+                    .map(|(type_id, quantity)| {
+                        let definition = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
+                        (definition.kind == ItemKind::Consumable && quantity > 0).then_some(
+                            QuestRewardGrant {
+                                definition,
+                                quantity,
+                            },
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((quest.type_id.get(), grants))
+            })
+            .collect()
+    }
+
     async fn refuse_retail_purchase(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -11135,6 +11513,30 @@ fn inventory_removal_operation_id(
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// Narrows a durable quest or counter id to the client's four-byte id field.
+fn quest_wire_id(id: i64) -> u32 {
+    // The schema bounds both id columns to the positive `i32` range.
+    u32::try_from(id).unwrap_or(0)
+}
+
+fn counter_change(counter: &QuestCounter, before: u32, after: u32) -> RetailStatusChange {
+    let delta = i64::from(after) - i64::from(before);
+    RetailStatusChange {
+        type_id: counter.counter_type_id,
+        id: quest_wire_id(counter.id),
+        before,
+        after,
+        delta: i32::try_from(delta).unwrap_or(0),
+    }
+}
+
+fn unix_seconds(time: SystemTime) -> u32 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
+        })
 }
 
 /// Derives a stable economy operation key for one retail purchase line.

@@ -109,9 +109,13 @@ SERVER_TABLE_KINDS = {
     "SetItem.iff": "set_item",
     # Not a shop table: `Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17).
     # It is shipped verbatim so the server reads the same prices the client's character screen
-    # shows; without it every upgrade is refused with "no enchant". Fifteen tables, under the
-    # server's sixteen-file manifest bound (`pangya_data::MAX_MANIFEST_FILES`).
+    # shows; without it every upgrade is refused with "no enchant".
     "Enchant.iff": "enchant",
+    # Not shop tables either: daily quest definitions and their objectives/reward bundles
+    # (client 0x0151-0x0154, issue #8). Shipped verbatim; without them the daily lineup is empty.
+    # Seventeen tables, under the server's 24-file manifest bound.
+    "QuestItem.iff": "quest_item",
+    "QuestStuff.iff": "quest_stuff",
 }
 
 

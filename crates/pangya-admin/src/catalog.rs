@@ -185,6 +185,8 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "hair_style" => Ok(CatalogKind::HairStyle),
         "set_item" => Ok(CatalogKind::SetItem),
         "enchant" => Ok(CatalogKind::Enchant),
+        "quest_item" => Ok(CatalogKind::QuestItem),
+        "quest_stuff" => Ok(CatalogKind::QuestStuff),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -206,6 +208,8 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::HairStyle => "hair_style",
         CatalogKind::SetItem => "set_item",
         CatalogKind::Enchant => "enchant",
+        CatalogKind::QuestItem => "quest_item",
+        CatalogKind::QuestStuff => "quest_stuff",
     }
 }
 
@@ -239,6 +243,10 @@ mod tests {
             "skin",
             "hair_style",
             "set_item",
+            // Server-only tables: stat upgrade prices (#17) and daily quests (#8).
+            "enchant",
+            "quest_item",
+            "quest_stuff",
         ] {
             let kind = parse_kind(name).expect("known kind");
             assert_eq!(kind_text(kind), name);
@@ -246,7 +254,7 @@ mod tests {
         // Still-unparsed client tables. `addon_part` is the pointed one: it is excluded on
         // purpose because its type-id tags collide with Character and CharacterPart, so it must
         // not become accepted by someone widening this list mechanically.
-        for name in ["addon_part", "club", "achievement", "quest_item", ""] {
+        for name in ["addon_part", "club", "achievement", "counter_item", ""] {
             assert_eq!(
                 parse_kind(name),
                 Err(AdminError::BadRequest("invalid_kind")),

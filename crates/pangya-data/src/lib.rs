@@ -112,6 +112,46 @@ pub const CLIENT_PART_STAT_SLOTS_OFFSET: usize = 0x1c6;
 /// first power row prices 2,100 Pang, the base K4T hardcodes for power
 /// (`Py_Game/Client/Inventory/Data/PlayerCharacterData.cs:104`).
 pub const CLIENT_ENCHANT_PANG_OFFSET: usize = 0x08;
+/// Byte offset of a real client `QuestItem.iff` record's difficulty (`type`).
+///
+/// SuperSS-Dev's `IFF::QuestItem` (`Projeto IOCP/TYPE/data_iff.h:225-243`) follows the shared base
+/// with `ulUnknown`, `type`, then `quest { qntd, _typeid[] }`, then the reward. The U.S. 851
+/// table's 196-byte records carry exactly that order after a 152-byte base: zero at `0x98`, a
+/// difficulty of 1 or 2 at `0x9c`, a quantity of 1 at `0xa0`, and `QuestStuff.iff` type ids
+/// (`0x748…`) from `0xa4`. The U.S. record has room for five objective ids, not SuperSS-Dev's
+/// ten, and names its reward as one `QuestStuff.iff` bundle row (`0x740…`) at `0xb8`.
+pub const CLIENT_QUEST_TYPE_OFFSET: usize = 0x9c;
+/// Byte offset of a `QuestItem.iff` record's objective count.
+pub const CLIENT_QUEST_OBJECTIVE_COUNT_OFFSET: usize = 0xa0;
+/// Byte offset of a `QuestItem.iff` record's objective (`QuestStuff.iff`) type ids.
+pub const CLIENT_QUEST_OBJECTIVES_OFFSET: usize = 0xa4;
+/// Objective slots in a U.S. `QuestItem.iff` record.
+pub const CLIENT_QUEST_OBJECTIVE_SLOTS: usize = 5;
+/// Byte offset of a `QuestItem.iff` record's reward bundle (`QuestStuff.iff`) type id.
+pub const CLIENT_QUEST_REWARD_OFFSET: usize = 0xb8;
+/// Byte offset of a `QuestStuff.iff` record's `counter_item._typeid[5]`.
+///
+/// SuperSS-Dev `IFF::QuestStuff` (`data_iff.h:206-222`) is the base then
+/// `counter_item { _typeid[5], qntd[5] }`. The U.S. 851 table's 192-byte records end there: an
+/// objective row names `CounterItem.iff` ids (`0x6c4…`) and targets, a reward bundle row names
+/// the granted items and quantities in the same two arrays.
+pub const CLIENT_QUEST_STUFF_ENTRIES_OFFSET: usize = 0x98;
+/// Entry slots in a `QuestStuff.iff` record.
+pub const CLIENT_QUEST_STUFF_SLOTS: usize = 5;
+
+/// One daily quest definition read from `QuestItem.iff`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuestDefinition {
+    /// Quest catalog id.
+    pub type_id: ItemTypeId,
+    /// Difficulty, `1` easy and `2` medium in the U.S. table (SuperSS-Dev also knows `3` hard).
+    pub difficulty: u32,
+    /// Objective (`QuestStuff.iff`) catalog ids, in record order.
+    pub objectives: Vec<ItemTypeId>,
+    /// Reward bundle (`QuestStuff.iff`) catalog id, if any.
+    pub reward: Option<ItemTypeId>,
+}
+
 /// `iff::ENCHANT`, the item group whose type ids key `Enchant.iff` rows.
 const ENCHANT_ITEM_GROUP: u32 = 0x0d;
 /// Hard catalog stack bound independent of operator input.
@@ -121,7 +161,7 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Maximum bytes read from one synthetic IFF file.
 pub const MAX_IFF_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum manifest entries.
-pub const MAX_MANIFEST_FILES: usize = 16;
+pub const MAX_MANIFEST_FILES: usize = 24;
 /// Maximum synthetic record size.
 pub const MAX_RECORD_SIZE: usize = 64 * 1024;
 /// Synthetic IFF header byte length: `count:u16`, `binding:u16`, `version:u32`.
@@ -171,6 +211,10 @@ pub enum CatalogKind {
     /// stat and the level being upgraded from. Optional; without it every stat upgrade is
     /// refused because no price can be read.
     Enchant,
+    /// Daily quest definitions (`QuestItem.iff`). Not an item family; optional.
+    QuestItem,
+    /// Quest objectives and reward bundles (`QuestStuff.iff`). Not an item family; optional.
+    QuestStuff,
 }
 
 /// One versioned manifest entry.
@@ -529,6 +573,71 @@ impl Catalog {
         Some(u64::from_le_bytes(bytes))
     }
 
+    /// Reads one quest definition from `QuestItem.iff`.
+    #[must_use]
+    pub fn quest(&self, type_id: ItemTypeId) -> Option<QuestDefinition> {
+        let record = self.record(CatalogKind::QuestItem, type_id)?;
+        let word = |offset: usize| -> Option<u32> {
+            let start = offset.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+            let bytes: [u8; 4] = record.opaque.get(start..start + 4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(bytes))
+        };
+        let count = usize::try_from(word(CLIENT_QUEST_OBJECTIVE_COUNT_OFFSET)?).ok()?;
+        let mut objectives = Vec::new();
+        for slot in 0..count.min(CLIENT_QUEST_OBJECTIVE_SLOTS) {
+            let id = word(CLIENT_QUEST_OBJECTIVES_OFFSET + 4 * slot)?;
+            if id != 0 {
+                objectives.push(ItemTypeId::new(id));
+            }
+        }
+        let reward = word(CLIENT_QUEST_REWARD_OFFSET)?;
+        Some(QuestDefinition {
+            type_id,
+            difficulty: word(CLIENT_QUEST_TYPE_OFFSET)?,
+            objectives,
+            reward: (reward != 0).then(|| ItemTypeId::new(reward)),
+        })
+    }
+
+    /// Every daily quest the server may offer, in catalog order.
+    ///
+    /// SuperSS-Dev offers rows whose type id's third byte is below `0x40`
+    /// (`Game Server/UTIL/mgr_daily_quest.cpp:659`): `0x784…` rows are the "complete N daily
+    /// quests" meta quests, not daily quests.
+    #[must_use]
+    pub fn daily_quests(&self) -> Vec<QuestDefinition> {
+        self.0
+            .records
+            .get(&CatalogKind::QuestItem)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .filter(|type_id| ((*type_id & 0x00ff_ffff) >> 16) < 0x40)
+            .filter_map(|type_id| self.quest(ItemTypeId::new(*type_id)))
+            .filter(|quest| !quest.objectives.is_empty())
+            .collect()
+    }
+
+    /// Reads the non-empty `(catalog id, quantity)` entries of one `QuestStuff.iff` row: the
+    /// counter and target of an objective, or the items of a reward bundle.
+    #[must_use]
+    pub fn quest_stuff(&self, type_id: ItemTypeId) -> Option<Vec<(u32, u32)>> {
+        let record = self.record(CatalogKind::QuestStuff, type_id)?;
+        let start = CLIENT_QUEST_STUFF_ENTRIES_OFFSET.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+        let word = |offset: usize| -> Option<u32> {
+            let bytes: [u8; 4] = record.opaque.get(offset..offset + 4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(bytes))
+        };
+        let mut entries = Vec::new();
+        for slot in 0..CLIENT_QUEST_STUFF_SLOTS {
+            let id = word(start + 4 * slot)?;
+            let quantity = word(start + 4 * (CLIENT_QUEST_STUFF_SLOTS + slot))?;
+            if id != 0 {
+                entries.push((id, quantity));
+            }
+        }
+        Some(entries)
+    }
+
     /// Checks a generated character-part compatibility edge.
     #[must_use]
     pub fn part_is_compatible(
@@ -794,7 +903,11 @@ fn client_definition(
     record: &[u8],
 ) -> Result<Option<ItemDefinition>, CatalogError> {
     let item_kind = match kind {
-        CatalogKind::Character | CatalogKind::Course | CatalogKind::Enchant => return Ok(None),
+        CatalogKind::Character
+        | CatalogKind::Course
+        | CatalogKind::Enchant
+        | CatalogKind::QuestItem
+        | CatalogKind::QuestStuff => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -907,7 +1020,9 @@ impl CatalogKind {
     #[must_use]
     pub const fn authorable_client_table(self) -> Option<&'static str> {
         match self {
-            Self::Character | Self::Course | Self::Enchant => None,
+            Self::Character | Self::Course | Self::Enchant | Self::QuestItem | Self::QuestStuff => {
+                None
+            }
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -949,6 +1064,10 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         // `iff::ENCHANT` (`0x0d`) shifted into the top six bits, as SuperSS-Dev builds the key
         // (`Game Server/GAME/channel.cpp:7343`); every row of the U.S. 851 table carries it.
         CatalogKind::Enchant => &[0x34],
+        // `iff::QUEST_ITEM` (`0x1e`) and `iff::QUEST_STUFF` (`0x1d`) shifted into the top six
+        // bits; measured across every row of the U.S. 851 tables.
+        CatalogKind::QuestItem => &[0x78],
+        CatalogKind::QuestStuff => &[0x74],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -1069,7 +1188,9 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::Skin
         | CatalogKind::HairStyle
         | CatalogKind::SetItem
-        | CatalogKind::Enchant => return Err(CatalogError::Manifest),
+        | CatalogKind::Enchant
+        | CatalogKind::QuestItem
+        | CatalogKind::QuestStuff => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -1132,7 +1253,9 @@ fn parse_v2_definition(
         | CatalogKind::Skin
         | CatalogKind::HairStyle
         | CatalogKind::SetItem
-        | CatalogKind::Enchant => return Err(CatalogError::Manifest),
+        | CatalogKind::Enchant
+        | CatalogKind::QuestItem
+        | CatalogKind::QuestStuff => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -1344,6 +1467,8 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::HairStyle => 13,
         CatalogKind::SetItem => 14,
         CatalogKind::Enchant => 15,
+        CatalogKind::QuestItem => 16,
+        CatalogKind::QuestStuff => 17,
     }
 }
 

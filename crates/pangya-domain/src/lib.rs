@@ -4379,6 +4379,104 @@ pub struct OfflineNoteCommit {
     pub accepted: bool,
 }
 
+/// Most quest ids one daily-quest request may name. The lineup is three quests; the bound leaves
+/// room for carried-over accepted quests without letting a client send an unbounded list.
+pub const MAX_QUEST_REQUEST_IDS: usize = 16;
+
+/// One progress counter of an accepted quest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuestCounter {
+    /// Per-player counter id.
+    pub id: i64,
+    /// Objective (`QuestStuff.iff`) catalog id.
+    pub objective_type_id: u32,
+    /// Counter (`CounterItem.iff`) catalog id.
+    pub counter_type_id: u32,
+    /// Progress so far.
+    pub value: u32,
+    /// Progress that completes the objective.
+    pub target: u32,
+}
+
+/// One objective to create when a quest is accepted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuestObjective {
+    /// Objective (`QuestStuff.iff`) catalog id.
+    pub objective_type_id: u32,
+    /// Counter (`CounterItem.iff`) catalog id.
+    pub counter_type_id: u32,
+    /// Progress that completes the objective.
+    pub target: u32,
+}
+
+/// One of a player's quest instances.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlayerQuest {
+    /// Per-player quest id the client echoes back.
+    pub id: i64,
+    /// Quest (`QuestItem.iff`) catalog id.
+    pub quest_type_id: u32,
+    /// Whether the player accepted it.
+    pub accepted: bool,
+    /// Progress counters; empty until accepted.
+    pub counters: Vec<QuestCounter>,
+}
+
+impl PlayerQuest {
+    /// Whether every objective reached its target.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.accepted
+            && !self.counters.is_empty()
+            && self
+                .counters
+                .iter()
+                .all(|counter| counter.value >= counter.target)
+    }
+}
+
+/// A player's daily quest state after a refresh.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DailyQuestRefresh {
+    /// Today's lineup of quest catalog ids.
+    pub lineup: Vec<u32>,
+    /// When the player last received a lineup.
+    pub refreshed_at: SystemTime,
+    /// When the player last accepted a quest.
+    pub accepted_at: Option<SystemTime>,
+    /// Every current quest instance.
+    pub quests: Vec<PlayerQuest>,
+    /// Quest ids this refresh created.
+    pub added: Vec<i64>,
+    /// Quest ids this refresh removed (offered but never accepted).
+    pub removed: Vec<i64>,
+}
+
+/// One consumable granted by a quest reward.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuestRewardGrant {
+    /// Catalog definition of the granted consumable.
+    pub definition: ItemDefinition,
+    /// Units granted.
+    pub quantity: u32,
+}
+
+/// Result of a quest reward claim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuestSubmitOutcome {
+    /// The quests were removed and every reward granted, in one transaction.
+    Rewarded {
+        /// Removed quests, as they were.
+        quests: Vec<PlayerQuest>,
+        /// `(inventory id, catalog id, quantity before, quantity after)` per granted stack.
+        granted: Vec<(i64, u32, u32, u32)>,
+    },
+    /// A named quest is not owned, not accepted, or not complete; nothing changed.
+    Incomplete,
+    /// A reward would overflow its stack; nothing changed.
+    RewardRefused,
+}
+
 /// Configured one-item login bonus reward and its catalog-resolved inventory semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoginBonusReward {
@@ -4663,6 +4761,57 @@ pub trait PlayerRepository: Send + Sync {
         _server_day: i64,
     ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
         Box::pin(std::future::ready(Ok(false)))
+    }
+
+    /// Writes today's lineup if no writer has yet (`candidate` is used only then), removes the
+    /// player's offered-but-unaccepted quests from earlier days, offers today's lineup once, and
+    /// returns the resulting state.
+    fn refresh_daily_quests(
+        &self,
+        _account_id: AccountId,
+        _server_day: i64,
+        _candidate: Vec<u32>,
+    ) -> RepositoryFuture<'_, Result<DailyQuestRefresh, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Accepts the named offered quests, creating one counter per objective. `objectives`
+    /// resolves a quest catalog id to its objectives; a quest it cannot resolve is skipped.
+    fn accept_daily_quests(
+        &self,
+        _account_id: AccountId,
+        _quest_ids: Vec<i64>,
+        _objectives: BTreeMap<u32, Vec<QuestObjective>>,
+    ) -> RepositoryFuture<'_, Result<Vec<PlayerQuest>, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Removes the named quests and their counters, returning them as they were.
+    fn dismiss_daily_quests(
+        &self,
+        _account_id: AccountId,
+        _quest_ids: Vec<i64>,
+    ) -> RepositoryFuture<'_, Result<Vec<PlayerQuest>, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Removes the named complete quests and grants their rewards in one transaction.
+    /// `rewards` resolves a quest catalog id to its granted consumables.
+    fn submit_daily_quests(
+        &self,
+        _account_id: AccountId,
+        _quest_ids: Vec<i64>,
+        _rewards: BTreeMap<u32, Vec<QuestRewardGrant>>,
+    ) -> RepositoryFuture<'_, Result<QuestSubmitOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Unsupported,
+        ))))
     }
 
     /// Atomically records one account/day claim and grants its catalog-resolved reward.

@@ -5778,3 +5778,241 @@ async fn expired_rental_parts_are_unequipped_but_kept(pool: PgPool) {
         "the expired rental stays owned"
     );
 }
+
+fn quest_objectives() -> std::collections::BTreeMap<u32, Vec<pangya_domain::QuestObjective>> {
+    [0x7800_0004_u32, 0x7800_0005, 0x7800_0006]
+        .into_iter()
+        .map(|quest| {
+            (
+                quest,
+                vec![pangya_domain::QuestObjective {
+                    objective_type_id: 0x7480_0001,
+                    counter_type_id: 0x6c40_000a,
+                    target: 3,
+                }],
+            )
+        })
+        .collect()
+}
+
+/// Issue #8: the first refresh of a day stores one shared lineup and offers it; a second
+/// refresh the same day changes nothing; the next day replaces unaccepted offers and keeps
+/// accepted quests.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn daily_quest_lineup_is_shared_offered_once_and_rotated(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_operator_account(account("QuestOne", Some("QuestOne")))
+        .await
+        .expect("account");
+    let second = repository
+        .create_operator_account(account("QuestTwo", Some("QuestTwo")))
+        .await
+        .expect("account");
+    let lineup = vec![0x7800_0004, 0x7800_0005, 0x7800_0006];
+    let day = repository
+        .refresh_daily_quests(first.account.id, 100, lineup.clone())
+        .await
+        .expect("first refresh");
+    assert_eq!(day.lineup, lineup);
+    assert_eq!(day.added.len(), 3);
+    assert!(day.removed.is_empty());
+    assert!(day.quests.iter().all(|quest| !quest.accepted));
+
+    // Another player's different candidate does not replace the stored lineup.
+    let other = repository
+        .refresh_daily_quests(second.account.id, 100, vec![0x7800_0010])
+        .await
+        .expect("second player");
+    assert_eq!(other.lineup, lineup);
+
+    let again = repository
+        .refresh_daily_quests(first.account.id, 100, vec![0x7800_0010])
+        .await
+        .expect("same day");
+    assert!(again.added.is_empty() && again.removed.is_empty());
+    assert_eq!(again.quests, day.quests);
+
+    let accepted = repository
+        .accept_daily_quests(first.account.id, vec![day.added[0]], quest_objectives())
+        .await
+        .expect("accept");
+    assert_eq!(accepted.len(), 1);
+
+    let next = repository
+        .refresh_daily_quests(first.account.id, 101, vec![0x7800_0007])
+        .await
+        .expect("next day");
+    assert_eq!(next.lineup, vec![0x7800_0007]);
+    assert_eq!(next.removed, vec![day.added[1], day.added[2]]);
+    assert_eq!(next.added.len(), 1);
+    assert!(
+        next.quests
+            .iter()
+            .any(|quest| quest.id == day.added[0] && quest.accepted)
+    );
+    assert!(next.accepted_at.is_some());
+}
+
+/// Issue #8: accepting creates one counter per objective once; dismissing removes the quest and
+/// its counters; a stranger's id changes nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn daily_quest_accept_and_dismiss(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("QuestAccept", Some("QuestAccept")))
+        .await
+        .expect("account");
+    let stranger = repository
+        .create_operator_account(account("QuestStranger", Some("QuestStranger")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let day = repository
+        .refresh_daily_quests(account_id, 5, vec![0x7800_0004, 0x7800_0005])
+        .await
+        .expect("refresh");
+    let foreign = repository
+        .refresh_daily_quests(stranger.account.id, 5, Vec::new())
+        .await
+        .expect("stranger refresh");
+    let accepted = repository
+        .accept_daily_quests(
+            account_id,
+            vec![day.added[0], foreign.added[0]],
+            quest_objectives(),
+        )
+        .await
+        .expect("accept");
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].counters.len(), 1);
+    assert_eq!(accepted[0].counters[0].target, 3);
+    let repeat = repository
+        .accept_daily_quests(account_id, vec![day.added[0]], quest_objectives())
+        .await
+        .expect("repeat accept");
+    assert!(repeat.is_empty(), "an accepted quest is not accepted twice");
+    let counters: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM player_quest_counters WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("counters");
+    assert_eq!(counters, 1);
+
+    let dismissed = repository
+        .dismiss_daily_quests(account_id, vec![day.added[0], day.added[1]])
+        .await
+        .expect("dismiss");
+    assert_eq!(dismissed.len(), 2);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("quests");
+    assert_eq!(remaining, 0);
+    let counters: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM player_quest_counters WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("counters");
+    assert_eq!(counters, 0);
+    let stranger_quests: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
+            .bind(stranger.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("stranger");
+    assert_eq!(
+        stranger_quests, 2,
+        "the stranger keeps both of its own offers"
+    );
+}
+
+/// Issue #8: a reward is paid only for a complete accepted quest, atomically with removing it,
+/// and an overflowing reward refuses everything.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn daily_quest_reward_requires_completion_and_is_atomic(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("QuestReward", Some("QuestReward")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let day = repository
+        .refresh_daily_quests(account_id, 9, vec![0x7800_0004])
+        .await
+        .expect("refresh");
+    let quest = day.added[0];
+    let reward =
+        |quantity: u32| -> std::collections::BTreeMap<u32, Vec<pangya_domain::QuestRewardGrant>> {
+            [(
+                0x7800_0004_u32,
+                vec![pangya_domain::QuestRewardGrant {
+                    definition: login_bonus_reward().definition,
+                    quantity,
+                }],
+            )]
+            .into_iter()
+            .collect()
+        };
+    assert_eq!(
+        repository
+            .submit_daily_quests(account_id, vec![quest], reward(2))
+            .await
+            .expect("offered"),
+        pangya_domain::QuestSubmitOutcome::Incomplete
+    );
+    repository
+        .accept_daily_quests(account_id, vec![quest], quest_objectives())
+        .await
+        .expect("accept");
+    assert_eq!(
+        repository
+            .submit_daily_quests(account_id, vec![quest], reward(2))
+            .await
+            .expect("not complete"),
+        pangya_domain::QuestSubmitOutcome::Incomplete
+    );
+    sqlx::query("UPDATE player_quest_counters SET value = target WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("complete");
+    assert_eq!(
+        repository
+            .submit_daily_quests(account_id, vec![quest], reward(101))
+            .await
+            .expect("overflow"),
+        pangya_domain::QuestSubmitOutcome::RewardRefused
+    );
+    let outcome = repository
+        .submit_daily_quests(account_id, vec![quest], reward(2))
+        .await
+        .expect("reward");
+    let pangya_domain::QuestSubmitOutcome::Rewarded { quests, granted } = outcome else {
+        panic!("expected a reward, got {outcome:?}");
+    };
+    assert_eq!(quests.len(), 1);
+    assert_eq!(granted.len(), 1);
+    assert_eq!(
+        (granted[0].1, granted[0].2, granted[0].3),
+        (0x1a00_0001, 0, 2)
+    );
+    let quantity: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(granted[0].0)
+        .fetch_one(&pool)
+        .await
+        .expect("granted stack");
+    assert_eq!(quantity, 2);
+    assert_eq!(
+        repository
+            .submit_daily_quests(account_id, vec![quest], reward(2))
+            .await
+            .expect("again"),
+        pangya_domain::QuestSubmitOutcome::Incomplete,
+        "a claimed quest is gone, so it cannot pay twice"
+    );
+}

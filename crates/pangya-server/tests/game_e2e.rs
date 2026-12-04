@@ -6596,7 +6596,12 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(&delta[4..], &[0; 4]);
     let (state_opcode, state) = receive_packet(&mut stream, key).await;
     assert_eq!(state_opcode, 0x0225);
-    assert_eq!(state, vec![0; 20]);
+    // Status 0, the durable refresh time, no acceptance yet, and an empty lineup: this catalog
+    // ships no QuestItem.iff.
+    assert_eq!(state.len(), 20);
+    assert_eq!(&state[0..4], &[0; 4]);
+    assert_ne!(&state[4..8], &[0; 4]);
+    assert_eq!(&state[8..], &[0; 12]);
 
     let rendered = metrics.render();
     for action in ["disconnected", "ignored", "captured", "strike_limit"] {
@@ -10616,6 +10621,285 @@ async fn game_retail_inventory_lifecycle_answers_every_button_without_disconnect
     assert_eq!(inventory_row_quantity(&pool, stack).await, None);
     send_packet(&mut stream, key, 13, 0x00d8, &0x1a00_0001_u32.to_le_bytes()).await;
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0181);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// A client-schema catalog with three daily quests (difficulties 1, 2, 2, as in the U.S. table),
+/// each with one objective counting to three, and a reward of two `0x1a000001` consumables.
+fn daily_quest_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-quests-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let word = |record: &mut Vec<u8>, offset: usize, value: u32| {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        16,
+        &[record(0x1000_0000, 16)],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut consumable = record(0x1a00_0001, 208);
+    word(&mut consumable, pangya_data::CLIENT_PRICE_OFFSET, 100);
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    let quests: Vec<Vec<u8>> = [
+        (0x7800_0004_u32, 1_u32, 0x7480_0001_u32),
+        (0x7800_0005, 2, 0x7480_0002),
+        (0x7800_0006, 2, 0x7480_0003),
+    ]
+    .into_iter()
+    .map(|(type_id, difficulty, objective)| {
+        let mut quest = record(type_id, 196);
+        word(
+            &mut quest,
+            pangya_data::CLIENT_QUEST_TYPE_OFFSET,
+            difficulty,
+        );
+        word(
+            &mut quest,
+            pangya_data::CLIENT_QUEST_OBJECTIVE_COUNT_OFFSET,
+            1,
+        );
+        word(
+            &mut quest,
+            pangya_data::CLIENT_QUEST_OBJECTIVES_OFFSET,
+            objective,
+        );
+        word(
+            &mut quest,
+            pangya_data::CLIENT_QUEST_REWARD_OFFSET,
+            0x7400_0006,
+        );
+        quest
+    })
+    .collect();
+    manifest += &stat_client_table(&base, "quest_item.bin", "quest_item", 196, &quests);
+    let stuff = |type_id: u32, entry: u32, quantity: u32| {
+        let mut row = record(type_id, 192);
+        word(
+            &mut row,
+            pangya_data::CLIENT_QUEST_STUFF_ENTRIES_OFFSET,
+            entry,
+        );
+        word(
+            &mut row,
+            pangya_data::CLIENT_QUEST_STUFF_ENTRIES_OFFSET + 20,
+            quantity,
+        );
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "quest_stuff.bin",
+        "quest_stuff",
+        192,
+        &[
+            stuff(0x7400_0006, 0x1a00_0001, 2),
+            stuff(0x7480_0001, 0x6c40_000a, 3),
+            stuff(0x7480_0002, 0x6c40_000a, 3),
+            stuff(0x7480_0003, 0x6c40_000a, 3),
+        ],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("quest catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+fn quest_ids_body(ids: &[u32]) -> Vec<u8> {
+    let mut body = u32::try_from(ids.len())
+        .expect("count")
+        .to_le_bytes()
+        .to_vec();
+    for id in ids {
+        body.extend_from_slice(&id.to_le_bytes());
+    }
+    body
+}
+
+fn le_u32_at(body: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(body[offset..offset + 4].try_into().expect("u32"))
+}
+
+/// Issue #8 over the real encrypted transport: the panel's four requests get the reference
+/// replies on one connection, the lineup is durable, accept creates counters, a completed quest
+/// pays its consumable reward once, dismiss removes quests, and malformed or refused requests
+/// get their refusals without closing anything.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool) {
+    let account = create_account(&pool, "RetailQuest", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            daily_quest_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("quest service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailQuest").await;
+
+    // Status: three one-step quest announcements, then the lineup.
+    send_packet(&mut stream, key, 3, 0x0151, &[]).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(le_u32_at(&update, 4), 3);
+    assert_eq!(update.len(), 8 + 3 * 50);
+    let ids: Vec<u32> = (0..3)
+        .map(|index| le_u32_at(&update, 8 + index * 50 + 5))
+        .collect();
+    let (opcode, status) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0225);
+    assert_eq!(le_u32_at(&status, 0), 0);
+    assert_eq!(le_u32_at(&status, 12), 3);
+    let mut lineup: Vec<u32> = (0..3)
+        .map(|index| le_u32_at(&status, 16 + index * 4))
+        .collect();
+    lineup.sort_unstable();
+    assert_eq!(lineup, vec![0x7800_0004, 0x7800_0005, 0x7800_0006]);
+    assert_eq!(
+        le_u32_at(&status, 28),
+        0,
+        "nothing removed on the first lineup"
+    );
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("stored quests");
+    assert_eq!(stored, 3);
+
+    // Opening the panel again the same day announces nothing new.
+    send_packet(&mut stream, key, 4, 0x0151, &[]).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, update.len()), (0x0216, 8));
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0225);
+
+    // Accept the first quest: its counter at zero, then the 0x0226 entry.
+    send_packet(&mut stream, key, 5, 0x0152, &quest_ids_body(&ids[..1])).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(le_u32_at(&update, 4), 1);
+    assert_eq!(le_u32_at(&update, 9), 0x6c40_000a);
+    let counter_id = le_u32_at(&update, 13);
+    let (opcode, accepted) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0226);
+    assert_eq!(accepted.len(), 8 + 33);
+    assert_eq!((le_u32_at(&accepted, 0), le_u32_at(&accepted, 4)), (0, 1));
+    assert_eq!(le_u32_at(&accepted, 13), ids[0]);
+    assert_eq!(le_u32_at(&accepted, 17), 3);
+    assert_eq!(le_u32_at(&accepted, 29), 0x6c40_000a);
+    assert_eq!(le_u32_at(&accepted, 33), counter_id);
+
+    // Claiming before the counter is complete is refused and changes nothing.
+    send_packet(&mut stream, key, 6, 0x0153, &quest_ids_body(&ids[..1])).await;
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, le_u32_at(&refused, 0), le_u32_at(&refused, 4)),
+        (0x0227, 500_050, 0)
+    );
+
+    // Complete it (progress hooks are not wired yet), then claim: reward then 0x0227.
+    sqlx::query("UPDATE player_quest_counters SET value = target WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("complete");
+    send_packet(&mut stream, key, 7, 0x0153, &quest_ids_body(&ids[..1])).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        le_u32_at(&update, 4),
+        2,
+        "the granted stack and the removed counter"
+    );
+    assert_eq!(le_u32_at(&update, 9), 0x1a00_0001);
+    assert_eq!((le_u32_at(&update, 21), le_u32_at(&update, 25)), (0, 2));
+    let (opcode, claimed) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0227);
+    assert_eq!(
+        claimed,
+        [0_u32, 1, ids[0]]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    let reward: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = 436207617",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("reward stack");
+    assert_eq!(reward, 2);
+
+    // Dismiss the other two; a zero-count accept and a short dismiss get their refusals.
+    send_packet(&mut stream, key, 8, 0x0154, &quest_ids_body(&ids[1..])).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, update.len()), (0x0216, 8));
+    let (opcode, dismissed) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0228);
+    assert_eq!((le_u32_at(&dismissed, 0), le_u32_at(&dismissed, 4)), (0, 2));
+    send_packet(&mut stream, key, 9, 0x0152, &0_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0226, vec![1, 0, 0, 0, 0, 0, 0, 0])
+    );
+    send_packet(&mut stream, key, 10, 0x0154, &[1, 0, 0]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0228, vec![1, 0, 0, 0, 0, 0, 0, 0])
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("remaining quests");
+    assert_eq!(remaining, 0);
+
+    // The connection still serves the panel.
+    send_packet(&mut stream, key, 11, 0x0151, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0225);
 
     drop(stream);
     shutdown.cancel();
