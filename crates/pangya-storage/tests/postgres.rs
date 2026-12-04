@@ -6079,3 +6079,105 @@ async fn daily_quest_reward_requires_completion_and_is_atomic(pool: PgPool) {
         "a claimed quest is gone, so it cannot pay twice"
     );
 }
+
+/// Match statistics: each match adds once per player, sums accumulate, the longest distances
+/// keep their maximum, a replay changes nothing, and a player with none reads as zero.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn match_statistics_accumulate_once_per_match(pool: PgPool) {
+    use pangya_domain::{MatchId, MatchStatisticsDelta, PlayerStatistics};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("StatKeeper", Some("StatKeeper")))
+        .await
+        .expect("account");
+    let other = repository
+        .create_operator_account(account("StatOther", Some("StatOther")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    assert_eq!(
+        repository
+            .load_player_statistics(account_id)
+            .await
+            .expect("empty"),
+        PlayerStatistics::default()
+    );
+    let first_match = MatchId::new(uuid::Uuid::new_v4());
+    let first = MatchStatisticsDelta {
+        strokes: 30,
+        putts: 12,
+        holes: 9,
+        hole_in_ones: 1,
+        games_played: 1,
+        score: -3,
+        best_drive: 251.5,
+        best_long_putt: 9.0,
+        best_chip_in: f32::NAN,
+        ..MatchStatisticsDelta::default()
+    };
+    let recorded = repository
+        .record_match_statistics(account_id, first_match, first)
+        .await
+        .expect("first");
+    assert!(!recorded.replayed);
+    assert_eq!(recorded.totals.strokes, 30);
+    assert_eq!(recorded.totals.score, -3);
+    assert_eq!(
+        recorded.totals.best_chip_in, 0.0,
+        "a non-number is stored as zero"
+    );
+
+    let replay = repository
+        .record_match_statistics(account_id, first_match, first)
+        .await
+        .expect("replay");
+    assert!(replay.replayed);
+    assert_eq!(replay.totals, recorded.totals);
+
+    let second = MatchStatisticsDelta {
+        strokes: 20,
+        putts: 8,
+        holes: 9,
+        games_played: 1,
+        games_quit: 1,
+        score: 2,
+        best_drive: 240.0,
+        best_long_putt: 15.25,
+        ..MatchStatisticsDelta::default()
+    };
+    let totals = repository
+        .record_match_statistics(account_id, MatchId::new(uuid::Uuid::new_v4()), second)
+        .await
+        .expect("second")
+        .totals;
+    assert_eq!(
+        (
+            totals.strokes,
+            totals.putts,
+            totals.holes,
+            totals.games_played
+        ),
+        (50, 20, 18, 2)
+    );
+    assert_eq!(
+        (totals.games_quit, totals.hole_in_ones, totals.score),
+        (1, 1, -1)
+    );
+    assert_eq!(totals.best_drive, 251.5, "the longer drive is kept");
+    assert_eq!(totals.best_long_putt, 15.25);
+    assert_eq!(
+        repository
+            .load_player_statistics(account_id)
+            .await
+            .expect("load"),
+        totals
+    );
+
+    // The same match counts separately for the other participant.
+    let theirs = repository
+        .record_match_statistics(other.account.id, first_match, second)
+        .await
+        .expect("other player");
+    assert!(!theirs.replayed);
+    assert_eq!(theirs.totals.strokes, 20);
+}
