@@ -8475,6 +8475,250 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
 /// This supersedes the pin that the retail start built a `BeginSoloMatch` for whoever pressed
 /// Start. What it asserts instead is the property that pin existed to expose: **both** accounts
 /// are participants and both are paid once for the completed full card.
+/// Issue #1: during a two-player stroke match, each player's aim, power shot, club change,
+/// item use and pause reach both participants, in the order they were sent, over encrypted TCP.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
+        .expect("one-hole course");
+    let owner = create_account(&pool, "RelayHost", 1, 0x1000_0000).await;
+    let guest = create_account(&pool, "RelayGuest", 1, 0x1000_0000).await;
+    // Two of consumable 0x1a000001 owned, one of them equipped: one use this match.
+    let consumable: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 0x1a000001, 'e2e.relay.item', 2, 'consumable') RETURNING id",
+    )
+    .bind(owner.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("consumable");
+    sqlx::query(
+        "INSERT INTO player_equipment_slots (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'consumable', 0, $2, 0x1a000001)",
+    )
+    .bind(owner.account.id.get())
+    .bind(consumable)
+    .execute(&pool)
+    .await
+    .expect("equip consumable");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 400,
+                    outbound_room_event_capacity: 256,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: Some(StrokeRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    turn_timeout: Duration::from_secs(60),
+                    game_timeout: Duration::from_secs(300),
+                    commit_timeout: Duration::from_secs(10),
+                    max_strokes: 30,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 120,
+                }),
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail relay service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut host, host_key, host_id) =
+        connect_retail_social_client(&pool, address, owner.account.id, "RelayHost").await;
+    let (mut guest_stream, guest_key, guest_id) =
+        connect_retail_social_client(&pool, address, guest.account.id, "RelayGuest").await;
+
+    let mut create = pangya_protocol::PacketWriter::default();
+    create.u8(0);
+    create.u32_le(30_000);
+    create.u32_le(600_000);
+    create.u8(2);
+    create.u8(0);
+    create.u8(1);
+    create.u8(0);
+    create.bytes(&[0; 5]);
+    create.pstring(b"Relay", 64).expect("room name");
+    create.pstring(b"", 64).expect("room password");
+    send_packet(&mut host, host_key, 3, 0x0008, &create.into_inner()).await;
+    let (opcode, joined) = receive_packet(&mut host, host_key).await;
+    assert_eq!(
+        (opcode, u16::from_le_bytes([joined[0], joined[1]])),
+        (0x0049, 0)
+    );
+    let room_number =
+        u16::from_le_bytes([joined[2 + 64 + 5 + 17 + 3], joined[2 + 64 + 5 + 17 + 4]]);
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    let mut join = pangya_protocol::PacketWriter::default();
+    join.u16_le(room_number);
+    join.pstring(b"", 64).expect("join password");
+    send_packet(&mut guest_stream, guest_key, 3, 0x0009, &join.into_inner()).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(600)).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    send_packet(&mut guest_stream, guest_key, 4, 0x000d, &[0]).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(600)).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    send_packet(&mut host, host_key, 4, 0x000e, &0_u32.to_le_bytes()).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(1200)).await;
+    send_packet(&mut host, host_key, 5, 0x0011, &[]).await;
+    send_packet(&mut guest_stream, guest_key, 5, 0x0011, &[]).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(1200)).await;
+
+    let announce = |id: u32, tail: &[u8]| {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(tail);
+        body
+    };
+
+    // Aim, a meter press, power shot and club change from the host; the guest changes club.
+    // PacketDoc client 0013/0014/0015/0016 bodies; announcements 0056/0058/0059.
+    send_packet(&mut host, host_key, 6, 0x0013, &1.5_f32.to_le_bytes()).await;
+    let mut meter = vec![1];
+    meter.extend_from_slice(&140.0_f32.to_le_bytes());
+    send_packet(&mut host, host_key, 7, 0x0014, &meter).await;
+    send_packet(&mut host, host_key, 8, 0x0015, &[1]).await;
+    send_packet(&mut host, host_key, 9, 0x0016, &[0x0d]).await;
+    let expected = vec![
+        (0x0056, announce(host_id, &1.5_f32.to_le_bytes())),
+        (0x0058, announce(host_id, &[1])),
+        (0x0059, announce(host_id, &[0x0d])),
+    ];
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames, expected,
+            "{who} sees every host action once, in order"
+        );
+    }
+    send_packet(&mut guest_stream, guest_key, 6, 0x0016, &[0x03]).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x0059, announce(guest_id, &[0x03]))],
+            "{who} sees the guest's club change"
+        );
+    }
+
+    // Item use: owned and equipped once, so the first use is debited and announced to both and
+    // the second is refused in silence.
+    send_packet(
+        &mut host,
+        host_key,
+        10,
+        0x0017,
+        &0x1a00_0001_u32.to_le_bytes(),
+    )
+    .await;
+    let host_item = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let guest_item = drain_frames(&mut guest_stream, guest_key, Duration::from_millis(900)).await;
+    assert_eq!(host_item, guest_item, "both see the same announcement");
+    assert_eq!(host_item.len(), 1);
+    let (opcode, body) = &host_item[0];
+    assert_eq!(*opcode, 0x005a);
+    assert_eq!(body.len(), 12);
+    assert_eq!(&body[..4], &0x1a00_0001_u32.to_le_bytes());
+    assert_eq!(&body[8..], &host_id.to_le_bytes());
+    let remaining: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(consumable)
+        .fetch_one(&pool)
+        .await
+        .expect("debited consumable");
+    assert_eq!(remaining, 1, "the use is debited durably");
+    send_packet(
+        &mut host,
+        host_key,
+        11,
+        0x0017,
+        &0x1a00_0001_u32.to_le_bytes(),
+    )
+    .await;
+    assert!(
+        drain_frames(&mut guest_stream, guest_key, Duration::from_millis(600))
+            .await
+            .is_empty(),
+        "a second use beyond the equipped count is not announced"
+    );
+    let _ = drain_frames(&mut host, host_key, Duration::from_millis(200)).await;
+
+    // Pause, a refused second pause, and the guest's resume. hsreina/SuperSS 0030 -> 008b.
+    send_packet(&mut host, host_key, 12, 0x0030, &[1]).await;
+    send_packet(&mut host, host_key, 13, 0x0030, &[1]).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x008b, announce(host_id, &[1]))],
+            "{who} sees one pause; the second, while paused, is refused"
+        );
+    }
+    send_packet(&mut guest_stream, guest_key, 7, 0x0030, &[0]).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x008b, announce(guest_id, &[0]))],
+            "{who} sees the guest resume the match"
+        );
+    }
+
+    // A body outside its documented enum is dropped unrelayed, and the session survives it.
+    send_packet(&mut guest_stream, guest_key, 8, 0x0015, &[3]).await;
+    send_packet(&mut guest_stream, guest_key, 9, 0x0016, &[0x0e, 0]).await;
+    send_packet(
+        &mut guest_stream,
+        guest_key,
+        10,
+        0x0013,
+        &1.0_f32.to_le_bytes(),
+    )
+    .await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x0056, announce(guest_id, &1.0_f32.to_le_bytes()))],
+            "{who} sees only the well-formed action"
+        );
+    }
+
+    drop(guest_stream);
+    drop(host);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     let catalog = economy_catalog();
@@ -8966,7 +9210,9 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         ready.contains(&0x0090),
         "the client is told it may take its first shot: {ready:04x?}"
     );
-    for opcode in [0x0013_u16, 0x0015, 0x0016, 0x001a, 0x0022] {
+    // Aim, power, club, item and pause are relayed (issue #1, covered by
+    // `game_retail_match_actions_reach_every_participant_in_order`); these two remain consumed.
+    for opcode in [0x001a_u16, 0x0022] {
         salt = salt.wrapping_add(1);
         send_packet(&mut host, host_key, salt, opcode, &[0; 4]).await;
         let noise = drain_available(&mut host, host_key, Duration::from_millis(300)).await;

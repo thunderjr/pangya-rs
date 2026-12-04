@@ -80,14 +80,35 @@ pub enum RetailMatchRelay {
     Shot(Vec<u8>),
     /// Post-shot ball state, echoed to the participants.
     Sync(Vec<u8>),
+    /// Validated aim rotation (`0x0013` → `0x0056`), as `f32` bits.
+    Aim(u32),
+    /// Validated power-shot level (`0x0015` → `0x0058`).
+    Power(u8),
+    /// Validated club index (`0x0016` → `0x0059`).
+    Club(u8),
+    /// An owned, equipped, already-debited consumable (`0x0017` → `0x005a`).
+    ItemUse {
+        /// Consumable type id.
+        item_type_id: u32,
+        /// Per-use seed carried in the announcement's middle word.
+        seed: u32,
+    },
+    /// Pause (`true`) or resume (`false`) (`0x0030` → `0x008b`). The actor freezes the match
+    /// clocks and only relays a transition it accepted.
+    Pause(bool),
 }
 
 impl RetailMatchRelay {
-    /// The relayed bytes.
+    /// The relayed client bytes; empty for decoded actions.
     #[must_use]
     pub fn body(&self) -> &[u8] {
         match self {
             Self::Shot(body) | Self::Sync(body) => body,
+            Self::Aim(_)
+            | Self::Power(_)
+            | Self::Club(_)
+            | Self::ItemUse { .. }
+            | Self::Pause(_) => &[],
         }
     }
 
@@ -676,10 +697,46 @@ struct DeadlineScheduler {
     stroke_loading: Option<Instant>,
     stroke_turn: Option<(Instant, u64)>,
     stroke_game: Option<(Instant, u64)>,
+    /// When a participant paused the stroke match; its turn and game clocks are frozen while set.
+    stroke_paused_at: Option<Instant>,
+    /// Pauses accepted in the current stroke match.
+    stroke_pauses: u8,
 }
 
+/// Pauses one stroke match accepts. SuperSS refuses a fourth (`m_count_pause++ >= 3`,
+/// `Game Server/GAME/versus_base.cpp:3105`).
+const MAX_STROKE_PAUSES: u8 = 3;
+
 impl DeadlineScheduler {
+    /// Freezes the stroke clocks. Refused when already paused or out of pauses, as SuperSS
+    /// refuses a pause whose timer is not running (`versus_base.cpp:3098-3106`).
+    fn pause_stroke(&mut self, now: Instant) -> bool {
+        if self.stroke_paused_at.is_some() || self.stroke_pauses >= MAX_STROKE_PAUSES {
+            return false;
+        }
+        self.stroke_pauses += 1;
+        self.stroke_paused_at = Some(now);
+        true
+    }
+
+    /// Resumes the stroke clocks, shifting both deadlines by the time spent paused. Refused when
+    /// not paused (`versus_base.cpp:3074-3078`).
+    fn resume_stroke(&mut self, now: Instant) -> bool {
+        let Some(paused_at) = self.stroke_paused_at.take() else {
+            return false;
+        };
+        let paused_for = now.saturating_duration_since(paused_at);
+        if let Some((at, generation)) = self.stroke_turn {
+            self.stroke_turn = Some((at + paused_for, generation));
+        }
+        if let Some((at, generation)) = self.stroke_game {
+            self.stroke_game = Some((at + paused_for, generation));
+        }
+        true
+    }
+
     fn next(&self) -> Option<ScheduledDeadline> {
+        let paused = self.stroke_paused_at.is_some();
         let candidates = [
             self.solo_loading.map(|at| ScheduledDeadline {
                 at,
@@ -690,14 +747,18 @@ impl DeadlineScheduler {
                 kind: MatchDeadlineKind::StrokeLoading,
             }),
             // The whole-game cap wins an exact tie with a turn cap.
-            self.stroke_game.map(|(at, generation)| ScheduledDeadline {
-                at,
-                kind: MatchDeadlineKind::StrokeGame(generation),
-            }),
-            self.stroke_turn.map(|(at, generation)| ScheduledDeadline {
-                at,
-                kind: MatchDeadlineKind::StrokeTurn(generation),
-            }),
+            self.stroke_game
+                .filter(|_| !paused)
+                .map(|(at, generation)| ScheduledDeadline {
+                    at,
+                    kind: MatchDeadlineKind::StrokeGame(generation),
+                }),
+            self.stroke_turn
+                .filter(|_| !paused)
+                .map(|(at, generation)| ScheduledDeadline {
+                    at,
+                    kind: MatchDeadlineKind::StrokeTurn(generation),
+                }),
         ];
         candidates
             .into_iter()
@@ -735,6 +796,8 @@ impl DeadlineScheduler {
         self.stroke_loading = None;
         self.stroke_turn = None;
         self.stroke_game = None;
+        self.stroke_paused_at = None;
+        self.stroke_pauses = 0;
     }
 }
 
@@ -1426,6 +1489,8 @@ impl RoomState {
             .ok_or(StrokeMatchError::Invariant)?;
         self.deadlines.stroke_turn = Some((now + plan.turn_timeout(), turn_generation));
         self.deadlines.stroke_game = Some((now + plan.game_timeout(), game_generation));
+        self.deadlines.stroke_paused_at = None;
+        self.deadlines.stroke_pauses = 0;
         self.broadcast_match(RoomEvent::StrokePhase {
             match_id: mark.match_id(),
             phase: self.stroke.phase(),
@@ -1500,6 +1565,17 @@ impl RoomState {
             StrokeMatchPhase::AwaitAction { .. } | StrokeMatchPhase::AwaitResult { .. }
         ) {
             return Err(StrokeMatchError::InvalidPhase);
+        }
+        if let RetailMatchRelay::Pause(pause) = relay {
+            let now = Instant::now();
+            let accepted = if pause {
+                self.deadlines.pause_stroke(now)
+            } else {
+                self.deadlines.resume_stroke(now)
+            };
+            if !accepted {
+                return Err(StrokeMatchError::InvalidPhase);
+            }
         }
         self.broadcast_match(RoomEvent::RetailRelay {
             from: caller,
@@ -3492,6 +3568,57 @@ mod tests {
 
     use super::*;
     use crate::match_state::deterministic_conditions;
+
+    #[test]
+    fn paused_stroke_clocks_never_fire_and_resume_shifted_by_the_pause() {
+        let start = Instant::now();
+        let mut deadlines = DeadlineScheduler {
+            stroke_turn: Some((start + Duration::from_secs(60), 3)),
+            stroke_game: Some((start + Duration::from_secs(300), 1)),
+            ..DeadlineScheduler::default()
+        };
+        assert!(deadlines.pause_stroke(start));
+        assert!(
+            deadlines.next().is_none(),
+            "no stroke deadline fires while paused"
+        );
+        assert!(
+            !deadlines.pause_stroke(start),
+            "a paused match cannot pause again"
+        );
+        let resumed = start + Duration::from_secs(45);
+        assert!(deadlines.resume_stroke(resumed));
+        assert!(
+            !deadlines.resume_stroke(resumed),
+            "a running match cannot resume"
+        );
+        let next = deadlines.next().expect("turn deadline is back");
+        assert_eq!(next.kind, MatchDeadlineKind::StrokeTurn(3));
+        assert_eq!(next.at, start + Duration::from_secs(105));
+        assert_eq!(
+            deadlines.stroke_game.map(|(at, _)| at),
+            Some(start + Duration::from_secs(345))
+        );
+    }
+
+    #[test]
+    fn a_stroke_match_accepts_three_pauses() {
+        let now = Instant::now();
+        let mut deadlines = DeadlineScheduler::default();
+        for _ in 0..MAX_STROKE_PAUSES {
+            assert!(deadlines.pause_stroke(now));
+            assert!(deadlines.resume_stroke(now));
+        }
+        assert!(
+            !deadlines.pause_stroke(now),
+            "SuperSS refuses a fourth pause"
+        );
+        deadlines.clear_stroke();
+        assert!(
+            deadlines.pause_stroke(now),
+            "a new match starts with no pauses used"
+        );
+    }
 
     fn id(value: u64) -> PlayerConnectionId {
         PlayerConnectionId::new(value).unwrap_or_else(|_| unreachable!())
