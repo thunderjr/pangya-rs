@@ -28,6 +28,10 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://pangya:pangya-ci-test@127.0.0.1:5432/pangya_test
+      # Line tables are enough for test backtraces; full debuginfo roughly doubles the target
+      # directory, which is both link time and the size of every cache save and restore.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       # Both toolchains must report; cancelling the other leg hides half the signal.
       fail-fast: false
@@ -40,6 +44,10 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Only main writes the cache. Every PR restores main's warm target directory, and
+          # per-branch saves no longer evict it from the repository's 10 GB cache budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
