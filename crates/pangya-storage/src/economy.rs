@@ -3,7 +3,7 @@
 use super::*;
 use pangya_domain::{
     AdminItemGrant, AdminMutationError, AdminRepository, EconomyItemSelector, InventoryItem,
-    ItemDefinition,
+    InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult, ItemDefinition,
 };
 
 #[derive(FromRow)]
@@ -796,7 +796,182 @@ fn stat_levels(
     Ok(levels)
 }
 
+impl PgRepository {
+    /// Removes owned inventory for client `0x0064` (discard) and `0x00E7` (rental delete), or
+    /// replays the committed result for the same operation key.
+    async fn remove_inventory_economy(
+        &self,
+        request: InventoryRemoval,
+    ) -> Result<EconomyCommit<InventoryRemovalResult>, EconomyError> {
+        validate_operation_id(request.operation_id)?;
+        let (command, requested_quantity) = match request.kind {
+            InventoryRemovalKind::Discard { quantity, .. } => {
+                if quantity == 0 {
+                    return Err(EconomyError::Invalid);
+                }
+                ("discard", i64::from(quantity))
+            }
+            InventoryRemovalKind::DeleteRental { .. } => ("delete_rental", 1),
+        };
+        let mut transaction = self.pool.begin().await.map_err(economy_db_error)?;
+        lock_operation(&mut transaction, request.operation_id).await?;
+        if let Some(row) = sqlx::query!(
+            "SELECT account_id, command, inventory_item_id, item_type_id, quantity, quantity_after \
+             FROM inventory_removal_operations WHERE operation_id = $1",
+            request.operation_id.get()
+        )
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        {
+            let same_target = match request.kind {
+                InventoryRemovalKind::Discard { item_type_id, .. } => {
+                    row.item_type_id == i64::from(item_type_id.get())
+                }
+                InventoryRemovalKind::DeleteRental { inventory_id } => {
+                    row.inventory_item_id == inventory_id.get()
+                }
+            };
+            if row.account_id != request.account_id.get()
+                || row.command != command
+                || row.quantity != requested_quantity
+                || !same_target
+            {
+                return Err(EconomyError::IdempotencyDrift);
+            }
+            let result = InventoryRemovalResult {
+                inventory_id: InventoryItemId::new(row.inventory_item_id)
+                    .map_err(|_| EconomyError::CorruptData)?,
+                item_type_id: ItemTypeId::try_from(row.item_type_id)
+                    .map_err(|_| EconomyError::CorruptData)?,
+                quantity: u32::try_from(row.quantity).map_err(|_| EconomyError::CorruptData)?,
+                quantity_after: u32::try_from(row.quantity_after)
+                    .map_err(|_| EconomyError::CorruptData)?,
+            };
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(EconomyCommit::Replayed(result));
+        }
+        lock_economy_account(&mut transaction, request.account_id).await?;
+        // Same lock order as consumption: equipment before inventory, so a concurrent equipment
+        // change cannot interleave with the cascade that clears a removed row's slot.
+        let _equipment = sqlx::query_scalar!(
+            "SELECT version FROM equipment_sets WHERE account_id = $1 FOR UPDATE",
+            request.account_id.get()
+        )
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        let (inventory_id, item_type_id, owned) = match request.kind {
+            InventoryRemovalKind::Discard { item_type_id, .. } => {
+                // Both references resolve the stack by catalog id (SuperSS-Dev
+                // `findWarehouseItemByTypeid`, `channel.cpp:9665`; K4T `Inventory.Remove`).
+                let row = sqlx::query!(
+                    "SELECT id, quantity FROM inventory_items \
+                     WHERE account_id = $1 AND item_type_id = $2 \
+                       AND inventory_class IN ('consumable', 'legacy') \
+                     ORDER BY id LIMIT 1 FOR UPDATE",
+                    request.account_id.get(),
+                    i64::from(item_type_id.get())
+                )
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?
+                .ok_or(EconomyError::NotOwned)?;
+                (row.id, i64::from(item_type_id.get()), row.quantity)
+            }
+            InventoryRemovalKind::DeleteRental { inventory_id } => {
+                let row = sqlx::query!(
+                    "SELECT id, item_type_id, quantity, inventory_class, expires_at \
+                     FROM inventory_items WHERE account_id = $1 AND id = $2 FOR UPDATE",
+                    request.account_id.get(),
+                    inventory_id.get()
+                )
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?
+                .ok_or(EconomyError::NotOwned)?;
+                // A rental is a part row with an expiry: K4T requires the part group and the
+                // rental flag (`RentalCoreSystem.cs:98`), SuperSS-Dev the part group and a rental
+                // price (`channel.cpp:6799-6811`). The durable expiry is this server's flag.
+                if row.inventory_class != "character_part" || row.expires_at.is_none() {
+                    return Err(EconomyError::Incompatible);
+                }
+                (row.id, row.item_type_id, row.quantity)
+            }
+        };
+        if owned < requested_quantity {
+            return Err(EconomyError::Invalid);
+        }
+        let after = owned
+            .checked_sub(requested_quantity)
+            .ok_or(EconomyError::ArithmeticOverflow)?;
+        if after == 0 {
+            // A worn part leaves its character with the row, as SuperSS-Dev unequips it; the
+            // part slot's own foreign key would otherwise keep a bare catalog id on the
+            // character. Consumable and other equipment slots cascade with the row.
+            sqlx::query!(
+                "DELETE FROM character_part_slots WHERE account_id = $1 AND inventory_item_id = $2",
+                request.account_id.get(),
+                inventory_id
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+            sqlx::query!(
+                "DELETE FROM inventory_items WHERE account_id = $1 AND id = $2",
+                request.account_id.get(),
+                inventory_id
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        } else {
+            sqlx::query!(
+                "UPDATE inventory_items SET quantity = $3, updated_at = now() \
+                 WHERE account_id = $1 AND id = $2",
+                request.account_id.get(),
+                inventory_id,
+                after
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        }
+        sqlx::query!(
+            "INSERT INTO inventory_removal_operations \
+             (operation_id, account_id, command, inventory_item_id, item_type_id, quantity, \
+              quantity_after) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            request.operation_id.get(),
+            request.account_id.get(),
+            command,
+            inventory_id,
+            item_type_id,
+            requested_quantity,
+            after
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        transaction.commit().await.map_err(economy_db_error)?;
+        Ok(EconomyCommit::Committed(InventoryRemovalResult {
+            inventory_id: InventoryItemId::new(inventory_id)
+                .map_err(|_| EconomyError::CorruptData)?,
+            item_type_id: ItemTypeId::try_from(item_type_id)
+                .map_err(|_| EconomyError::CorruptData)?,
+            quantity: u32::try_from(requested_quantity).map_err(|_| EconomyError::CorruptData)?,
+            quantity_after: u32::try_from(after).map_err(|_| EconomyError::CorruptData)?,
+        }))
+    }
+}
+
 impl EconomyRepository for PgRepository {
+    fn remove_inventory(
+        &self,
+        request: InventoryRemoval,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<InventoryRemovalResult>, EconomyError>> {
+        Box::pin(self.observed(self.remove_inventory_economy(request)))
+    }
+
     fn replay_character_stat(
         &self,
         account_id: AccountId,

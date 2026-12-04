@@ -59,6 +59,7 @@ use pangya_domain::{
     ShopOverlay, SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
     StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
 };
+use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_login::{
     CapacityRegistry, FixedWindowLimiter, KeyedCapacityGuard, KeyedCapacityRegistry, RateDecision,
     RegistryError, RegistryGuard, generate_handover, parse_handover,
@@ -145,6 +146,11 @@ use pangya_protocol::{
     encode_packet_payload, is_retail_accepted_match_opcode, is_retail_accepted_session_opcode,
     is_retail_explicit_social_refusal, packed_system_time, synthetic_game_hello, upgrade_status,
     us852_game_hello,
+};
+use pangya_protocol::{
+    RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
+    RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
+    RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
@@ -1910,6 +1916,10 @@ where
         // transport retry from repeating a durable write while the bounded windows still allow
         // intentional later updates.
         let mut social_replays = RetailWireReplayWindow::new();
+        // Inventory removals have no application operation id either: one transport scope and a
+        // bounded salt+payload window, as for purchases.
+        let inventory_scope = uuid::Uuid::new_v4();
+        let mut inventory_replays = RetailWireReplayWindow::new();
         // Character stat changes spend Pang and have no application operation id either, so
         // they follow the purchase scheme: one transport scope and a bounded replay window.
         let character_stat_scope = uuid::Uuid::new_v4();
@@ -2611,6 +2621,39 @@ where
                                 let mut payload = Vec::with_capacity(action.action_payload.len() + 1);
                                 payload.push(action.action_type); payload.extend_from_slice(&action.action_payload);
                                 self.social.lounge(connection_id, payload);
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
+                                    <RetailItemDiscard as DecodePacket>::OPCODE
+                                        | <RetailItemBuffUse as DecodePacket>::OPCODE
+                                        | <RetailRentalExtend as DecodePacket>::OPCODE
+                                        | <RetailRentalDelete as DecodePacket>::OPCODE
+                                        | <RetailCometRefill as DecodePacket>::OPCODE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence = inventory_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_inventory_lifecycle(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                        (inventory_scope, sequence),
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
                             } else if self.config.retail_bootstrap
                                 && matches!(
                                     frame.opcode,
@@ -9125,6 +9168,218 @@ where
         }
     }
 
+    /// Answers one inventory-lifecycle request: discard (`0x0064`), item buff (`0x00D8`), rental
+    /// extend (`0x00E6`) and delete (`0x00E7`), and comet refill (`0x00EC`).
+    ///
+    /// Every outcome is the request's own reference response; nothing here closes the
+    /// connection, because each of these is a button in the client's inventory screen.
+    async fn handle_retail_inventory_lifecycle(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        opcode: u16,
+        payload: &[u8],
+        (scope, sequence): (uuid::Uuid, u64),
+    ) -> Result<(), GameRuntimeError> {
+        let profile = &CompatibilityProfile::US_852;
+        let operation_id =
+            inventory_removal_operation_id(account_id, opcode, payload, scope, sequence);
+        match opcode {
+            <RetailItemDiscard as DecodePacket>::OPCODE => {
+                let result = match decode_packet_payload::<RetailItemDiscard>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.discard_retail_item(account_id, operation_id, request)
+                            .await
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            payload_bytes = payload.len(),
+                            "retail item discard has an unexpected width"
+                        );
+                        RetailItemDiscardResult::Refused
+                    }
+                };
+                self.send(framed, &result).await
+            }
+            <RetailRentalDelete as DecodePacket>::OPCODE => {
+                let item = match decode_packet_payload::<RetailRentalDelete>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.delete_retail_rental(account_id, operation_id, request.0.item_id)
+                            .await
+                    }
+                    Err(_) => None,
+                };
+                self.send_rental_result(
+                    framed,
+                    RetailRentalResult {
+                        action: RetailRentalAction::Delete,
+                        item,
+                    },
+                )
+                .await
+            }
+            <RetailRentalExtend as DecodePacket>::OPCODE => {
+                // Extending charges the part's rental price, which this server does not read
+                // from `Part.iff` yet, and no purchase creates a rental. SuperSS-Dev's refusal
+                // for a part that is not a rental (`channel.cpp:6711-6712`, `6768-6770`).
+                tracing::debug!("retail rental extend refused: rental pricing is not loaded");
+                self.send_rental_result(
+                    framed,
+                    RetailRentalResult {
+                        action: RetailRentalAction::Extend,
+                        item: None,
+                    },
+                )
+                .await
+            }
+            <RetailItemBuffUse as DecodePacket>::OPCODE => {
+                // A buff needs its `TimeLimitItem.iff` row and durable active-buff state, neither
+                // of which exists yet; SuperSS-Dev refuses with this code when the row is absent
+                // (`channel.cpp:13365-13366`) and the item stays in the inventory.
+                tracing::debug!("retail item buff refused: no buff table");
+                self.send(
+                    framed,
+                    &RetailItemBuffRefusal {
+                        status: RETAIL_ITEM_BUFF_NO_TABLE,
+                    },
+                )
+                .await
+            }
+            _ => {
+                // A refill adds balls to a stack, but a ball is one unique row here (a retail
+                // pack is committed as one ball, see `handle_retail_purchase`), so there is no
+                // count to raise. SuperSS-Dev's refusal (`channel.cpp:13596-13600`).
+                tracing::debug!("retail comet refill refused: balls are not stacked");
+                self.send(framed, &RetailCometRefillRefusal).await
+            }
+        }
+    }
+
+    async fn send_rental_result(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        result: RetailRentalResult,
+    ) -> Result<(), GameRuntimeError> {
+        let mut writer = PacketWriter::default();
+        result
+            .encode_body(&mut writer, &CompatibilityProfile::US_852)
+            .map_err(|_| GameRuntimeError::Protocol)?;
+        self.send_raw(framed, result.opcode(), writer.into_inner())
+            .await
+    }
+
+    /// Discards units from one owned consumable stack.
+    ///
+    /// Both references accept only `Item.iff` rows here (SuperSS-Dev `channel.cpp:9646-9648`,
+    /// K4T `RentalCoreSystem.cs:129-132`) and refuse a quantity the stack cannot cover
+    /// (SuperSS-Dev `channel.cpp:9671-9672`).
+    async fn discard_retail_item(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        request: RetailItemDiscard,
+    ) -> RetailItemDiscardResult {
+        let item_type_id = ItemTypeId::new(request.item_type_id);
+        let is_item = self
+            .catalog
+            .item_definition(item_type_id)
+            .is_some_and(|definition| definition.kind == ItemKind::Consumable);
+        if !is_item || request.quantity == 0 {
+            tracing::debug!(
+                stage = "not_an_item",
+                item_type_id = request.item_type_id,
+                "retail item discard refused"
+            );
+            return RetailItemDiscardResult::Refused;
+        }
+        match self
+            .remove_retail_inventory(InventoryRemoval {
+                account_id,
+                operation_id,
+                kind: InventoryRemovalKind::Discard {
+                    item_type_id,
+                    quantity: request.quantity,
+                },
+            })
+            .await
+        {
+            Some(result) => match u32::try_from(result.inventory_id.get()) {
+                Ok(item_id) => RetailItemDiscardResult::Discarded {
+                    item_type_id: result.item_type_id.get(),
+                    quantity: result.quantity,
+                    item_id,
+                },
+                Err(_) => RetailItemDiscardResult::Refused,
+            },
+            None => RetailItemDiscardResult::Refused,
+        }
+    }
+
+    /// Deletes one owned rental part, returning its catalog and row ids.
+    async fn delete_retail_rental(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        item_id: u32,
+    ) -> Option<(u32, u32)> {
+        let inventory_id = InventoryItemId::new(i64::from(item_id)).ok()?;
+        let result = self
+            .remove_retail_inventory(InventoryRemoval {
+                account_id,
+                operation_id,
+                kind: InventoryRemovalKind::DeleteRental { inventory_id },
+            })
+            .await?;
+        Some((result.item_type_id.get(), item_id))
+    }
+
+    async fn remove_retail_inventory(
+        &self,
+        request: InventoryRemoval,
+    ) -> Option<InventoryRemovalResult> {
+        let Some(economy) = self.config.economy else {
+            tracing::debug!(
+                stage = "economy_disabled",
+                "retail inventory removal refused"
+            );
+            return None;
+        };
+        match timeout(
+            economy.command_timeout,
+            self.repository.remove_inventory(request),
+        )
+        .await
+        {
+            Ok(Ok(commit)) => {
+                let (result, applied) = commit.into_parts();
+                tracing::debug!(
+                    item_type_id = result.item_type_id.get(),
+                    quantity = result.quantity,
+                    quantity_after = result.quantity_after,
+                    applied,
+                    "retail inventory removal committed"
+                );
+                Some(result)
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(stage = "economy", %error, "retail inventory removal refused");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(stage = "timeout", "retail inventory removal refused");
+                None
+            }
+        }
+    }
+
     /// Refuses a purchase without changing anything, reporting the untouched balances.
     async fn refuse_retail_purchase(
         &self,
@@ -9824,6 +10079,17 @@ where
             .iter()
             .find(|value| value.id == snapshot.equipment.character_id)
             .ok_or(GameRuntimeError::Snapshot)?;
+        // A rental part that expired while the player was away comes off its character before
+        // the outfit is projected, as SuperSS-Dev does at login
+        // (`Game Server/SESSION/player_manager.cpp:488-520`). The row stays owned.
+        let released = self
+            .repository
+            .release_expired_parts(snapshot.account.id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        if released > 0 {
+            tracing::debug!(released, "expired rental parts unequipped at login");
+        }
         let retail_state = self
             .repository
             .load_retail_equipment(snapshot.account.id)
@@ -10830,6 +11096,31 @@ fn retail_item_use_operation_id(
     hasher.update(account_id.get().to_le_bytes());
     hasher.update(item_type_id.to_le_bytes());
     hasher.update([ordinal]);
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// Derives a stable operation key for one retail inventory-lifecycle frame.
+///
+/// Scoped like a retail purchase: an exact encrypted-frame replay on this transport derives the
+/// same key and replays the durable result; a later identical request carries a new client salt
+/// and is a new removal.
+fn inventory_removal_operation_id(
+    account_id: AccountId,
+    opcode: u16,
+    payload: &[u8],
+    scope: uuid::Uuid,
+    sequence: u64,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-inventory-removal");
+    hasher.update(scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(sequence.to_le_bytes());
+    hasher.update(opcode.to_le_bytes());
+    hasher.update(payload);
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);

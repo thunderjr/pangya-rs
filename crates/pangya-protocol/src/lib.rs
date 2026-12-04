@@ -20,6 +20,7 @@ mod registry;
 mod social;
 mod us852_bootstrap;
 mod us852_character;
+mod us852_inventory;
 mod us852_match;
 mod us852_match_relay;
 mod us852_room;
@@ -138,6 +139,11 @@ pub use us852_character::{
     RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
     RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
     RetailCharacterStatusUpdate, downgrade_status, upgrade_status,
+};
+pub use us852_inventory::{
+    RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
+    RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
+    RetailRentalDelete, RetailRentalExtend, RetailRentalRequest, RetailRentalResult,
 };
 pub use us852_match::{
     MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,

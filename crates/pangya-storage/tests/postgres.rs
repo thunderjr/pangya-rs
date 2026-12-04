@@ -24,6 +24,7 @@ use pangya_domain::{
     StorageFault, StorageObserver, StrokeCompletion, StrokeCount, StrokePlace, StrokePlayerCommit,
     StrokeRosterOrder, Username, Weather, WindConditions,
 };
+use pangya_domain::{InventoryItemId, InventoryRemoval, InventoryRemovalKind};
 use pangya_login::{generate_handover, parse_handover};
 use pangya_storage::{MIGRATOR, PgRepository, migrate};
 use sqlx::PgPool;
@@ -5425,5 +5426,355 @@ async fn character_stats_forward_migration_zeroes_existing_characters(pool: PgPo
             .find(|migration| migration.version == 34)
             .map(|migration| migration.description.as_ref()),
         Some("character stats"),
+    );
+}
+
+async fn insert_item(
+    pool: &PgPool,
+    account_id: AccountId,
+    item_type_id: i64,
+    quantity: i64,
+    class: &str,
+    key: &str,
+) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(item_type_id)
+    .bind(key)
+    .bind(quantity)
+    .bind(class)
+    .fetch_one(pool)
+    .await
+    .expect("inventory row")
+}
+
+async fn item_quantity(pool: &PgPool, item_id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(item_id)
+        .fetch_optional(pool)
+        .await
+        .expect("quantity")
+}
+
+fn discard(
+    account_id: AccountId,
+    operation_id: EconomyOperationId,
+    item_type_id: u32,
+    quantity: u32,
+) -> InventoryRemoval {
+    InventoryRemoval {
+        account_id,
+        operation_id,
+        kind: InventoryRemovalKind::Discard {
+            item_type_id: ItemTypeId::new(item_type_id),
+            quantity,
+        },
+    }
+}
+
+/// Issue #26: a discard removes exactly the requested units, deletes the row (and the equipped
+/// consumable slot with it) at zero, replays without removing twice, and refuses more than owned.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn inventory_discard_is_partial_then_total_and_replay_safe(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("DiscardUser", Some("DiscardUser")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let item = insert_item(
+        &pool,
+        account_id,
+        0x1a00_0001,
+        5,
+        "consumable",
+        "test.discard",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO player_equipment_slots (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'consumable', 0, $2, $3)",
+    )
+    .bind(account_id.get())
+    .bind(item)
+    .bind(0x1a00_0001_i64)
+    .execute(&pool)
+    .await
+    .expect("equip");
+
+    let first = EconomyOperationId::new(Uuid::new_v4());
+    let (result, applied) = repository
+        .remove_inventory(discard(account_id, first, 0x1a00_0001, 2))
+        .await
+        .expect("partial discard")
+        .into_parts();
+    assert!(applied);
+    assert_eq!((result.quantity, result.quantity_after), (2, 3));
+    assert_eq!(result.inventory_id.get(), item);
+    assert_eq!(item_quantity(&pool, item).await, Some(3));
+
+    let (replayed, applied) = repository
+        .remove_inventory(discard(account_id, first, 0x1a00_0001, 2))
+        .await
+        .expect("replay")
+        .into_parts();
+    assert!(!applied);
+    assert_eq!(replayed, result);
+    assert_eq!(item_quantity(&pool, item).await, Some(3));
+    assert_eq!(
+        repository
+            .remove_inventory(discard(account_id, first, 0x1a00_0001, 1))
+            .await
+            .expect_err("drift"),
+        EconomyError::IdempotencyDrift
+    );
+
+    assert_eq!(
+        repository
+            .remove_inventory(discard(
+                account_id,
+                EconomyOperationId::new(Uuid::new_v4()),
+                0x1a00_0001,
+                4
+            ))
+            .await
+            .expect_err("more than owned"),
+        EconomyError::Invalid
+    );
+    assert_eq!(
+        repository
+            .remove_inventory(discard(
+                account_id,
+                EconomyOperationId::new(Uuid::new_v4()),
+                0x1a00_0002,
+                1
+            ))
+            .await
+            .expect_err("not owned"),
+        EconomyError::NotOwned
+    );
+    assert_eq!(item_quantity(&pool, item).await, Some(3));
+
+    let (result, _) = repository
+        .remove_inventory(discard(
+            account_id,
+            EconomyOperationId::new(Uuid::new_v4()),
+            0x1a00_0001,
+            3,
+        ))
+        .await
+        .expect("total discard")
+        .into_parts();
+    assert_eq!(result.quantity_after, 0);
+    assert_eq!(item_quantity(&pool, item).await, None);
+    let slots: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_equipment_slots WHERE account_id = $1 AND slot_family = 'consumable'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("slots");
+    assert_eq!(slots, 0, "the emptied stack leaves its equipped slot");
+    let snapshot = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("snapshot");
+    assert!(snapshot.inventory.iter().all(|row| row.id.get() != item));
+}
+
+/// Issue #26: the last unit of a login-bonus stack can be discarded and consumed; the claim keeps
+/// its history and its own idempotency.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn login_bonus_stack_is_removable_after_the_claim(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("BonusDiscard", Some("BonusDiscard")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let claim = repository
+        .claim_login_bonus(account_id, 10, 1, login_bonus_reward())
+        .await
+        .expect("claim");
+    repository
+        .remove_inventory(discard(
+            account_id,
+            EconomyOperationId::new(Uuid::new_v4()),
+            0x1a00_0001,
+            claim.quantity_after,
+        ))
+        .await
+        .expect("discard the whole bonus stack");
+    assert_eq!(
+        item_quantity(&pool, claim.inventory_item_id.get()).await,
+        None
+    );
+    let again = repository
+        .claim_login_bonus(account_id, 10, 1, login_bonus_reward())
+        .await
+        .expect("replayed claim");
+    assert!(again.already_claimed);
+    assert!(
+        repository
+            .login_bonus_claimed(account_id, 10)
+            .await
+            .expect("claimed")
+    );
+}
+
+/// Issue #26: a rental part is deleted with its worn slot; a part that is not a rental is
+/// refused untouched.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn rental_delete_removes_only_rental_parts_and_their_slots(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("RentalDelete", Some("RentalDelete")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id.get();
+    let rental = insert_item(
+        &pool,
+        account_id,
+        0x0800_0001,
+        1,
+        "character_part",
+        "test.rental",
+    )
+    .await;
+    let owned = insert_item(
+        &pool,
+        account_id,
+        0x0800_0002,
+        1,
+        "character_part",
+        "test.owned",
+    )
+    .await;
+    sqlx::query("UPDATE inventory_items SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(rental)
+        .execute(&pool)
+        .await
+        .expect("rental expiry");
+    sqlx::query(
+        "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, $2, 0, $3, 134217729)",
+    )
+    .bind(account_id.get())
+    .bind(character_id)
+    .bind(rental)
+    .execute(&pool)
+    .await
+    .expect("wear rental");
+
+    let delete = |inventory_id: i64| InventoryRemoval {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        kind: InventoryRemovalKind::DeleteRental {
+            inventory_id: InventoryItemId::new(inventory_id).expect("id"),
+        },
+    };
+    assert_eq!(
+        repository
+            .remove_inventory(delete(owned))
+            .await
+            .expect_err("not a rental"),
+        EconomyError::Incompatible
+    );
+    assert_eq!(item_quantity(&pool, owned).await, Some(1));
+    let (result, _) = repository
+        .remove_inventory(delete(rental))
+        .await
+        .expect("rental delete")
+        .into_parts();
+    assert_eq!(result.item_type_id.get(), 0x0800_0001);
+    assert_eq!(item_quantity(&pool, rental).await, None);
+    let worn: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_part_slots WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("worn");
+    assert_eq!(
+        worn, 0,
+        "the deleted rental leaves no bare catalog id on the character"
+    );
+}
+
+/// Issue #26: an expired worn rental comes off its character at login and stays owned; a
+/// rental still in date stays worn.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn expired_rental_parts_are_unequipped_but_kept(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("RentalExpiry", Some("RentalExpiry")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id.get();
+    let expired = insert_item(
+        &pool,
+        account_id,
+        0x0800_0001,
+        1,
+        "character_part",
+        "test.expired",
+    )
+    .await;
+    let current = insert_item(
+        &pool,
+        account_id,
+        0x0800_0002,
+        1,
+        "character_part",
+        "test.current",
+    )
+    .await;
+    sqlx::query("UPDATE inventory_items SET expires_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(expired)
+        .execute(&pool)
+        .await
+        .expect("expired");
+    sqlx::query("UPDATE inventory_items SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(current)
+        .execute(&pool)
+        .await
+        .expect("current");
+    for (slot, item, type_id) in [(0_i16, expired, 134_217_729_i64), (1, current, 134_217_730)] {
+        sqlx::query(
+            "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(account_id.get())
+        .bind(character_id)
+        .bind(slot)
+        .bind(item)
+        .bind(type_id)
+        .execute(&pool)
+        .await
+        .expect("wear");
+    }
+    assert_eq!(
+        repository
+            .release_expired_parts(account_id)
+            .await
+            .expect("release"),
+        1
+    );
+    let worn: Vec<i64> = sqlx::query_scalar(
+        "SELECT inventory_item_id FROM character_part_slots WHERE account_id = $1 ORDER BY slot_index",
+    )
+    .bind(account_id.get())
+    .fetch_all(&pool)
+    .await
+    .expect("worn");
+    assert_eq!(worn, vec![current]);
+    assert_eq!(
+        item_quantity(&pool, expired).await,
+        Some(1),
+        "the expired rental stays owned"
     );
 }
