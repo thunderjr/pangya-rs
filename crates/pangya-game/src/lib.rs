@@ -8910,7 +8910,9 @@ where
                 );
                 // SuperSS-Dev unlocks a slot from `CharacterMastery.iff` and refuses with this
                 // code when the server holds no row for the character (`channel.cpp:7549-7553`).
-                // The U.S. 851 client ships no such table, so every character is in that case.
+                // The client's PAK does ship `CharacterMastery.iff` (140 rows of 60 bytes), but
+                // the server does not load it, persist unlocked slots or charge the unlock yet,
+                // so every character is still answered as having no row. Deferred, not absent.
                 self.send(
                     framed,
                     &RetailCharacterMasteryExpandResult {
