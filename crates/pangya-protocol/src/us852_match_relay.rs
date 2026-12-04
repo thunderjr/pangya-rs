@@ -1,0 +1,341 @@
+//! U.S. 852 in-match player actions and the announcements relayed to every match participant.
+//!
+//! Each client frame is decoded to the exact PacketDoc body before it is relayed; nothing is
+//! forwarded opaque. Every reference sends the announcement to all participants, the sender
+//! included: pangbox `Room.broadcast` (`pangbox--server/game/room/room.go:112-121`, used by the
+//! handlers at `:580-605`) and SuperSS `packet_func::game_broadcast(*this, p, 1)`
+//! (`Game Server/GAME/versus_base.cpp:1759-1975`).
+
+use crate::{
+    CompatibilityProfile, DecodePacket, EncodePacket, PacketDecodeError, PacketEncodeError,
+    PacketReader, PacketWriter,
+};
+
+fn check_decode_profile(
+    profile: &CompatibilityProfile,
+    reader: &PacketReader<'_>,
+) -> Result<(), PacketDecodeError> {
+    profile
+        .require_us852()
+        .map_err(|error| reader.invalid(error.to_string()))
+}
+
+fn check_encode_profile(profile: &CompatibilityProfile) -> Result<(), PacketEncodeError> {
+    profile.require_us852().map_err(Into::into)
+}
+
+fn require_end(reader: &PacketReader<'_>) -> Result<(), PacketDecodeError> {
+    if reader.remaining() == 0 {
+        Ok(())
+    } else {
+        Err(reader.invalid("in-match action has trailing bytes"))
+    }
+}
+
+/// Client aim rotation, opcode `0x0013`.
+///
+/// # Provenance
+///
+/// One `f4`: `pangbox--packetdoc/src/packets/gameservice/client/0013.ksy:22-25`; relayed as
+/// [`crate::RetailAimRotate`] (`0x0056`). SuperSS `VersusBase::requestChangeMira`
+/// (`versus_base.cpp:1759-1789`) reads one float and broadcasts it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailAimRotateRequest {
+    /// New bearing, increasing counter-clockwise.
+    pub rotation: f32,
+}
+
+impl DecodePacket for RetailAimRotateRequest {
+    const OPCODE: u16 = 0x0013;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let rotation = reader.f32_le()?;
+        require_end(reader)?;
+        if !rotation.is_finite() {
+            return Err(reader.invalid("aim rotation is not finite"));
+        }
+        Ok(Self { rotation })
+    }
+}
+
+/// Client power-meter input, opcode `0x0014`.
+///
+/// # Provenance
+///
+/// `u1` sequence then `f4` meter value: `pangbox--packetdoc/src/packets/gameservice/client/0014.ksy:12-41`.
+/// PacketDoc states "There is no response"; pangbox leaves it unhandled
+/// (`game/server/conn.go:315-316`). The issue #1 U.S. 852 capture shows five-byte bodies with
+/// sequences `1, 2, 3` (`0` on an aborted meter) and the client proceeding with no reply. SuperSS
+/// records it as bar state (`versus_base.cpp:1791-1858`). It is therefore validated and consumed,
+/// never relayed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailShotMeterInput {
+    /// `0` cancelled, `1` started, `2` strength set, `3` accuracy set.
+    pub sequence: u8,
+    /// Meter position.
+    pub value: f32,
+}
+
+impl DecodePacket for RetailShotMeterInput {
+    const OPCODE: u16 = 0x0014;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let sequence = reader.u8()?;
+        let value = reader.f32_le()?;
+        require_end(reader)?;
+        if sequence > 3 || !value.is_finite() {
+            return Err(reader.invalid("meter input outside the documented enum"));
+        }
+        Ok(Self { sequence, value })
+    }
+}
+
+/// Client power-shot selection, opcode `0x0015`.
+///
+/// # Provenance
+///
+/// One `u1` in `0..=2`: `pangbox--packetdoc/src/packets/gameservice/client/0015.ksy:21-31`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailShotPowerRequest {
+    /// `0` normal, `1` power, `2` double power.
+    pub level: u8,
+}
+
+impl DecodePacket for RetailShotPowerRequest {
+    const OPCODE: u16 = 0x0015;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let level = reader.u8()?;
+        require_end(reader)?;
+        if level > 2 {
+            return Err(reader.invalid("power level outside the documented enum"));
+        }
+        Ok(Self { level })
+    }
+}
+
+/// Power-shot announcement, server opcode `0x0058`.
+///
+/// # Provenance
+///
+/// `u4` connection id, `u1` level: `pangbox--packetdoc/src/packets/gameservice/server/0058.ksy:19-25`,
+/// pangbox `ServerRoomShotPowerAnnounce` (`game/packet/server.go:552-556`), SuperSS
+/// `requestActivePowerShot` (`versus_base.cpp:1860-1885`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailShotPowerAnnounce {
+    /// Who selected the level.
+    pub connection_id: u32,
+    /// `0` normal, `1` power, `2` double power.
+    pub level: u8,
+}
+
+impl EncodePacket for RetailShotPowerAnnounce {
+    const OPCODE: u16 = 0x0058;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.connection_id);
+        writer.u8(self.level);
+        Ok(())
+    }
+}
+
+/// Highest club index: the putter (`0x0d`).
+pub const RETAIL_MAX_CLUB_INDEX: u8 = 0x0d;
+
+/// Client club change, opcode `0x0016`.
+///
+/// # Provenance
+///
+/// One `u1` club enum `0x00..=0x0d`: `pangbox--packetdoc/src/packets/gameservice/client/0016.ksy:21-42`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailClubChangeRequest {
+    /// New active club.
+    pub club: u8,
+}
+
+impl DecodePacket for RetailClubChangeRequest {
+    const OPCODE: u16 = 0x0016;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let club = reader.u8()?;
+        require_end(reader)?;
+        if club > RETAIL_MAX_CLUB_INDEX {
+            return Err(reader.invalid("club outside the documented enum"));
+        }
+        Ok(Self { club })
+    }
+}
+
+/// Club change announcement, server opcode `0x0059`.
+///
+/// # Provenance
+///
+/// `u4` connection id, `u1` club: `pangbox--packetdoc/src/packets/gameservice/server/0059.ksy:19-43`,
+/// pangbox `ServerRoomClubChangeAnnounce` (`game/packet/server.go:558-562`), SuperSS
+/// `requestChangeClub` (`versus_base.cpp:1887-1912`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailClubChangeAnnounce {
+    /// Who changed club.
+    pub connection_id: u32,
+    /// New active club.
+    pub club: u8,
+}
+
+impl EncodePacket for RetailClubChangeAnnounce {
+    const OPCODE: u16 = 0x0059;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.connection_id);
+        writer.u8(self.club);
+        Ok(())
+    }
+}
+
+/// Client in-match consumable use, opcode `0x0017`.
+///
+/// # Provenance
+///
+/// One `u4` `Item.iff` type id: `pangbox--packetdoc/src/packets/gameservice/client/0017.ksy:21-24`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailItemUseRequest {
+    /// Consumable type id.
+    pub item_type_id: u32,
+}
+
+impl DecodePacket for RetailItemUseRequest {
+    const OPCODE: u16 = 0x0017;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let item_type_id = reader.u32_le()?;
+        require_end(reader)?;
+        if item_type_id == 0 {
+            return Err(reader.invalid("item use names no item"));
+        }
+        Ok(Self { item_type_id })
+    }
+}
+
+/// Consumable use announcement, server opcode `0x005a`.
+///
+/// # Provenance
+///
+/// `u4` item id, `u4` unknown, `u4` connection id:
+/// `pangbox--packetdoc/src/packets/gameservice/server/005a.ksy:19-27` and pangbox
+/// `ServerRoomItemUseAnnounce` (`game/packet/server.go:564-569`). SuperSS fills the middle word
+/// with a per-use random value it names the item's failure seed
+/// (`versus_base.cpp:1966-1972`); pangbox leaves it zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailItemUseAnnounce {
+    /// Consumable type id.
+    pub item_type_id: u32,
+    /// SuperSS's failure seed.
+    pub seed: u32,
+    /// Who used the item.
+    pub connection_id: u32,
+}
+
+impl EncodePacket for RetailItemUseAnnounce {
+    const OPCODE: u16 = 0x005a;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.item_type_id);
+        writer.u32_le(self.seed);
+        writer.u32_le(self.connection_id);
+        Ok(())
+    }
+}
+
+/// Client pause toggle, opcode `0x0030`.
+///
+/// # Provenance
+///
+/// PacketDoc has no definition. One `u8`, `1` pause and `0` resume: SuperSS
+/// `VersusBase::requestUnOrPause` (`versus_base.cpp:3064-3130`) and hsreina
+/// `TGame.HandlePlayerPauseGame` (`hsreina--pangya-server/src/Server/Game/Game.pas:1355-1375`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailPauseRequest {
+    /// `true` to pause, `false` to resume.
+    pub pause: bool,
+}
+
+impl DecodePacket for RetailPauseRequest {
+    const OPCODE: u16 = 0x0030;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let value = reader.u8()?;
+        require_end(reader)?;
+        match value {
+            0 => Ok(Self { pause: false }),
+            1 => Ok(Self { pause: true }),
+            _ => Err(reader.invalid("pause flag outside 0/1")),
+        }
+    }
+}
+
+/// Pause announcement, server opcode `0x008b`.
+///
+/// # Provenance
+///
+/// `u4` connection id, `u1` flag: SuperSS (`versus_base.cpp:3085-3089`, `:3111-3115`) and hsreina
+/// (`Game.pas:1366-1371`) agree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailPauseAnnounce {
+    /// Who paused or resumed.
+    pub connection_id: u32,
+    /// `true` paused, `false` resumed.
+    pub pause: bool,
+}
+
+impl EncodePacket for RetailPauseAnnounce {
+    const OPCODE: u16 = 0x008b;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.connection_id);
+        writer.u8(u8::from(self.pause));
+        Ok(())
+    }
+}

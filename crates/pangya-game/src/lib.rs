@@ -76,45 +76,48 @@ use pangya_protocol::{
     MatchPhase, MatchStarted, MessageServerList, MessageServerListRequest, NoteSend, OutboundFrame,
     PacketEncodeError, PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
-    RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE, RETAIL_RECENT_PLAYERS,
-    RepairCommitted, RepairRequest, RetailCaddie, RetailChannel, RetailChannelJoinNotice,
-    RetailChannelJoined, RetailCharacter, RetailCharacterMasteryCardApply,
-    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
-    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
-    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
-    RetailCharacterStatusUpdate, RetailClientException, RetailCookieBalanceRequest,
+    RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
+    RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
+    RetailCaddie, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter,
+    RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
+    RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
+    RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
+    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCookieBalanceRequest,
     RetailDailyQuestDelta, RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment,
     RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate,
     RetailEquipmentUpdated, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
     RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
     RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailLoadProgress, RetailLobbyEquipmentUpdate,
-    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
-    RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
-    RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
-    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
-    RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
-    RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
-    RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
+    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
+    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
+    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailLoginBonusClaimRequest,
+    RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant, RetailLoginBonusRequest,
+    RetailLoginBonusStatus, RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed,
+    RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer,
+    RetailMatchStart, RetailMessageServerList, RetailMessageServerListRequest,
+    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
+    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
     RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
-    RetailPlayerData, RetailPlayerHistoryEntries, RetailPlayerHistoryRequest, RetailPlayerIdentity,
-    RetailPlayerInfo, RetailPlayerStartHole, RetailPlayerStatistics, RetailPlayerStatisticsReport,
-    RetailPointBalance, RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailPracticeStart,
-    RetailPurchaseItem, RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen,
-    RetailRareShopOpened, RetailRateTable, RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus,
-    RetailRoomCreate, RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket,
-    RetailRoomInformationRequest, RetailRoomInformationResponse, RetailRoomInformationUser,
-    RetailRoomInvite, RetailRoomInviteInfo, RetailRoomInviteInfoResponse,
-    RetailRoomInviteNotification, RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult,
-    RetailRoomKick, RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync,
-    RetailRoomSettingChange, RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus,
-    RetailRoomType, RetailSelectChannel, RetailServerEntry, RetailServerList,
-    RetailServerListRequest, RetailServerTime, RetailServerTimeRequest, RetailShopJoin,
-    RetailShopJoined, RetailShotCommitRelay, RetailShotSync, RetailSlotAssignItem, RetailStanding,
-    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
-    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
+    RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerStartHole,
+    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
+    RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem,
+    RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened,
+    RetailRateTable, RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
+    RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest,
+    RetailRoomInformationResponse, RetailRoomInformationUser, RetailRoomInvite,
+    RetailRoomInviteInfo, RetailRoomInviteInfoResponse, RetailRoomInviteNotification,
+    RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick,
+    RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange,
+    RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus, RetailRoomType,
+    RetailSelectChannel, RetailServerEntry, RetailServerList, RetailServerListRequest,
+    RetailServerTime, RetailServerTimeRequest, RetailShopJoin, RetailShopJoined,
+    RetailShotCommitRelay, RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest,
+    RetailShotSync, RetailSlotAssignItem, RetailStanding, RetailSubServerConnect,
+    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd,
+    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
+    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
     RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
     RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
     RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
@@ -784,6 +787,42 @@ struct ConnectionMatchContext {
     /// the retail client crashes during the load ramp when it is told early. See
     /// `docs/protocol/US852_RETAIL_BOOTSTRAP.md`.
     atmosphere: Option<RetailHoleAtmosphere>,
+    /// Consumables this connection used in the current stroke match, keyed by match.
+    item_uses: RetailItemUses,
+}
+
+/// Per-match consumable use counts, bounded by the ten equipped consumable slots.
+#[derive(Clone, Copy, Debug, Default)]
+struct RetailItemUses {
+    match_id: Option<MatchId>,
+    uses: [(u32, u8); RETAIL_CONSUMABLE_SLOTS],
+}
+
+impl RetailItemUses {
+    /// Uses of `item_type_id` already recorded in `match_id`, resetting on a new match.
+    fn used(&mut self, match_id: MatchId, item_type_id: u32) -> u8 {
+        if self.match_id != Some(match_id) {
+            *self = Self {
+                match_id: Some(match_id),
+                ..Self::default()
+            };
+        }
+        self.uses
+            .iter()
+            .find(|(type_id, _)| *type_id == item_type_id)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    fn record(&mut self, item_type_id: u32) {
+        if let Some(entry) = self
+            .uses
+            .iter_mut()
+            .find(|(type_id, count)| *type_id == item_type_id || *count == 0)
+        {
+            entry.0 = item_type_id;
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
 }
 
 /// The weather and wind frames a hole is introduced with, once its players are all loaded.
@@ -5544,6 +5583,57 @@ where
                             self.send(framed, &RetailShotSync { data: body.clone() })
                                 .await?;
                         }
+                        RetailMatchRelay::Aim(bits) => {
+                            self.send(
+                                framed,
+                                &RetailAimRotate {
+                                    connection_id: from,
+                                    rotation: f32::from_bits(*bits),
+                                },
+                            )
+                            .await?;
+                        }
+                        RetailMatchRelay::Power(level) => {
+                            self.send(
+                                framed,
+                                &RetailShotPowerAnnounce {
+                                    connection_id: from,
+                                    level: *level,
+                                },
+                            )
+                            .await?;
+                        }
+                        RetailMatchRelay::Club(club) => {
+                            self.send(
+                                framed,
+                                &RetailClubChangeAnnounce {
+                                    connection_id: from,
+                                    club: *club,
+                                },
+                            )
+                            .await?;
+                        }
+                        RetailMatchRelay::ItemUse { item_type_id, seed } => {
+                            self.send(
+                                framed,
+                                &RetailItemUseAnnounce {
+                                    item_type_id: *item_type_id,
+                                    seed: *seed,
+                                    connection_id: from,
+                                },
+                            )
+                            .await?;
+                        }
+                        RetailMatchRelay::Pause(pause) => {
+                            self.send(
+                                framed,
+                                &RetailPauseAnnounce {
+                                    connection_id: from,
+                                    pause: *pause,
+                                },
+                            )
+                            .await?;
+                        }
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
@@ -6620,6 +6710,13 @@ where
         opcode: u16,
         payload: &[u8],
     ) -> Result<GameState, GameRuntimeError> {
+        if state == GameState::InStrokeMatch
+            && self
+                .handle_retail_match_action(identity, shots, match_context, opcode, payload)
+                .await?
+        {
+            return Ok(state);
+        }
         if let Some(next) = self
             .handle_retail_stroke_command(
                 framed,
@@ -6913,11 +7010,11 @@ where
         opcode: u16,
         payload: &[u8],
     ) -> Result<Option<GameState>, GameRuntimeError> {
-        // The cosmetic half of a hole: where a player is aiming, how far the power meter has
-        // travelled, which club is in hand. None of it changes a stroke, a turn, or a score.
-        // What matters is that it is answered by an explicit allowlist rather than by the
-        // unknown-opcode policy, which under the shipped `disconnect` would end the session
-        // mid-hole.
+        // The cosmetic half of a hole. In a stroke match the relayed actions were already
+        // handled by `handle_retail_match_action`; what reaches here (relief drop, aiming
+        // arrow, hole info, active-player acknowledgement, and any of them outside a stroke
+        // match) is answered by an explicit allowlist rather than by the unknown-opcode policy,
+        // which under the shipped `disconnect` would end the session mid-hole.
         if is_retail_accepted_match_opcode(opcode)
             && !(state == GameState::InRoom && opcode == RetailPracticeStart::OPCODE)
         {
@@ -7105,6 +7202,187 @@ where
             }
             _ => Ok(None),
         }
+    }
+
+    /// Handles the cosmetic in-match actions of a two-player stroke match.
+    ///
+    /// Returns `Ok(false)` for any other opcode. Each body is decoded to its PacketDoc layout and
+    /// relayed through the room actor, which delivers the announcement to every captured
+    /// participant, the sender included, exactly as pangbox (`game/room/room.go:580-605`) and
+    /// SuperSS (`Game Server/GAME/versus_base.cpp:1759-1975`) broadcast them. A relay the actor
+    /// refuses (no turn in play, an invalid pause transition) is dropped without a reply, as both
+    /// references drop a refused request.
+    async fn handle_retail_match_action(
+        &self,
+        identity: &RoomIdentity,
+        shots: &mut LocalRateWindow,
+        match_context: &mut ConnectionMatchContext,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<bool, GameRuntimeError> {
+        // Only the meter body has been captured from a US852 client (issue #1); the others are
+        // PacketDoc layouts. A body that does not decode is dropped unrelayed rather than
+        // closing the session: these frames never move a stroke, a turn or a score, and every
+        // one of them was accepted in silence before it was relayed.
+        fn decode<T: DecodePacket>(payload: &[u8]) -> Option<T> {
+            match decode_packet_payload::<T>(
+                payload,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game,
+            ) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    tracing::debug!(%error, "malformed retail match action dropped");
+                    None
+                }
+            }
+        }
+        let relay = match opcode {
+            RetailAimRotateRequest::OPCODE => {
+                let Some(request) = decode::<RetailAimRotateRequest>(payload) else {
+                    return Ok(true);
+                };
+                RetailMatchRelay::Aim(request.rotation.to_bits())
+            }
+            RetailShotMeterInput::OPCODE => {
+                // Validated and consumed: PacketDoc documents no response and the US852 capture
+                // on issue #1 shows the client proceeding without one.
+                let _ = decode::<RetailShotMeterInput>(payload);
+                self.observer.unknown(GameUnknownObservation::Ignored);
+                return Ok(true);
+            }
+            RetailShotPowerRequest::OPCODE => {
+                let Some(request) = decode::<RetailShotPowerRequest>(payload) else {
+                    return Ok(true);
+                };
+                RetailMatchRelay::Power(request.level)
+            }
+            RetailClubChangeRequest::OPCODE => {
+                let Some(request) = decode::<RetailClubChangeRequest>(payload) else {
+                    return Ok(true);
+                };
+                RetailMatchRelay::Club(request.club)
+            }
+            RetailItemUseRequest::OPCODE => {
+                let Some(request) = decode::<RetailItemUseRequest>(payload) else {
+                    return Ok(true);
+                };
+                if !self.admit_retail_stroke_shot(shots) {
+                    return Ok(true);
+                }
+                let Some(seed) = self
+                    .debit_retail_item_use(identity, match_context, request.item_type_id)
+                    .await?
+                else {
+                    return Ok(true);
+                };
+                RetailMatchRelay::ItemUse {
+                    item_type_id: request.item_type_id,
+                    seed,
+                }
+            }
+            RetailPauseRequest::OPCODE => {
+                let Some(request) = decode::<RetailPauseRequest>(payload) else {
+                    return Ok(true);
+                };
+                RetailMatchRelay::Pause(request.pause)
+            }
+            _ => return Ok(false),
+        };
+        self.relay_retail_match_frame(identity.connection_id, relay)
+            .await;
+        Ok(true)
+    }
+
+    /// Validates and debits one in-match consumable use, returning the announcement seed.
+    ///
+    /// SuperSS refuses an item the player does not own, has not equipped, or has already used as
+    /// many times as it is equipped (`Game Server/GAME/versus_base.cpp:1914-1962`); pangbox debits
+    /// the item before announcing it and announces nothing when the debit fails
+    /// (`pangbox--server/game/server/conn.go:329-341`). Both are applied here: the use is
+    /// refused (`Ok(None)`, no relay) unless it is equipped, within the equipped count, owned,
+    /// and durably consumed.
+    async fn debit_retail_item_use(
+        &self,
+        identity: &RoomIdentity,
+        match_context: &mut ConnectionMatchContext,
+        item_type_id: u32,
+    ) -> Result<Option<u32>, GameRuntimeError> {
+        let Some(stroke) = match_context.stroke else {
+            return Ok(None);
+        };
+        let Some(economy) = self.config.economy else {
+            tracing::debug!(stage = "economy_disabled", "retail item use refused");
+            return Ok(None);
+        };
+        let account_id = identity.account_id;
+        let equipment = timeout(
+            economy.command_timeout,
+            self.repository.load_retail_equipment(account_id),
+        )
+        .await
+        .map_err(|_| GameRuntimeError::Timeout)?
+        .map_err(|_| GameRuntimeError::Snapshot)?;
+        let equipped = equipment
+            .consumables
+            .iter()
+            .filter(|slot| **slot == item_type_id)
+            .count();
+        let used = match_context.item_uses.used(stroke.match_id, item_type_id);
+        if usize::from(used) >= equipped {
+            tracing::debug!(
+                stage = "not_equipped",
+                item_type_id,
+                "retail item use refused"
+            );
+            return Ok(None);
+        }
+        let snapshot = timeout(
+            economy.command_timeout,
+            self.repository.load_player_snapshot(account_id),
+        )
+        .await
+        .map_err(|_| GameRuntimeError::Timeout)?
+        .map_err(|_| GameRuntimeError::Snapshot)?;
+        let Some(item) = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.item_type_id.get() == item_type_id && item.quantity > 0)
+        else {
+            tracing::debug!(stage = "not_owned", item_type_id, "retail item use refused");
+            return Ok(None);
+        };
+        let Some(definition) = self.catalog.item_definition(item.item_type_id).copied() else {
+            return Ok(None);
+        };
+        let operation_id =
+            retail_item_use_operation_id(account_id, stroke.match_id, item_type_id, used);
+        let consumed = timeout(
+            economy.command_timeout,
+            self.repository.consume_one(ConsumeItem {
+                account_id,
+                operation_id,
+                catalog: self.catalog.fingerprint(),
+                item: EconomyItemSelector {
+                    inventory_id: item.id,
+                    definition,
+                },
+            }),
+        )
+        .await;
+        match consumed {
+            Ok(Ok(EconomyCommit::Committed(_) | EconomyCommit::Replayed(_))) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(stage = "economy", %error, "retail item use refused");
+                return Ok(None);
+            }
+            Err(_) => {
+                tracing::debug!(stage = "timeout", "retail item use refused");
+                return Ok(None);
+            }
+        }
+        match_context.item_uses.record(item_type_id);
+        Ok(Some(OsRng.next_u32()))
     }
 
     /// Completes a hole after its ordinary accepted result, regardless of which side of that
@@ -10530,6 +10808,28 @@ fn character_stat_operation_id(
     hasher.update(request.stat.to_le_bytes());
     hasher.update(request.character_iff_id.to_le_bytes());
     hasher.update(request.character_uid.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// Derives the economy operation key for the `ordinal`-th use of one consumable in one match.
+///
+/// A use is identified by match, account, type and how many of that type this connection had
+/// already used, so a replayed debit for the same use cannot consume a second item.
+fn retail_item_use_operation_id(
+    account_id: AccountId,
+    match_id: MatchId,
+    item_type_id: u32,
+    ordinal: u8,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-item-use");
+    hasher.update(match_id.get().as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(item_type_id.to_le_bytes());
+    hasher.update([ordinal]);
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);

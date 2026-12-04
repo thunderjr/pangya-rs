@@ -817,17 +817,15 @@ pub fn is_retail_explicit_social_refusal(opcode: u16) -> bool {
     RETAIL_EXPLICIT_SOCIAL_REFUSALS.contains(&opcode)
 }
 
-/// In-match client opcodes a real U.S. 852 client sends that this server accepts and answers
-/// with nothing.
+/// In-match client opcodes a real U.S. 852 client sends that are never refused by the
+/// unknown-opcode policy, which would drop the connection mid-hole.
 ///
-/// These are the cosmetic half of a hole: where a player is aiming, how far the power meter has
-/// travelled, which club is in hand, where a relief drop went, and what the client believes the
-/// hole's par and pin are. Upstream relays each to the other participants
-/// (`pangbox/server`, `game/room/room.go` `handleRoomGameShotRotate` and its neighbours, ISC),
-/// and this server does not yet, so an opponent's aim does not animate. None of them changes a
-/// stroke, a turn, or a score, which is why not answering is safe — and why they are listed
-/// here rather than left to the unknown-opcode policy, which would drop the connection
-/// mid-hole.
+/// These are the cosmetic half of a hole. In a two-player stroke match GameService decodes aim
+/// (`0x0013`), power shot (`0x0015`), club (`0x0016`), item use (`0x0017`) and pause (`0x0030`)
+/// and relays them to every participant (see `us852_match_relay.rs`), and validates the meter
+/// input (`0x0014`), which has no response. The rest are still accepted without a reply:
+/// `0x0019` and `0x0042` because their US852 bodies and relays are unresolved (issue #1), and the
+/// others because no reference answers them. None of them changes a stroke, a turn, or a score.
 ///
 /// The authoritative half — start, load, shot commit, shot sync, turn end, hole finish — is
 /// deliberately absent: those have real handlers.
