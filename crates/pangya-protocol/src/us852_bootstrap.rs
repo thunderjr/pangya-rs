@@ -1275,8 +1275,8 @@ pub fn packed_system_time(unix_seconds: i64, millisecond: u16) -> [u8; 16] {
         u16::try_from(seconds_of_day % 60).unwrap_or(0),
         millisecond,
     ];
-    for (slot, field) in packed.chunks_exact_mut(2).zip(fields) {
-        slot.copy_from_slice(&field.to_le_bytes());
+    for (slot, field) in packed.as_chunks_mut::<2>().0.iter_mut().zip(fields) {
+        *slot = field.to_le_bytes();
     }
     packed
 }

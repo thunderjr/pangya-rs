@@ -765,7 +765,7 @@ where
                 }
             };
             let plaintext_bytes = frame.payload.len().saturating_add(2);
-            let weighted_bytes = u64::try_from(plaintext_bytes).map_or(u64::MAX, |value| value);
+            let weighted_bytes = u64::try_from(plaintext_bytes).unwrap_or(u64::MAX);
             let rate_time = Instant::now();
             if self.global_packets.check((), rate_time) != RateDecision::Allowed {
                 self.observer.rate_limited(RateLimitClass::PacketGlobal);
@@ -1537,7 +1537,7 @@ impl LocalRateWindow {
             self.bytes = 0;
         }
         self.packets = self.packets.saturating_add(1);
-        let converted = u64::try_from(bytes).map_or(u64::MAX, |value| value);
+        let converted = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.bytes = self.bytes.saturating_add(converted);
         self.packets <= packet_limit && self.bytes <= byte_limit
     }

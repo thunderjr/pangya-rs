@@ -121,7 +121,7 @@ fn outbound_server_list_captured_fixture_encodes_exactly() {
     let fixture = include_bytes!("fixtures/login-out-0002/fixture.bin");
     let count = usize::from(fixture[2]);
     let mut servers = Vec::with_capacity(count);
-    for field in fixture[3..].chunks_exact(92) {
+    for field in fixture[3..].as_chunks::<92>().0 {
         servers.push(GameServerEntry {
             name: without_nul(&field[0..40]),
             id: u32::from_le_bytes(field[40..44].try_into().expect("id")),
@@ -147,11 +147,11 @@ fn outbound_server_list_captured_fixture_encodes_exactly() {
     let encoded = encoded(&GameServerList { servers });
     let mut normalized_fixture = Vec::with_capacity(fixture.len() + count);
     normalized_fixture.extend_from_slice(&fixture[..3]);
-    for field in fixture[3..].chunks_exact(92) {
+    for field in fixture[3..].as_chunks::<92>().0 {
         normalized_fixture.extend_from_slice(field);
         normalized_fixture.push(0);
     }
-    for field in normalized_fixture[3..].chunks_exact_mut(93) {
+    for field in normalized_fixture[3..].as_chunks_mut::<93>().0 {
         for range in [0..40, 52..70] {
             let nul = field[range.clone()]
                 .iter()

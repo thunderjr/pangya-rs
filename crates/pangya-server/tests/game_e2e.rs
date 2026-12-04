@@ -161,13 +161,24 @@ impl pangya_domain::PlayerRepository for BlockingStrokeCommitRepository {
             let notes =
                 pangya_domain::PlayerRepository::claim_offline_notes(&self.inner, recipient_id)
                     .await?;
-            if self
-                .stall_offline_claims
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |claims| {
-                    claims.checked_sub(1)
-                })
-                .is_ok()
-            {
+            // A compare-exchange loop rather than `fetch_update`, which newer toolchains
+            // deprecate in favour of `try_update` — not available at the 1.93 MSRV.
+            let mut claims = self.stall_offline_claims.load(Ordering::Relaxed);
+            let stalled = loop {
+                let Some(next) = claims.checked_sub(1) else {
+                    break false;
+                };
+                match self.stall_offline_claims.compare_exchange_weak(
+                    claims,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break true,
+                    Err(current) => claims = current,
+                }
+            };
+            if stalled {
                 self.offline_claim_started.notify_one();
                 self.offline_claim_release.notified().await;
             }
@@ -951,6 +962,28 @@ async fn drain_frames_with_grace(
             // A 400 ms polling slice is not the grace deadline. Keep polling after a quiet
             // slice so a delayed terminal settlement can still deliver 0x0065/0x0066.
             Err(_) => continue,
+        }
+    }
+    seen
+}
+
+/// Collects frames until `terminal` arrives (inclusive) or `budget` elapses, then keeps a short
+/// tail so frames the server emits right after the terminal one are still captured.
+async fn drain_frames_until(
+    stream: &mut TcpStream,
+    key: u8,
+    terminal: u16,
+    budget: Duration,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + budget;
+    while tokio::time::Instant::now() < deadline {
+        let slice = drain_frames_with_grace(stream, key, Duration::from_millis(400)).await;
+        let done = slice.iter().any(|(opcode, _)| *opcode == terminal);
+        seen.extend(slice);
+        if done {
+            seen.extend(drain_frames_with_grace(stream, key, Duration::from_millis(400)).await);
+            break;
         }
     }
     seen
@@ -8887,11 +8920,13 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             host_final_history.extend(host_waiting);
             visitor_final_history.extend(visitor_waiting);
             send_packet(&mut visitor, visitor_key, hole_salt, 0x0031, &[]).await;
+            // Wait for the terminal 0x0066 itself rather than a fixed window: on a contended
+            // runner the settlement can land after two seconds, which made this test flaky.
             host_final_history.extend(
-                drain_frames_with_grace(&mut host, host_key, Duration::from_millis(2000)).await,
+                drain_frames_until(&mut host, host_key, 0x0066, Duration::from_secs(15)).await,
             );
             visitor_final_history.extend(
-                drain_frames_with_grace(&mut visitor, visitor_key, Duration::from_millis(2000))
+                drain_frames_until(&mut visitor, visitor_key, 0x0066, Duration::from_secs(15))
                     .await,
             );
         }

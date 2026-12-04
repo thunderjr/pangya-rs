@@ -1,5 +1,12 @@
 [advisories]
 yanked = "deny"
+# Unmaintained, not vulnerable: no safe upgrade exists and replacing them is a migration of its
+# own (chrono is also reached through sqlx). Tracked in the issue linked from the PR that added
+# these lines; remove each entry when its crate is gone from Cargo.lock.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff/time tracked separately" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; replacement tracked separately" },
+]
 
 [licenses]
 confidence-threshold = 0.8

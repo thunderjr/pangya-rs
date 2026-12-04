@@ -140,14 +140,12 @@ fn join(block: &mut [u8; BLOCK_BYTES], left: u32, right: u32) {
 #[must_use]
 pub fn encipher_pad_nul(key: XteaKey, plaintext: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(plaintext.len().next_multiple_of(BLOCK_BYTES));
-    let mut chunks = plaintext.chunks_exact(BLOCK_BYTES);
-    for chunk in chunks.by_ref() {
-        let mut block = [0_u8; BLOCK_BYTES];
-        block.copy_from_slice(chunk);
+    let (blocks, remainder) = plaintext.as_chunks::<BLOCK_BYTES>();
+    for chunk in blocks {
+        let mut block = *chunk;
         encrypt_block(key, &mut block);
         out.extend_from_slice(&block);
     }
-    let remainder = chunks.remainder();
     if !remainder.is_empty() {
         let mut block = [0_u8; BLOCK_BYTES];
         block[..remainder.len()].copy_from_slice(remainder);
@@ -173,9 +171,8 @@ pub fn decipher_trim_nul(key: XteaKey, ciphertext: &[u8]) -> Result<Vec<u8>, Xte
         return Err(XteaLengthError);
     }
     let mut out = Vec::with_capacity(ciphertext.len());
-    for chunk in ciphertext.chunks_exact(BLOCK_BYTES) {
-        let mut block = [0_u8; BLOCK_BYTES];
-        block.copy_from_slice(chunk);
+    for chunk in ciphertext.as_chunks::<BLOCK_BYTES>().0 {
+        let mut block = *chunk;
         decrypt_block(key, &mut block);
         out.extend_from_slice(&block);
     }
