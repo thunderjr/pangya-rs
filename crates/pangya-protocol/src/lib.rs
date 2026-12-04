@@ -19,6 +19,7 @@ mod reader;
 mod registry;
 mod social;
 mod us852_bootstrap;
+mod us852_mail;
 mod us852_match;
 mod us852_room;
 mod writer;
@@ -127,6 +128,14 @@ pub use us852_bootstrap::{
     RetailInventoryClass, RetailInventoryItem, RetailPangBalance, RetailPlayerData,
     RetailPlayerIdentity, RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
+};
+pub use us852_mail::{
+    MAX_RETAIL_MAIL_DELETES, MAX_RETAIL_MAIL_MESSAGE_BYTES, MAX_RETAIL_MAIL_SEND_ITEMS,
+    RETAIL_MAIL_ITEM_BYTES, RETAIL_MAIL_RECORD_BYTES, RetailItemStatusChange,
+    RetailItemStatusUpdate, RetailMailClaimRequest, RetailMailClaimResult, RetailMailDeleteRequest,
+    RetailMailItem, RetailMailRead, RetailMailReadRequest, RetailMailRecord, RetailMailSendItem,
+    RetailMailSendRequest, RetailMailSendResult, RetailMailbox, RetailMailboxAfterDelete,
+    RetailMailboxPage, RetailMailboxRequest, RetailUnreadMail,
 };
 pub use us852_match::{
     MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,

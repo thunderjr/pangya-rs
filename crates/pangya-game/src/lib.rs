@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 pub mod lobby;
+mod mail;
 pub mod match_state;
 pub mod room;
 pub mod stroke_state;
@@ -900,6 +901,11 @@ enum SocialEvent {
         nickname: Vec<u8>,
         card: MemberCard,
     },
+    /// Mail reached this connection's account; it sends the unread list (`0x0210`).
+    MailArrived {
+        target: PlayerConnectionId,
+        account: AccountId,
+    },
 }
 
 #[derive(Clone)]
@@ -1095,6 +1101,21 @@ impl SocialHub {
             nickname: sender_nickname,
             message,
         });
+    }
+    /// Tells an online recipient that mail arrived, as SuperSS's new-mail command does
+    /// (`Game Server/game_server.cpp:3734-3780`).
+    fn notify_mail(&self, recipient: AccountId) {
+        let Ok(members) = self.members.lock() else {
+            return;
+        };
+        for (target, member) in members.iter() {
+            if member.account_id == recipient {
+                let _ = self.events.send(SocialEvent::MailArrived {
+                    target: *target,
+                    account: recipient,
+                });
+            }
+        }
     }
     fn update_card(&self, id: PlayerConnectionId, card: MemberCard) {
         if let Ok(mut members) = self.members.lock()
@@ -1851,6 +1872,7 @@ where
         let mut lounge_enters = LocalRateWindow::new(self.config.limits.rate_window);
         let mut user_info_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
+        let mut mail_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
         let mut macro_updates = LocalRateWindow::new(self.config.limits.rate_window);
 
@@ -2047,6 +2069,14 @@ where
                                             },
                                             nickname: note.sender_nickname,
                                             message: note.message,
+                                        });
+                                    }
+                                    // SuperSS pushes the unread list during login
+                                    // (`GAME/login_manager.cpp:1116-1127`).
+                                    if self.config.retail_bootstrap {
+                                        let _ = self.social.events.send(SocialEvent::MailArrived {
+                                            target: connection_id,
+                                            account: established.account_id,
                                         });
                                     }
                                     presence = Some(guard);
@@ -2488,7 +2518,27 @@ where
                                 self.send(&mut framed, &response).await?;
                             } else if self.config.retail_bootstrap && frame.opcode == RetailGiftPurchaseRequest::OPCODE {
                                 let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
-                                self.refuse_retail_gift(&mut framed, established.account_id, &frame.payload).await?;
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence = retail_purchase_replays.sequence(frame.metadata.salt, payload_digest);
+                                let outcome = self.handle_retail_gift(&mut framed, established, &frame.payload, retail_purchase_scope, sequence).await?;
+                                if let Some(recipient) = outcome.delivered_to { self.social.notify_mail(recipient); }
+                                if outcome.durable_change {
+                                    let account_id = established.account_id;
+                                    let fresh = self.refresh_social_projection(connection_id, account_id).await.map_err(|_| GameRuntimeError::Snapshot)?;
+                                    if let Some(established) = identity.as_mut() { established.card = member_card(&fresh); }
+                                }
+                            } else if self.config.retail_bootstrap && mail::RETAIL_MAIL_OPCODES.contains(&frame.opcode) {
+                                let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
+                                if !mail_requests.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence = retail_purchase_replays.sequence(frame.metadata.salt, payload_digest);
+                                let outcome = self.handle_retail_mail(&mut framed, established, frame.opcode, &frame.payload, retail_purchase_scope, sequence).await?;
+                                if let Some(recipient) = outcome.delivered_to { self.social.notify_mail(recipient); }
+                                if outcome.durable_change {
+                                    let account_id = established.account_id;
+                                    let fresh = self.refresh_social_projection(connection_id, account_id).await.map_err(|_| GameRuntimeError::Snapshot)?;
+                                    if let Some(established) = identity.as_mut() { established.card = member_card(&fresh); }
+                                }
                             } else if self.config.retail_bootstrap && frame.opcode == RetailCookieBalanceRequest::OPCODE {
                                 decode_packet_payload::<RetailCookieBalanceRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
@@ -4860,6 +4910,9 @@ where
             } if targets.contains(&connection_id) => {
                 self.send(framed, &GameChatResponse { nickname, message })
                     .await?;
+            }
+            SocialEvent::MailArrived { target, account } if target == connection_id => {
+                self.push_retail_unread_mail(framed, account).await?;
             }
             SocialEvent::OfflineNote {
                 target,
@@ -8426,49 +8479,6 @@ where
             },
             None => UserStatusResponse::NotFound,
         })
-    }
-
-    /// Refuses a shop gift (`0x001f`) without charging the buyer.
-    ///
-    /// Every reference delivers a gift through the recipient's mailbox: SuperSS commits it with
-    /// `MailBoxManager::sendMessageWithItem` (`Game Server/GAME/channel.cpp:6559`), and K4T's mail
-    /// system owns the recipient check. This server has no mailbox yet (thunderjr/pangya-rs#7), so
-    /// the gift is refused with the status SuperSS sends when mailbox delivery fails, before any
-    /// balance moves (SuperSS refunds at that point; here nothing was taken).
-    async fn refuse_retail_gift(
-        &self,
-        framed: &mut Framed<TcpStream, FrameCodec>,
-        account_id: AccountId,
-        payload: &[u8],
-    ) -> Result<(), GameRuntimeError> {
-        // The body layout is SuperSS's alone (PacketDoc has only a stub), so a body this server
-        // cannot parse is still answered with the same side-effect-free refusal instead of
-        // dropping a real client's session over a gift it would not have delivered anyway.
-        match decode_packet_payload::<RetailGiftPurchaseRequest>(
-            payload,
-            &CompatibilityProfile::US_852,
-            ServiceKind::Game,
-        ) {
-            Ok(request) => tracing::debug!(
-                recipient_uid = request.recipient_uid,
-                lines = request.items.len(),
-                "retail gift refused: no mailbox delivery"
-            ),
-            Err(_) => tracing::debug!(
-                bytes = payload.len(),
-                "retail gift refused: undecoded body, no mailbox delivery"
-            ),
-        }
-        let (pang, cookie) = self.retail_balances(account_id).await?;
-        self.send(
-            framed,
-            &RetailGiftPurchaseResponse {
-                status: RetailGiftPurchaseResponse::MAIL_DELIVERY_FAILED,
-                pang,
-                cookie,
-            },
-        )
-        .await
     }
 
     /// Refuses a purchase without changing anything, reporting the untouched balances.

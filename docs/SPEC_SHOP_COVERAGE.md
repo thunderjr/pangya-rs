@@ -170,7 +170,7 @@ Issue #4. What the server answers while a player is in the shop, each layout cit
 | `0x0098` rare shop open | `0x010b` `50, 0, 0` | pangbox's reply that avoids "No Draws Left". K4T/PacketDoc show `-1, -1, 0` and SuperSS reads a status + `i64` limit; the references disagree. Papel play itself is not implemented. |
 | `0x001d` purchase | `0x00c8`, `0x0096`, `0x00aa`, `0x0068` | SuperSS order. `0x00aa` names the durable inventory row so the client files the item without a relog. No `0x00ec`: every reference reserves it for personal-shop and locker transfers. |
 | `0x0007` gift recipient | `0x00a1` | Found by login name (K4T), K4T's 274-byte body; otherwise the single byte `2`. |
-| `0x001f` gift | `0x006a` status `8` | Every reference delivers gifts by mailbox, which does not exist yet (#7). Refused with SuperSS's mailbox-delivery status before any balance moves. |
+| `0x001f` gift | `0x00c8`, `0x006a {0}` | Bought at the catalog price and delivered to the recipient's mailbox (#7, SuperSS `requestGiftItemShop`); the recipient claims it with `0x0146`. |
 
 Exit criteria: a real US client run that opens the shop and the rare shop, buys one item and sees
 it in My Room without relogging, and gets a clean refusal from the gift dialog.
