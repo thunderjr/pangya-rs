@@ -103,11 +103,12 @@ use pangya_protocol::{
     RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
     RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
     RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
-    RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerStartHole,
-    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
-    RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem,
-    RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened,
-    RetailRateTable, RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
+    RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerLeftNotice,
+    RetailPlayerQuitGame, RetailPlayerStartHole, RetailPlayerStatistics,
+    RetailPlayerStatisticsReport, RetailPointBalance, RetailPracticeShotSync,
+    RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem, RetailPurchaseRequest,
+    RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened, RetailRateTable,
+    RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
     RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest,
     RetailRoomInformationResponse, RetailRoomInformationUser, RetailRoomInvite,
     RetailRoomInviteInfo, RetailRoomInviteInfoResponse, RetailRoomInviteNotification,
@@ -2019,6 +2020,20 @@ where
                         () = shutdown.cancelled() => break Ok(GameTermination::Cancelled),
                         handled = async {
                             match event {
+                                RoomEvent::StrokeInGameRequested(mark) => {
+                                    // The other participant left during the load and completed
+                                    // the barrier; this connection persists the transition its
+                                    // own loading frame would have.
+                                    self.persist_stroke_in_game(
+                                        connection_id,
+                                        room_id.ok_or(GameRuntimeError::Protocol)?,
+                                        mark,
+                                        &shutdown,
+                                        idle_deadline,
+                                    )
+                                    .await
+                                    .map(|()| RoomEventEffect::Remain)
+                                }
                                 RoomEvent::StrokeSettlementRequested(commit) => {
                                     terminal_outbound.begin_persistence_delivery();
                                     self.persist_stroke_commit_by_room(
@@ -2947,6 +2962,45 @@ where
                                     Ok(next) => state = next,
                                     Err(error) => break Err(error),
                                 }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode == RETAIL_C2S_ROOM_LEAVE
+                                && matches!(state, GameState::InStrokeLoading | GameState::InStrokeMatch)
+                            {
+                                // Leaving a match in progress is a quit, not a protocol error.
+                                // pangbox removes the player and answers with the room-leave
+                                // reply while the others play on (`game/room/room.go:952-968`);
+                                // SuperSS's `Versus::deletePlayer` settles the quit the same way a
+                                // dropped connection is settled (`GAME/versus.cpp:98-215`). Reuse
+                                // exactly the disconnect cleanup, then keep the session.
+                                let Some(channel) = current_channel else { break Err(GameRuntimeError::Protocol); };
+                                let outcome = self
+                                    .lobby
+                                    .disconnect_with_work(connection_id, MatchAbortReason::Disconnect)
+                                    .await;
+                                let persisted = match outcome {
+                                    Ok(room::RoomCloseOutcome::M5Abort { request, .. }) => {
+                                        self.persist_cleanup_abort(request).await.map(drop)
+                                    }
+                                    Ok(
+                                        outcome @ (room::RoomCloseOutcome::M6Abort { .. }
+                                        | room::RoomCloseOutcome::M6Settlement { .. }),
+                                    ) => self.persist_connection_stroke_cleanup(outcome, &shutdown).await,
+                                    Ok(room::RoomCloseOutcome::None)
+                                    | Err(RoomError::NotMember | RoomError::RoomNotFound) => Ok(()),
+                                    Err(_) => Err(GameRuntimeError::Protocol),
+                                };
+                                if let Err(error) = persisted { break Err(error); }
+                                room_id = None;
+                                match_context = ConnectionMatchContext::default();
+                                retail_strokes = 0;
+                                retail_stroke_sequence.clear();
+                                self.social.set_room(connection_id, None);
+                                // Nothing the room queued for this member is meant for it now.
+                                while room_events.try_recv().is_ok() {}
+                                self.observer.room(GameRoomObservation::Left);
+                                self.send(&mut framed, &RetailRoomLeave::to_lobby()).await?;
+                                if let Err(error) = self.send_retail_room_list(&mut framed, channel).await { break Err(error); }
+                                state = GameState::InChannel;
                             } else if self.config.retail_bootstrap
                                 && is_retail_match_opcode(frame.opcode)
                             {
@@ -5781,6 +5835,23 @@ where
                     match_context.stroke = None;
                     return Ok(RoomEventEffect::EnterRoom);
                 }
+                RoomEvent::MatchParticipantLeft { from, nickname } => {
+                    self.send(
+                        framed,
+                        &RetailPlayerQuitGame {
+                            connection_id: u32::try_from(from.get()).unwrap_or(0),
+                        },
+                    )
+                    .await?;
+                    self.send(
+                        framed,
+                        &RetailPlayerLeftNotice {
+                            nickname: nickname.as_bytes().to_vec(),
+                        },
+                    )
+                    .await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
                 // An abort pays nothing, and there is no retail frame that says so. The room
                 // is what the client returns to either way.
                 RoomEvent::StrokeAborted(_) => {
@@ -5791,6 +5862,11 @@ where
             }
         }
         match event {
+            // Retail-only notices; the synthetic stroke protocol has no frame for them, and the
+            // in-game persistence request is consumed by the connection loop.
+            RoomEvent::MatchParticipantLeft { .. } | RoomEvent::StrokeInGameRequested(_) => {
+                Ok(RoomEventEffect::Remain)
+            }
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
                 self.observer.room(GameRoomObservation::StateSent);
@@ -7639,7 +7715,8 @@ where
             game_timeout,
             stroke.max_strokes,
         )
-        .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        .map_err(|_| GameRuntimeError::InvalidConfig)?
+        .with_loading_departure_continuing();
         let begin = match self
             .lobby
             .route_stroke(

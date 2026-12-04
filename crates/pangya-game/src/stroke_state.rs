@@ -31,6 +31,9 @@ pub struct StrokeStartPlan {
     turn_timeout: Duration,
     game_timeout: Duration,
     max_strokes: u8,
+    /// Whether a participant leaving during the load lets the others play on (retail) rather
+    /// than aborting the match (the synthetic M6 contract).
+    loading_departure_continues: bool,
 }
 
 impl StrokeStartPlan {
@@ -70,7 +73,16 @@ impl StrokeStartPlan {
             turn_timeout,
             game_timeout,
             max_strokes,
+            loading_departure_continues: false,
         })
+    }
+
+    /// Lets the remaining participants play on when someone leaves during the load, as the
+    /// retail references do; the departed player forfeits once the hole is entered.
+    #[must_use]
+    pub const fn with_loading_departure_continuing(mut self) -> Self {
+        self.loading_departure_continues = true;
+        self
     }
 
     /// Immutable repository begin request.
@@ -199,6 +211,12 @@ pub enum StrokeDeadlineOutcome {
     Aborted(AbortStrokeMatch),
     /// In-game completion automatically prepared settlement.
     Settlement(CommitStrokeMatch),
+    /// A participant left while the hole was loading. The match continues for the others and
+    /// the departed player forfeits as soon as the hole is entered.
+    Departed,
+    /// As [`Self::Departed`], and the departure completed the loading barrier: the durable
+    /// in-game transition must now be persisted by a remaining participant.
+    InGameRequired(MarkStrokeInGame),
 }
 
 /// Loading barrier result.
@@ -311,6 +329,8 @@ struct PlayerState {
     completion: Option<StrokeCompletion>,
     last_action: Option<StrokeShotAction>,
     last_result: Option<StrokeShotResult>,
+    /// Left the match before the hole was entered; forfeits when it is.
+    departed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -459,6 +479,7 @@ impl StrokeMatchState {
                     completion: None,
                     last_action: None,
                     last_result: None,
+                    departed: false,
                 },
                 PlayerState {
                     connection_id: plan.roster[1],
@@ -468,6 +489,7 @@ impl StrokeMatchState {
                     completion: None,
                     last_action: None,
                     last_result: None,
+                    departed: false,
                 },
             ],
             current_hole: 1,
@@ -555,6 +577,24 @@ impl StrokeMatchState {
         active.game_generation = 1;
         active.phase = ActivePhase::AwaitAction;
         Ok(())
+    }
+
+    /// Forfeits a participant who left during the load, once the hole has been entered.
+    ///
+    /// Returns the settlement to persist, or `None` when everyone who loaded is still here.
+    pub fn forfeit_departed(&mut self) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(None);
+        };
+        let Some(departed) = active
+            .players
+            .iter()
+            .find(|player| player.departed)
+            .map(|player| player.connection_id)
+        else {
+            return Ok(None);
+        };
+        self.forfeit(departed, ForfeitReason::Disconnect).map(Some)
     }
 
     /// Accepts only the active player's expected action, with exact replay recognition even later.
@@ -786,6 +826,37 @@ impl StrokeMatchState {
         let active = self.active.as_ref().ok_or(StrokeMatchError::InvalidPhase)?;
         let _index = player_index(active, caller)?;
         match active.phase {
+            // References keep a versus game running for whoever remains when a player leaves
+            // during the load: SuperSS removes the player without ending the game
+            // (`Game Server/GAME/versus.cpp:98-215`) and pangbox only drops them from the roster
+            // (`game/room/room.go:952-968`). Aborting here instead stranded the survivor on the
+            // loading screen with no frame telling it the match had ended.
+            ActivePhase::Loading(mut loaded) if active.plan.loading_departure_continues => {
+                let index = player_index(active, caller)?;
+                let others_remain = active
+                    .players
+                    .iter()
+                    .enumerate()
+                    .any(|(other, player)| other != index && !player.departed);
+                if !others_remain {
+                    let abort = self
+                        .abort(MatchAbortReason::Disconnect)
+                        .ok_or(StrokeMatchError::Invariant)?;
+                    return Ok(StrokeDeadlineOutcome::Aborted(abort));
+                }
+                let active = self.active.as_mut().ok_or(StrokeMatchError::Invariant)?;
+                active.players[index].departed = true;
+                loaded[index] = true;
+                if loaded == [true; 2] {
+                    let begin = active.plan.begin();
+                    let mark = MarkStrokeInGame::new(begin.match_id(), begin.result_key());
+                    active.phase = ActivePhase::LoadingPersistencePending;
+                    Ok(StrokeDeadlineOutcome::InGameRequired(mark))
+                } else {
+                    active.phase = ActivePhase::Loading(loaded);
+                    Ok(StrokeDeadlineOutcome::Departed)
+                }
+            }
             ActivePhase::Starting
             | ActivePhase::Loading(_)
             | ActivePhase::LoadingPersistencePending => {
@@ -1760,25 +1831,94 @@ mod tests {
     }
 
     #[test]
-    fn loading_disconnect_and_timeout_retain_exact_abort() {
-        for deadline in [false, true] {
-            let plan = plan(3);
-            let mut state = StrokeMatchState::new();
-            loading(&mut state, &plan);
-            let outcome = if deadline {
-                state.deadline_expired(StrokeDeadline::Loading)
-            } else {
-                state.disconnect(connection(2))
-            }
+    fn synthetic_loading_disconnect_still_aborts() {
+        let plan = plan(3);
+        let mut state = StrokeMatchState::new();
+        loading(&mut state, &plan);
+        assert!(matches!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Aborted(_))
+        ));
+    }
+
+    #[test]
+    fn loading_timeout_retains_exact_abort() {
+        let plan = plan(3);
+        let mut state = StrokeMatchState::new();
+        loading(&mut state, &plan);
+        let outcome = state
+            .deadline_expired(StrokeDeadline::Loading)
             .unwrap_or_else(|_| unreachable!());
-            let StrokeDeadlineOutcome::Aborted(abort) = outcome else {
-                unreachable!()
-            };
-            assert_eq!(state.pending_abort(), Some(abort));
-            assert_eq!(state.abort(MatchAbortReason::Shutdown), Some(abort));
-            assert!(state.acknowledge_abort(abort).is_ok());
-            assert_eq!(state.phase(), StrokeMatchPhase::Open);
-        }
+        let StrokeDeadlineOutcome::Aborted(abort) = outcome else {
+            unreachable!()
+        };
+        assert_eq!(state.pending_abort(), Some(abort));
+        assert_eq!(state.abort(MatchAbortReason::Shutdown), Some(abort));
+        assert!(state.acknowledge_abort(abort).is_ok());
+        assert_eq!(state.phase(), StrokeMatchPhase::Open);
+    }
+
+    #[test]
+    fn loading_departure_forfeits_once_the_survivor_enters_the_hole() {
+        let plan = plan(3).with_loading_departure_continuing();
+        let mut state = StrokeMatchState::new();
+        loading(&mut state, &plan);
+        assert_eq!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Departed)
+        );
+        let mark = match state.loading_complete(connection(1), 100) {
+            Ok(StrokeLoadingOutcome::PersistenceRequired(mark)) => mark,
+            other => unreachable!("{other:?}"),
+        };
+        assert!(state.confirm_in_game(mark).is_ok());
+        let commit = state
+            .forfeit_departed()
+            .unwrap_or_else(|_| unreachable!())
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(commit.players()[0].place(), StrokePlace::First);
+        assert_eq!(
+            commit.players()[1].completion(),
+            DomainCompletion::Disconnect
+        );
+        assert_eq!(
+            state.forfeit_departed(),
+            Err(StrokeMatchError::InvalidPhase)
+        );
+    }
+
+    #[test]
+    fn departure_that_completes_the_barrier_requires_in_game_persistence() {
+        let plan = plan(3).with_loading_departure_continuing();
+        let mut state = StrokeMatchState::new();
+        loading(&mut state, &plan);
+        assert_eq!(
+            state.loading_complete(connection(1), 100),
+            Ok(StrokeLoadingOutcome::Waiting)
+        );
+        let StrokeDeadlineOutcome::InGameRequired(mark) = state
+            .disconnect(connection(2))
+            .unwrap_or_else(|_| unreachable!())
+        else {
+            unreachable!()
+        };
+        assert!(state.confirm_in_game(mark).is_ok());
+        assert!(matches!(state.forfeit_departed(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn the_last_loading_participant_to_leave_aborts() {
+        let plan = plan(3).with_loading_departure_continuing();
+        let mut state = StrokeMatchState::new();
+        loading(&mut state, &plan);
+        assert_eq!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Departed)
+        );
+        assert!(matches!(
+            state.disconnect(connection(1)),
+            Ok(StrokeDeadlineOutcome::Aborted(_))
+        ));
     }
 
     type Rejection = Box<dyn Fn(&mut StrokeMatchState) -> Result<(), StrokeMatchError>>;
