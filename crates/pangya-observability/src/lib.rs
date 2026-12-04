@@ -978,7 +978,7 @@ impl LoginObserver for M2Metrics {
     }
 
     fn frame(&self, direction: &'static str, opcode: u16, bytes: usize) {
-        let bytes = u64::try_from(bytes).map_or(u64::MAX, |value| value);
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         if direction == "in" {
             self.packets_in.fetch_add(1, Ordering::Relaxed);
             self.plaintext_bytes_in.fetch_add(bytes, Ordering::Relaxed);
@@ -1106,7 +1106,7 @@ impl GameObserver for M2Metrics {
     }
 
     fn frame(&self, direction: &'static str, opcode: u16, bytes: usize) {
-        let bytes = u64::try_from(bytes).map_or(u64::MAX, |value| value);
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         if direction == "in" {
             self.game_packets_in.fetch_add(1, Ordering::Relaxed);
             self.game_bytes_in.fetch_add(bytes, Ordering::Relaxed);
@@ -1164,7 +1164,7 @@ impl GameObserver for M2Metrics {
     }
 
     fn rooms_active(&self, active_count: usize) {
-        let active_count = u64::try_from(active_count).map_or(u64::MAX, |value| value);
+        let active_count = u64::try_from(active_count).unwrap_or(u64::MAX);
         self.game_active_rooms
             .store(active_count, Ordering::Relaxed);
     }
@@ -1221,10 +1221,8 @@ impl GameObserver for M2Metrics {
     }
 
     fn matches_active(&self, active: usize) {
-        self.game_matches_active.store(
-            u64::try_from(active).map_or(u64::MAX, |value| value),
-            Ordering::Relaxed,
-        );
+        self.game_matches_active
+            .store(u64::try_from(active).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn match_event(&self, event: GameMatchObservation) {
@@ -1242,10 +1240,8 @@ impl GameObserver for M2Metrics {
     }
 
     fn stroke_matches_active(&self, active: usize) {
-        self.game_stroke_matches_active.store(
-            u64::try_from(active).map_or(u64::MAX, |value| value),
-            Ordering::Relaxed,
-        );
+        self.game_stroke_matches_active
+            .store(u64::try_from(active).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn stroke_match_event(&self, event: GameMatchObservation) {
@@ -1517,11 +1513,11 @@ fn now_millis() -> u64 {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |duration| duration.as_millis());
-    u64::try_from(millis).map_or(u64::MAX, |value| value)
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 fn duration_millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).map_or(u64::MAX, |value| value)
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Marker retained for the M1 crate-boundary test.
