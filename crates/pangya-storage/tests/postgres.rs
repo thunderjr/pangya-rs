@@ -6016,3 +6016,140 @@ async fn daily_quest_reward_requires_completion_and_is_atomic(pool: PgPool) {
         "a claimed quest is gone, so it cannot pay twice"
     );
 }
+
+/// Issue #9: achievements are created once in catalog order, advance only from the value they
+/// were computed against, complete when every objective cleared, and are invisible to the daily
+/// quest operations.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn achievements_are_created_once_and_advance_atomically(pool: PgPool) {
+    use pangya_domain::{QuestCounterProgress, QuestKind, QuestObjective};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("Achiever", Some("Achiever")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let objective = |objective_type_id, target| QuestObjective {
+        objective_type_id,
+        counter_type_id: 0x6c40_0009,
+        target,
+    };
+    let definitions = vec![
+        (
+            0x4c00_0001,
+            vec![objective(0x7480_02c4, 50), objective(0x7480_02bc, 1)],
+        ),
+        (0x4c00_0002, vec![objective(0x7480_0300, 2)]),
+    ];
+    repository
+        .ensure_achievements(account_id, definitions.clone())
+        .await
+        .expect("create");
+    repository
+        .ensure_achievements(account_id, definitions)
+        .await
+        .expect("second login");
+    let quests = repository
+        .load_quest_progress(account_id)
+        .await
+        .expect("load");
+    assert_eq!(quests.len(), 2, "a second login creates nothing");
+    assert!(
+        quests
+            .iter()
+            .all(|quest| quest.kind == QuestKind::Achievement)
+    );
+    assert_eq!(quests[0].quest_type_id, 0x4c00_0001);
+    assert_eq!(
+        quests[0]
+            .counters
+            .iter()
+            .map(|counter| counter.objective_type_id)
+            .collect::<Vec<_>>(),
+        vec![0x7480_02c4, 0x7480_02bc],
+        "objectives keep catalog order"
+    );
+
+    let first = &quests[0].counters;
+    let second = &quests[1].counters;
+    repository
+        .apply_quest_progress(
+            account_id,
+            vec![
+                QuestCounterProgress {
+                    counter_id: first[0].id,
+                    before: 0,
+                    after: 1,
+                    cleared: false,
+                },
+                QuestCounterProgress {
+                    counter_id: first[1].id,
+                    before: 0,
+                    after: 1,
+                    cleared: true,
+                },
+                // Computed against a value the counter no longer has: skipped.
+                QuestCounterProgress {
+                    counter_id: second[0].id,
+                    before: 7,
+                    after: 9,
+                    cleared: true,
+                },
+            ],
+        )
+        .await
+        .expect("apply");
+    let quests = repository
+        .load_quest_progress(account_id)
+        .await
+        .expect("reload");
+    assert_eq!(quests[0].counters[0].value, 1);
+    assert!(quests[0].counters[0].cleared_at.is_none());
+    assert!(quests[0].counters[1].cleared_at.is_some());
+    assert_eq!(quests[1].counters[0].value, 0, "a stale update is skipped");
+    let status = |id: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM player_quests WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("status")
+        }
+    };
+    assert_eq!(status(quests[0].id).await, "active");
+
+    repository
+        .apply_quest_progress(
+            account_id,
+            vec![QuestCounterProgress {
+                counter_id: quests[1].counters[0].id,
+                before: 0,
+                after: 2,
+                cleared: true,
+            }],
+        )
+        .await
+        .expect("clear");
+    assert_eq!(status(quests[1].id).await, "completed");
+
+    // The daily quest operations never touch an achievement.
+    let dismissed = repository
+        .dismiss_daily_quests(account_id, vec![quests[0].id])
+        .await
+        .expect("dismiss");
+    assert!(dismissed.is_empty());
+    let day = repository
+        .refresh_daily_quests(account_id, 3, vec![0x7800_0004])
+        .await
+        .expect("refresh");
+    assert_eq!(day.quests.len(), 1, "the refresh lists daily quests only");
+    assert_eq!(
+        repository
+            .load_quest_progress(account_id)
+            .await
+            .expect("all")
+            .len(),
+        3
+    );
+}

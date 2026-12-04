@@ -4396,6 +4396,30 @@ pub struct QuestCounter {
     pub value: u32,
     /// Progress that completes the objective.
     pub target: u32,
+    /// When the objective cleared, if it has.
+    pub cleared_at: Option<SystemTime>,
+}
+
+/// Whether a quest row is a daily quest or an achievement.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum QuestKind {
+    /// A `QuestItem.iff` daily quest, offered then accepted.
+    Daily,
+    /// An `Achievement.iff` group, active from creation.
+    Achievement,
+}
+
+/// One counter's new value after a match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuestCounterProgress {
+    /// Per-player counter id.
+    pub counter_id: i64,
+    /// Value before; the update applies only if the stored value still equals it.
+    pub before: u32,
+    /// Value after.
+    pub after: u32,
+    /// Whether this update clears the objective.
+    pub cleared: bool,
 }
 
 /// One objective to create when a quest is accepted.
@@ -4414,9 +4438,11 @@ pub struct QuestObjective {
 pub struct PlayerQuest {
     /// Per-player quest id the client echoes back.
     pub id: i64,
-    /// Quest (`QuestItem.iff`) catalog id.
+    /// Daily quest or achievement.
+    pub kind: QuestKind,
+    /// Quest (`QuestItem.iff`) or achievement (`Achievement.iff`) catalog id.
     pub quest_type_id: u32,
-    /// Whether the player accepted it.
+    /// Whether the player accepted it; achievements are always accepted.
     pub accepted: bool,
     /// Progress counters; empty until accepted.
     pub counters: Vec<QuestCounter>,
@@ -4788,6 +4814,34 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Err(RepositoryError::Storage(
             StorageFault::Unsupported,
         ))))
+    }
+
+    /// Creates the player's achievements once, one counter per objective. A later call with an
+    /// account that already has achievements changes nothing.
+    fn ensure_achievements(
+        &self,
+        _account_id: AccountId,
+        _achievements: Vec<(u32, Vec<QuestObjective>)>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Loads every quest and achievement with its counters.
+    fn load_quest_progress(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<PlayerQuest>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Applies counter progress in one transaction, marking achievements whose objectives all
+    /// cleared as completed. An update whose `before` no longer matches is skipped.
+    fn apply_quest_progress(
+        &self,
+        _account_id: AccountId,
+        _progress: Vec<QuestCounterProgress>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Removes the named quests and their counters, returning them as they were.
