@@ -6923,31 +6923,297 @@ async fn game_retail_shop_surface_answers_from_durable_state(pool: PgPool) {
     gift.u32_le(500);
     gift.u32_le(0);
     send_packet(&mut stream, key, 9, 0x001f, &gift.into_inner()).await;
-    let mut refused = 8_u32.to_le_bytes().to_vec();
-    refused.extend_from_slice(&500_u64.to_le_bytes());
-    refused.extend_from_slice(&7_u64.to_le_bytes());
-    assert_eq!(receive_packet(&mut stream, key).await, (0x006a, refused));
+    // Issue #7: the gift is bought and mailed (SuperSS `requestGiftItemShop`): `0x00c8`, then
+    // `0x006a {0, pang, cookie}`.
+    let mut spent = 0_u64.to_le_bytes().to_vec();
+    spent.extend_from_slice(&500_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00c8, spent));
+    let mut gifted_ok = 0_u32.to_le_bytes().to_vec();
+    gifted_ok.extend_from_slice(&0_u64.to_le_bytes());
+    gifted_ok.extend_from_slice(&7_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x006a, gifted_ok));
     let pang: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
         .bind(buyer.account.id.get())
         .fetch_one(&pool)
         .await
         .expect("buyer pang");
-    assert_eq!(pang, 500, "a refused gift is never charged");
-    let gifted: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    assert_eq!(pang, 0, "the gift is charged at the catalog price");
+    let mailed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mails m JOIN mail_attachments a ON a.mail_id = m.id \
+         WHERE m.recipient_account_id = $1 AND a.item_type_id = $2 AND a.claimed_at IS NULL",
     )
     .bind(friend.account.id.get())
     .bind(0x1000_0001_i64)
     .fetch_one(&pool)
     .await
-    .expect("friend inventory");
-    assert_eq!(gifted, 0);
+    .expect("friend mailbox");
+    assert_eq!(mailed, 1, "the gift waits in the recipient's mailbox");
 
     // The session is still live after every shop request.
     send_packet(&mut stream, key, 10, 0x005c, &[]).await;
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x00ba);
 
     drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Issue #7: a shop gift lands in the recipient's mailbox and reaches the inventory through the
+/// claim's `0x0216` delta; letters, reads, deletes and the unread push all answer over
+/// encrypted TCP, and a malformed mailbox frame never closes the session.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_mailbox_delivers_gifts_letters_and_claims(pool: PgPool) {
+    let buyer = create_account(&pool, "MailBuyer", 0, 0x1000_0000).await;
+    let friend = create_account(&pool, "MailFriend", 0, 0x1000_0000).await;
+    for (account, pang) in [(&buyer, 1000_i64), (&friend, 1000)] {
+        sqlx::query("UPDATE profiles SET pang = $2 WHERE account_id = $1")
+            .bind(account.account.id.get())
+            .bind(pang)
+            .execute(&pool)
+            .await
+            .expect("fund");
+    }
+    let buyer_uid = u32::try_from(buyer.account.id.get()).expect("buyer uid");
+    let friend_uid = u32::try_from(friend.account.id.get()).expect("friend uid");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut gifter, gifter_key, _) =
+        connect_retail_social_client(&pool, address, buyer.account.id, "MailBuyer").await;
+    let (mut friend_stream, friend_key, _) =
+        connect_retail_social_client(&pool, address, friend.account.id, "MailFriend").await;
+
+    // A club (500) and three consumables (3 x 25) as one gift.
+    let mut gift = pangya_protocol::PacketWriter::default();
+    gift.u16_le(0);
+    gift.u32_le(friend_uid);
+    gift.pstring(b"enjoy", 64).expect("message");
+    gift.u8(0);
+    gift.u16_le(2);
+    for (type_id, quantity, price) in [(0x1000_0001_u32, 1_u32, 500_u32), (0x1a00_0001, 3, 75)] {
+        gift.u32_le(u32::MAX);
+        gift.u32_le(type_id);
+        gift.u16_le(0);
+        gift.u16_le(0xffff);
+        gift.u32_le(quantity);
+        gift.u32_le(price);
+        gift.u32_le(0);
+    }
+    send_packet(&mut gifter, gifter_key, 3, 0x001f, &gift.into_inner()).await;
+    let mut spent = 425_u64.to_le_bytes().to_vec();
+    spent.extend_from_slice(&575_u64.to_le_bytes());
+    assert_eq!(
+        receive_packet(&mut gifter, gifter_key).await,
+        (0x00c8, spent)
+    );
+    let (opcode, body) = receive_packet(&mut gifter, gifter_key).await;
+    assert_eq!((opcode, &body[..4]), (0x006a, &[0_u8; 4][..]));
+
+    // The online recipient is told at once (SuperSS new-mail push).
+    let (opcode, unread) = receive_packet(&mut friend_stream, friend_key).await;
+    assert_eq!(opcode, 0x0210);
+    assert_eq!(&unread[..8], &[0, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(unread.len(), 8 + 196);
+    let mail_id = i32::from_le_bytes(unread[8..12].try_into().expect("mail id"));
+    assert!(
+        unread[12..42].starts_with(b"NMailBuyer\0"),
+        "sender is the buyer"
+    );
+    assert!(unread[42..122].starts_with(b"enjoy\0"), "message preview");
+
+    // 0x0143 page 1 -> 0x0211: status, page, pages, count, one 196-byte row.
+    send_packet(
+        &mut friend_stream,
+        friend_key,
+        3,
+        0x0143,
+        &1_i32.to_le_bytes(),
+    )
+    .await;
+    let (opcode, page) = receive_packet(&mut friend_stream, friend_key).await;
+    assert_eq!(opcode, 0x0211);
+    assert_eq!(
+        &page[..16],
+        &[0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+    );
+    let row = &page[16..];
+    assert_eq!(row.len(), 196);
+    assert_eq!(row[136], 0, "not yet read");
+    assert_eq!(&row[137..141], &2_u32.to_le_bytes(), "two attachments");
+    assert_eq!(
+        &row[145..149],
+        &0x1000_0001_u32.to_le_bytes(),
+        "first attachment"
+    );
+
+    // 0x0144 read -> 0x0212.
+    send_packet(
+        &mut friend_stream,
+        friend_key,
+        4,
+        0x0144,
+        &mail_id.to_le_bytes(),
+    )
+    .await;
+    let (opcode, read) = receive_packet(&mut friend_stream, friend_key).await;
+    assert_eq!(opcode, 0x0212);
+    assert_eq!(&read[..4], &[0; 4]);
+    assert_eq!(&read[4..8], &mail_id.to_le_bytes());
+    let mut at = 8;
+    let mut pstr = |bytes: &[u8]| {
+        let len = usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let value = bytes[at + 2..at + 2 + len].to_vec();
+        at += 2 + len;
+        value
+    };
+    assert_eq!(pstr(&read), b"NMailBuyer");
+    assert_eq!(pstr(&read).len(), 19, "YYYY-MM-DD hh:mm:ss");
+    assert_eq!(pstr(&read), b"enjoy");
+    assert_eq!(read[at], 1);
+    assert_eq!(&read[at + 1..at + 5], &2_u32.to_le_bytes());
+    assert_eq!(read.len(), at + 5 + 2 * 55);
+
+    // 0x0146 claim -> 0x0216 deltas, then 0x0214 {0}; the items are in the inventory.
+    send_packet(
+        &mut friend_stream,
+        friend_key,
+        5,
+        0x0146,
+        &mail_id.to_le_bytes(),
+    )
+    .await;
+    let (opcode, delta) = receive_packet(&mut friend_stream, friend_key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(&delta[4..8], &2_u32.to_le_bytes());
+    assert_eq!(delta.len(), 8 + 2 * 50);
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await,
+        (0x0214, vec![0; 4])
+    );
+    let club: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = 268435457",
+    )
+    .bind(friend.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("claimed club");
+    assert_eq!(
+        &delta[13..17],
+        &u32::try_from(club).expect("slot").to_le_bytes()
+    );
+    let stack: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = 436207617",
+    )
+    .bind(friend.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("claimed consumables");
+    assert_eq!(stack, 3);
+    // A second claim finds nothing to take (SuperSS status 1).
+    send_packet(
+        &mut friend_stream,
+        friend_key,
+        6,
+        0x0146,
+        &mail_id.to_le_bytes(),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await,
+        (0x0214, 1_u32.to_le_bytes().to_vec())
+    );
+
+    // 0x0145 letter -> 0x00c8 {900, 100}, 0x0213 {0}; the buyer is pushed 0x0210.
+    let mut letter = pangya_protocol::PacketWriter::default();
+    letter.u32_le(friend_uid);
+    letter.u32_le(buyer_uid);
+    letter.pstring(b"NMailBuyer", 64).expect("name");
+    letter.u16_le(0);
+    letter.pstring(b"thanks", 512).expect("body");
+    letter.u64_le(100);
+    letter.u8(0);
+    send_packet(
+        &mut friend_stream,
+        friend_key,
+        7,
+        0x0145,
+        &letter.into_inner(),
+    )
+    .await;
+    let mut spent = 900_u64.to_le_bytes().to_vec();
+    spent.extend_from_slice(&100_u64.to_le_bytes());
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await,
+        (0x00c8, spent)
+    );
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await,
+        (0x0213, vec![0; 4])
+    );
+    let (opcode, pushed) = receive_packet(&mut gifter, gifter_key).await;
+    assert_eq!((opcode, &pushed[4..8]), (0x0210, &1_u32.to_le_bytes()[..]));
+    assert!(pushed[12..42].starts_with(b"NMailFriend\0"));
+
+    // 0x0147 delete [1 id, page 1] -> 0x0215, now empty.
+    let mut delete = 1_u32.to_le_bytes().to_vec();
+    delete.extend_from_slice(&mail_id.to_le_bytes());
+    delete.extend_from_slice(&1_u32.to_le_bytes());
+    send_packet(&mut friend_stream, friend_key, 8, 0x0147, &delete).await;
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await,
+        (0x0215, vec![0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+    );
+
+    // A malformed mailbox frame is answered with SuperSS's error code, and the session lives.
+    send_packet(&mut friend_stream, friend_key, 9, 0x0143, &[1, 0]).await;
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await,
+        (0x0211, 2_u32.to_le_bytes().to_vec())
+    );
+    send_packet(&mut friend_stream, friend_key, 10, 0x005c, &[]).await;
+    assert_eq!(
+        receive_packet(&mut friend_stream, friend_key).await.0,
+        0x00ba
+    );
+
+    // The buyer's unread letter is pushed again at the next login.
+    drop(gifter);
+    let token = issue_token(
+        &pool,
+        buyer.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut again, again_key) = connect_game_retail(address).await;
+    send_typed(
+        &mut again,
+        again_key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"MailBuyer".to_vec(),
+            user_id: buyer_uid,
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut again, again_key).await;
+    }
+    // Social events, this push included, are delivered once the client has picked a channel.
+    send_packet(&mut again, again_key, 2, 4, &[1]).await;
+    let login = drain_frames(&mut again, again_key, Duration::from_millis(1500)).await;
+    assert!(
+        login
+            .iter()
+            .any(|(opcode, body)| *opcode == 0x0210 && body[4..8] == 1_u32.to_le_bytes()),
+        "unread mail is pushed at login: {:04x?}",
+        login.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>()
+    );
+
+    drop(again);
+    drop(friend_stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }

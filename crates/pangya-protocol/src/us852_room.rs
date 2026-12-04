@@ -1105,6 +1105,8 @@ pub const MAX_RETAIL_GIFT_MESSAGE_BYTES: usize = 128;
 pub struct RetailGiftPurchaseRequest {
     /// Recipient account id, as returned by the `0x00a1` recipient check.
     pub recipient_uid: u32,
+    /// Message delivered with the gift.
+    pub message: Vec<u8>,
     /// Requested line items.
     pub items: Vec<RetailPurchaseItem>,
 }
@@ -1119,7 +1121,7 @@ impl DecodePacket for RetailGiftPurchaseRequest {
         check_decode_profile(profile, reader)?;
         let _option = reader.u16_le()?;
         let recipient_uid = reader.u32_le()?;
-        let _message = reader.pstring(MAX_RETAIL_GIFT_MESSAGE_BYTES)?;
+        let message = reader.pstring(MAX_RETAIL_GIFT_MESSAGE_BYTES)?.to_vec();
         let _option2 = reader.u8()?;
         let count = usize::from(reader.u16_le()?);
         if count > MAX_RETAIL_PURCHASE_ITEMS {
@@ -1131,6 +1133,7 @@ impl DecodePacket for RetailGiftPurchaseRequest {
         }
         Ok(Self {
             recipient_uid,
+            message,
             items,
         })
     }

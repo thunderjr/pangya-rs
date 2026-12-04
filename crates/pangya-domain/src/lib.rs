@@ -4514,6 +4514,126 @@ pub struct RecentPlayer {
 /// Maximum persisted recent-player entries per account.
 pub const MAX_RECENT_PLAYERS: usize = 20;
 
+/// Mails listed per mailbox page. SuperSS `NUM_OF_EMAIL_PER_PAGE`
+/// (`Game Server/GAME/player_mail_box.hpp:25`); K4T asks its procedure for 20 as well
+/// (`Functions/MailBoxCoreSystem.cs:31`).
+pub const MAILS_PER_PAGE: u32 = 20;
+/// Unread mails pushed at once. SuperSS `LIMIT_OF_UNREAD_EMAIL`
+/// (`Game Server/GAME/player_mail_box.hpp:26`).
+pub const MAX_UNREAD_MAILS: u32 = 300;
+/// Attachments one mail may carry. SuperSS refuses more than four on send
+/// (`Game Server/GAME/channel.cpp:13772`).
+pub const MAX_MAIL_ATTACHMENTS: usize = 4;
+/// Longest stored mail body, in bytes.
+pub const MAX_MAIL_MESSAGE_BYTES: usize = 512;
+
+/// One unclaimed item attached to a mail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailAttachment {
+    /// Catalog type id.
+    pub item_type_id: ItemTypeId,
+    /// Quantity delivered on claim.
+    pub quantity: u32,
+}
+
+/// One mailbox list row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MailSummary {
+    /// Mail id, as the client addresses it.
+    pub id: i64,
+    /// Sender display name.
+    pub sender_name: String,
+    /// Raw message bytes, as the sender's client wrote them.
+    pub message: Vec<u8>,
+    /// Times the recipient opened it.
+    pub visit_count: u32,
+    /// Whether the recipient opened it.
+    pub read: bool,
+    /// Unclaimed attachment count.
+    pub attachment_count: u32,
+    /// First unclaimed attachment, which the list shows.
+    pub first_attachment: Option<MailAttachment>,
+}
+
+/// One mailbox page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MailboxPage {
+    /// Pages the mailbox holds, at least one.
+    pub total_pages: u32,
+    /// Rows on the requested page, newest first.
+    pub mails: Vec<MailSummary>,
+}
+
+/// One opened mail.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MailDetail {
+    /// Mail id.
+    pub id: i64,
+    /// Sender display name.
+    pub sender_name: String,
+    /// When it was sent.
+    pub sent_at: SystemTime,
+    /// Raw message bytes.
+    pub message: Vec<u8>,
+    /// Unclaimed attachments.
+    pub attachments: Vec<MailAttachment>,
+}
+
+/// Why a mail is sent; it decides which balance check and ledger reason apply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailKind {
+    /// A player letter (`0x0145`).
+    Letter,
+    /// A shop gift (`0x001f`): the attachments were bought for the recipient.
+    Gift,
+}
+
+/// A mail to commit: the sender is debited `pang_cost` and the recipient receives the mail in
+/// one transaction. Replaying the same `operation_id` returns the original commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MailSend {
+    /// Idempotency key.
+    pub operation_id: EconomyOperationId,
+    /// Paying sender.
+    pub sender: AccountId,
+    /// Sender display name shown to the recipient.
+    pub sender_name: String,
+    /// Recipient account.
+    pub recipient: AccountId,
+    /// Letter or gift.
+    pub kind: MailKind,
+    /// Raw message bytes.
+    pub message: Vec<u8>,
+    /// Pang debited from the sender.
+    pub pang_cost: u64,
+    /// Items created for the recipient; only gifts carry them.
+    pub attachments: Vec<MailAttachment>,
+}
+
+/// A committed mail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailSendCommit {
+    /// New mail id.
+    pub mail_id: i64,
+    /// Sender Pang balance after the debit.
+    pub sender_pang: u64,
+    /// Whether this replayed an earlier commit.
+    pub replayed: bool,
+}
+
+/// One inventory row an attachment claim created or stacked onto.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailClaimedItem {
+    /// Inventory row.
+    pub inventory_id: InventoryItemId,
+    /// Catalog type id.
+    pub item_type_id: ItemTypeId,
+    /// Quantity before the claim.
+    pub quantity_before: u32,
+    /// Quantity after the claim.
+    pub quantity_after: u32,
+}
+
 /// An active account a retail gift may be addressed to.
 ///
 /// Resolved from the login name the client types into the gift dialog, as K4T does
@@ -4552,6 +4672,76 @@ pub trait PlayerRepository: Send + Sync {
         _recent: RecentPlayer,
     ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Loads one mailbox page, newest first. A page past the end is empty.
+    fn mailbox_page(
+        &self,
+        _account_id: AccountId,
+        _page: u32,
+    ) -> RepositoryFuture<'_, Result<MailboxPage, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(MailboxPage {
+            total_pages: 1,
+            mails: Vec::new(),
+        })))
+    }
+
+    /// Loads up to [`MAX_UNREAD_MAILS`] unopened mails, newest first.
+    fn unread_mails(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<MailSummary>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Opens one mail the account owns, marking it read and counting the visit.
+    fn read_mail(
+        &self,
+        _account_id: AccountId,
+        _mail_id: i64,
+    ) -> RepositoryFuture<'_, Result<Option<MailDetail>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Lists the unclaimed attachments of one mail the account owns, without marking it read.
+    fn mail_attachments(
+        &self,
+        _account_id: AccountId,
+        _mail_id: i64,
+    ) -> RepositoryFuture<'_, Result<Option<Vec<MailAttachment>>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Deletes mails the account owns; ids it does not own are ignored.
+    fn delete_mails(
+        &self,
+        _account_id: AccountId,
+        _mail_ids: Vec<i64>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Debits the sender and delivers one mail atomically, replaying a repeated operation.
+    fn send_mail(
+        &self,
+        _mail: MailSend,
+    ) -> RepositoryFuture<'_, Result<MailSendCommit, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Other,
+        ))))
+    }
+
+    /// Moves every unclaimed attachment of one mail into the account's inventory atomically.
+    ///
+    /// `definitions` are the catalog definitions of the attachments the caller read; the claim
+    /// is refused with [`RepositoryError::CorruptData`] unless they cover every unclaimed one.
+    fn claim_mail(
+        &self,
+        _account_id: AccountId,
+        _mail_id: i64,
+        _definitions: Vec<ItemDefinition>,
+    ) -> RepositoryFuture<'_, Result<Vec<MailClaimedItem>, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::NotFound)))
     }
 
     /// Resolves an active, set-up account by login name for the retail gift recipient check.
