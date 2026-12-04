@@ -21,6 +21,7 @@ mod social;
 mod us852_bootstrap;
 mod us852_character;
 mod us852_inventory;
+mod us852_mail;
 mod us852_match;
 mod us852_match_relay;
 mod us852_room;
@@ -144,6 +145,14 @@ pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
     RetailRentalDelete, RetailRentalExtend, RetailRentalRequest, RetailRentalResult,
+};
+pub use us852_mail::{
+    MAX_RETAIL_MAIL_DELETES, MAX_RETAIL_MAIL_MESSAGE_BYTES, MAX_RETAIL_MAIL_SEND_ITEMS,
+    RETAIL_MAIL_ITEM_BYTES, RETAIL_MAIL_RECORD_BYTES, RetailItemStatusChange,
+    RetailItemStatusUpdate, RetailMailClaimRequest, RetailMailClaimResult, RetailMailDeleteRequest,
+    RetailMailItem, RetailMailRead, RetailMailReadRequest, RetailMailRecord, RetailMailSendItem,
+    RetailMailSendRequest, RetailMailSendResult, RetailMailbox, RetailMailboxAfterDelete,
+    RetailMailboxPage, RetailMailboxRequest, RetailUnreadMail,
 };
 pub use us852_match::{
     MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,
