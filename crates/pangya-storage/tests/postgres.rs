@@ -4223,6 +4223,69 @@ async fn purchase_concurrent_with_m5_reward_preserves_exact_balance_arithmetic(p
     );
 }
 
+/// thunderjr/pangya-rs#62: a stroke settlement and a shop purchase by one of its players must
+/// both commit. The settlement locks `profiles` and then takes `FOR KEY SHARE` on `accounts` for
+/// its ledger foreign keys, while the purchase locks `accounts` and then `profiles`; with the
+/// account lock taken `FOR UPDATE` that is a lock-order cycle PostgreSQL resolves by aborting one
+/// side with `40P01`.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn stroke_settlement_concurrent_with_purchase_both_commit(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let buyer = repository
+        .create_account(account("SettleBuyer", Some("SettleBuyer")))
+        .await
+        .expect("buyer");
+    let peer = repository
+        .create_account(account("SettlePeer", Some("SettlePeer")))
+        .await
+        .expect("peer");
+    sqlx::query("UPDATE profiles SET pang = 1000 WHERE account_id = $1")
+        .bind(buyer.account.id.get())
+        .execute(&pool)
+        .await
+        .expect("fund buyer");
+    let begin = stroke_begin(buyer.account.id, peer.account.id);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let purchase = PurchaseRequest {
+        account_id: buyer.account.id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        catalog: economy_catalog(),
+        definition: durable_club_definition(),
+        quantity: 1,
+    };
+    let (settled, bought) = tokio::join!(
+        repository.commit_stroke_match(stroke_commit(
+            &begin,
+            (2, StrokePlace::First, StrokeCompletion::Holed),
+            (4, StrokePlace::Second, StrokeCompletion::StrokeCap),
+        )),
+        repository.purchase(purchase)
+    );
+    let settled = settled.expect("settlement commits");
+    let EconomyCommit::Committed(_) = bought.expect("purchase commits") else {
+        panic!("purchase must commit");
+    };
+    let reward = settled
+        .players()
+        .iter()
+        .find(|player| player.participant().account_id() == buyer.account.id)
+        .map(|player| player.pang_reward())
+        .expect("buyer result");
+    let balance: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(buyer.account.id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("balance");
+    assert_eq!(
+        u64::try_from(balance).expect("nonnegative"),
+        1000 + reward - 500
+    );
+}
+
 #[sqlx::test(migrations = false)]
 async fn m7_forward_migration_preserves_legacy_inventory_projection(pool: PgPool) {
     for migration in [

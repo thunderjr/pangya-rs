@@ -670,8 +670,9 @@ impl PgRepository {
         // starter grant and from a purchase forever after.
         let acquisition = format!("admin.{}", Uuid::new_v4().simple());
         let mut transaction = self.pool.begin().await.map_err(admin_db_error)?;
+        // `FOR NO KEY UPDATE` for the same reason as `lock_active_account` (#62).
         sqlx::query_scalar!(
-            "SELECT id FROM accounts WHERE id = $1 FOR UPDATE",
+            "SELECT id FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
             request.account_id.get()
         )
         .fetch_optional(&mut *transaction)

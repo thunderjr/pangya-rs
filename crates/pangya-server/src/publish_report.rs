@@ -204,15 +204,13 @@ mod tests {
         }
     }
 
-    /// Enough uniqueness for parallel test runs without pulling `uuid` into this crate's
-    /// non-dev dependency set.
+    /// A directory name unique across the parallel processes nextest starts.
+    ///
+    /// Wall-clock nanos plus the thread id was not: every nextest test process has thread id 1,
+    /// and macOS clocks resolve to microseconds, so two tests started together shared one
+    /// directory and one deleted the other's files (thunderjr/pangya-rs#62).
     fn uuid_like() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or_default();
-        format!("{nanos}-{:?}", std::thread::current().id()).replace(['(', ')', ' '], "")
+        format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())
     }
 
     mod tempdir {
