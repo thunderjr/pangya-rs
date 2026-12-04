@@ -2252,6 +2252,20 @@ where
                                 }
                             } else if self.config.retail_bootstrap
                                 && matches!(frame.opcode, RETAIL_C2S_EQUIPMENT_LOBBY | RETAIL_C2S_EQUIPMENT_ROOM)
+                                // In-match 0x000b/0x000c are loading-equipment synchronization,
+                                // explicitly accepted without a reply by the retail match
+                                // allowlist. Let them reach that handler rather than rejecting a
+                                // valid five-byte room body because the actor has entered its
+                                // loading state. PacketDoc `gameservice/client/000c.ksy:24-80`
+                                // and the real-client sequence in
+                                // `docs/evidence/REAL_CLIENT_PRACTICE_2026-08-09.md:32-42`.
+                                && !matches!(
+                                    state,
+                                    GameState::InMatchLoading
+                                        | GameState::InMatch
+                                        | GameState::InStrokeLoading
+                                        | GameState::InStrokeMatch
+                                )
                                 // The existing retail practice start also uses 0x000c with the
                                 // reference-defined type-7 four-word body; preserve that full
                                 // lifecycle path rather than stealing its start frame.
@@ -7020,12 +7034,13 @@ where
             wind,
         )
         .map_err(|_| GameRuntimeError::InvalidConfig)?;
-        // The room profile is authoritative for both the advertised and enforced deadlines.
-        // Process-wide values remain the loading fallback and stroke-count safety cap; using
-        // those turn/game defaults here made a 0x000a timer edit cosmetic.
+        // The live room timer is authoritative. Versus and chat carry a whole-game timer on
+        // the wire, but PacketDoc identifies it as unused; use the checked stroke configuration
+        // for that actor deadline instead of turning the retained zero wire value into an invalid
+        // duration. Room announcements continue to use the untouched profile value.
         let profile = snapshot.summary().profile();
         let shot_timeout = Duration::from_millis(u64::from(profile.shot_timer_ms));
-        let game_timeout = Duration::from_millis(u64::from(profile.game_timer_ms));
+        let game_timeout = retail_stroke_game_timeout(profile, stroke.game_timeout);
         let plan = StrokeStartPlan::new(
             begin,
             [first.connection_id(), second.connection_id()],
@@ -8413,10 +8428,7 @@ where
                 // overwrite the requested course or hole card.
                 if !matches!(request.hole_count, 1 | 3 | 6 | 9 | 18)
                     || !is_retail_course_value(request.course)
-                    || request.shot_timer_ms == 0
-                    || request.game_timer_ms == 0
-                    || request.shot_timer_ms > 3_600_000
-                    || request.game_timer_ms > 3_600_000
+                    || !retail_room_create_has_valid_timers(&request)
                 {
                     return self.reject_retail_join(framed, state).await;
                 }
@@ -8610,8 +8622,11 @@ where
                 }
                 if !matches!(profile_update.hole_count, 1 | 3 | 6 | 9 | 18)
                     || !is_retail_course_value(profile_update.course)
-                    || profile_update.shot_timer_ms == 0
-                    || profile_update.game_timer_ms == 0
+                    || !retail_room_has_valid_timers(
+                        profile_update.mode,
+                        profile_update.shot_timer_ms,
+                        profile_update.game_timer_ms,
+                    )
                 {
                     return Err(GameRuntimeError::Protocol);
                 }
@@ -9929,6 +9944,43 @@ fn is_retail_course_value(course: u8) -> bool {
     matches!(course, 0x00..=0x0b | 0x0d..=0x10 | 0x12..=0x14 | 0x7f)
 }
 
+/// Validates the timer which is live for the requested retail room family.
+///
+/// Versus and chat use the shot timer, while tournament-shaped rooms use the whole-game
+/// timer. Both wire fields remain bounded when present; retaining the former requirement for
+/// unknown room types avoids assigning semantics that the profile does not define.
+fn retail_room_create_has_valid_timers(request: &RetailRoomCreate) -> bool {
+    retail_room_has_valid_timers(
+        request.room_type,
+        request.shot_timer_ms,
+        request.game_timer_ms,
+    )
+}
+
+fn retail_room_has_valid_timers(room_type: u8, shot_timer_ms: u32, game_timer_ms: u32) -> bool {
+    const MAX_RETAIL_ROOM_TIMER_MS: u32 = 3_600_000;
+    let timer_is_bounded = |timer_ms: u32| timer_ms <= MAX_RETAIL_ROOM_TIMER_MS;
+    if !timer_is_bounded(shot_timer_ms) || !timer_is_bounded(game_timer_ms) {
+        return false;
+    }
+    match RetailRoomType::from_wire(room_type) {
+        Some(RetailRoomType::Versus | RetailRoomType::Chat) => shot_timer_ms != 0,
+        Some(RetailRoomType::Tournament | RetailRoomType::Battle | RetailRoomType::Practice) => {
+            game_timer_ms != 0
+        }
+        None => shot_timer_ms != 0 && game_timer_ms != 0,
+    }
+}
+
+/// Selects the actor's whole-game deadline without changing the room's announced wire profile.
+fn retail_stroke_game_timeout(profile: RoomProfile, configured_game_timeout: Duration) -> Duration {
+    match RetailRoomType::from_wire(profile.mode) {
+        Some(RetailRoomType::Versus | RetailRoomType::Chat) => configured_game_timeout,
+        Some(RetailRoomType::Tournament | RetailRoomType::Battle | RetailRoomType::Practice)
+        | None => Duration::from_millis(u64::from(profile.game_timer_ms)),
+    }
+}
+
 fn retail_room_wire_modes(semantic_mode: u8) -> (u8, u8) {
     if semantic_mode == RetailRoomType::Practice as u8 {
         (
@@ -10232,6 +10284,108 @@ mod tests {
     };
 
     use super::*;
+
+    /// Decodes the documented `0x0008` layout so timer validation covers the client wire shape,
+    /// rather than a hand-built request.
+    fn decoded_retail_room_create(
+        room_type: RetailRoomType,
+        shot_timer_ms: u32,
+        game_timer_ms: u32,
+    ) -> RetailRoomCreate {
+        let mut writer = PacketWriter::default();
+        writer.u8(0);
+        writer.u32_le(shot_timer_ms);
+        writer.u32_le(game_timer_ms);
+        writer.u8(4);
+        writer.u8(room_type as u8);
+        writer.u8(3);
+        writer.u8(1);
+        writer.bytes(&[0; 5]);
+        writer.pstring(b"Retail Stroke", 64).expect("name");
+        writer.pstring(b"", 64).expect("password");
+        decode_packet_payload::<RetailRoomCreate>(
+            &writer.into_inner(),
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .expect("documented retail room-create layout")
+    }
+
+    #[test]
+    fn retail_room_create_accepts_reference_stroke_without_game_timer() {
+        // `US852_TOURNAMENT_MODE.md` §1.3, citing PacketDoc `client/0008.ksy:28-33`,
+        // identifies shot_timer_ms as the live timer for versus. These are the observed
+        // US852 UI values for a three-hole Stroke room with the 120-second selection.
+        let request = decoded_retail_room_create(RetailRoomType::Versus, 120_000, 0);
+
+        assert!(retail_room_create_has_valid_timers(&request));
+    }
+
+    #[test]
+    fn retail_room_create_rejects_zero_or_out_of_range_live_shot_timer() {
+        for shot_timer_ms in [0, 3_600_001] {
+            let request = decoded_retail_room_create(RetailRoomType::Versus, shot_timer_ms, 0);
+            assert!(
+                !retail_room_create_has_valid_timers(&request),
+                "invalid live shot timer {shot_timer_ms} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn retail_room_create_preserves_tournament_game_timer_requirement() {
+        let valid = decoded_retail_room_create(RetailRoomType::Tournament, 0, 900_000);
+        assert!(retail_room_create_has_valid_timers(&valid));
+
+        let missing_game_timer = decoded_retail_room_create(RetailRoomType::Tournament, 120_000, 0);
+        assert!(!retail_room_create_has_valid_timers(&missing_game_timer));
+    }
+
+    #[tokio::test]
+    async fn retail_stroke_plan_uses_configured_game_timeout_for_versus_zero_wire_timer() {
+        let profile = RoomProfile {
+            mode: RetailRoomType::Versus as u8,
+            course: 1,
+            hole_count: 3,
+            shot_timer_ms: 120_000,
+            game_timer_ms: 0,
+            ..RoomProfile::default()
+        };
+        assert!(retail_room_has_valid_timers(
+            profile.mode,
+            profile.shot_timer_ms,
+            profile.game_timer_ms,
+        ));
+        let service =
+            test_stroke_service(Arc::new(FakeRepository::default()), Duration::from_secs(1));
+        let stroke = service.config.stroke_two.unwrap_or_else(|| unreachable!());
+        let base = test_stroke_plan(&service, 1);
+        let game_timeout = retail_stroke_game_timeout(profile, stroke.game_timeout);
+        let plan = StrokeStartPlan::new(
+            base.begin().clone(),
+            *base.roster(),
+            base.loading_timeout(),
+            Duration::from_millis(u64::from(profile.shot_timer_ms)),
+            game_timeout,
+            base.max_strokes(),
+        )
+        .expect("real three-hole versus profile prepares with configured game fallback");
+
+        assert_eq!(profile.game_timer_ms, 0, "retained room-announcement value");
+        assert_eq!(plan.turn_timeout(), Duration::from_secs(120));
+        assert_eq!(plan.game_timeout(), stroke.game_timeout);
+
+        let tournament = RoomProfile {
+            mode: RetailRoomType::Tournament as u8,
+            game_timer_ms: 900_000,
+            ..profile
+        };
+        assert_eq!(
+            retail_stroke_game_timeout(tournament, stroke.game_timeout),
+            Duration::from_secs(900),
+            "Tournament retains its live whole-game timer"
+        );
+    }
 
     #[test]
     fn gm_oid_resolves_authoritative_live_connection_and_cancels_only_that_token() {
