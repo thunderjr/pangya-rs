@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT o.account_id, o.character_id, o.direction, o.stat, o.pang_cost, o.result_pang_balance, o.result_power, o.result_control, o.result_accuracy, o.result_spin, o.result_curve, c.item_type_id FROM character_stat_operations o JOIN characters c ON c.account_id = o.account_id AND c.id = o.character_id WHERE o.operation_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "character_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "direction",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "stat",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 4,
+        "name": "pang_cost",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "result_pang_balance",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "result_power",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 7,
+        "name": "result_control",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 8,
+        "name": "result_accuracy",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 9,
+        "name": "result_spin",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 10,
+        "name": "result_curve",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 11,
+        "name": "item_type_id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "40b23b16aee7d569103d0f9f23641c2864e0555b7ded68f72fda35310cf18e04"
+}

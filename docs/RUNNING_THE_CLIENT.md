@@ -81,7 +81,7 @@ digest:
 ```bash
 python3 -c "
 import struct, hashlib
-for n in ['Character','ClubSet','Ball','Item','Part','Course']:
+for n in ['Character','ClubSet','Ball','Item','Part','Course','Enchant']:
     d = open(f'local-data/us851-data/iff/{n}.iff','rb').read()
     c,b,v = struct.unpack_from('<HHI', d, 0)
     print(n, 'count=%d binding=%d version=%d record_size=%d' % (c,b,v,(len(d)-8)//c),
@@ -97,15 +97,21 @@ manifest_version = 3
 [[files]]
 filename = "Character.iff"
 sha256 = "<digest>"
-kind = "character"      # character | club_set | ball | consumable | character_part | course
+kind = "character"      # character | club_set | ball | consumable | character_part | course | enchant
 count = 10
 binding = 0
 version = 13
 record_size = 380
 ```
 
-`Item.iff` maps to `kind = "consumable"` and `Part.iff` to `kind = "character_part"`.
-`character`, `club_set`, and `ball` are required; the rest are optional.
+`Item.iff` maps to `kind = "consumable"`, `Part.iff` to `kind = "character_part"` and
+`Enchant.iff` to `kind = "enchant"`. `character`, `club_set`, and `ball` are required; the rest
+are optional.
+
+`Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17). Without it every
+upgrade is refused with SuperSS-Dev's "no enchant" status `0x05200504` — the client stays
+connected, nothing is charged. `Part.iff` is what opens upgrade slots: a stat can be raised only
+as far as the worn, owned parts' slot counts allow, so a character in starter clothes has none.
 
 Note the loader keeps the `.iff` extension out of the repository entirely — the asset guard
 rejects that extension anywhere it scans, and `local-data/` is pruned from the scan.

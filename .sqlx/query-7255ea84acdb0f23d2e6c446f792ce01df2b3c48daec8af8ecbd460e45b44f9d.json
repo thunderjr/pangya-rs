@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE characters SET stat_power = $3, stat_control = $4, stat_accuracy = $5, stat_spin = $6, stat_curve = $7 WHERE account_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int2",
+        "Int2",
+        "Int2",
+        "Int2",
+        "Int2"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7255ea84acdb0f23d2e6c446f792ce01df2b3c48daec8af8ecbd460e45b44f9d"
+}

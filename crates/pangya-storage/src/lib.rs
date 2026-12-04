@@ -18,26 +18,27 @@ use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, Account,
     AccountAggregate, AccountBalances, AccountId, AccountRepository, AccountStatus,
     AuthenticatedSession, AuthenticationRecord, BalanceGrant, BeginSoloMatch,
-    BeginSoloMatchOutcome, BeginStrokeMatch, BeginStrokeMatchOutcome, Character, CharacterId,
-    CommitSoloHole, CommitStrokeMatch, ConsumeHandover, ConsumeItem, ConsumeItemResult,
-    CredentialHash, EconomyCommit, EconomyError, EconomyOperationId, EconomyRepository,
-    EquipmentChange, EquipmentChangeResult, EquipmentSet, EquipmentSetId, GiftRecipient,
-    HandoverDigest, HandoverError, HandoverRepository, IncompleteMatchAbortLimit, InventoryClass,
-    InventoryDurability, InventoryItem, InventoryItemId, ItemDurability, ItemKind, ItemSale,
-    ItemStacking, ItemTypeId, LoginBonusClaim, LoginBonusReward, MAX_PLAYER_CHARACTERS,
-    MAX_PLAYER_INVENTORY, MAX_RECENT_PLAYERS, MAX_STARTER_ITEMS, MarkSoloInGame,
-    MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate,
-    MatchAbortReason, MatchId, MatchRepository, MatchRepositoryError, MatchResultKey,
-    MessageEligibilityRepository, MyRoomFurniture, MyRoomProjection, NewAccount, NewHandover,
-    NewMessageEligibility, Nickname, NoopStorageObserver, NormalizedNickname, NormalizedUsername,
-    OfflineNote, OfflineNoteClaim, OfflineNoteCommit, OfflineNoteRequest, PlayerRepository,
-    PlayerSnapshot, Profile, PurchaseRequest, PurchaseResult, RecentPlayer, RepairItem,
-    RepairItemResult, RepositoryError, RepositoryFuture, RetailEquipmentChange,
-    RetailEquipmentState, ServerBalances, ServiceKind, SetupState, SoloMatchResult, StarterGrant,
-    StarterKey, StorageFault, StorageFaulted, StorageObserver, StrokeCompletion, StrokeCount,
-    StrokeMatchResult, StrokePlace, StrokePlayerCommit, StrokePlayerResult, StrokeReward,
-    StrokeRosterOrder, Weather, WindConditions, synthetic_solo_reward_v1,
-    synthetic_stroke_reward_v1,
+    BeginSoloMatchOutcome, BeginStrokeMatch, BeginStrokeMatchOutcome, CHARACTER_STAT_COUNT,
+    Character, CharacterId, CharacterPartSlots, CharacterProgress, CharacterStatChange,
+    CharacterStatChangeResult, CharacterStatDirection, CommitSoloHole, CommitStrokeMatch,
+    ConsumeHandover, ConsumeItem, ConsumeItemResult, CredentialHash, EconomyCommit, EconomyError,
+    EconomyOperationId, EconomyRepository, EquipmentChange, EquipmentChangeResult, EquipmentSet,
+    EquipmentSetId, GiftRecipient, HandoverDigest, HandoverError, HandoverRepository,
+    IncompleteMatchAbortLimit, InventoryClass, InventoryDurability, InventoryItem, InventoryItemId,
+    ItemDurability, ItemKind, ItemSale, ItemStacking, ItemTypeId, LoginBonusClaim,
+    LoginBonusReward, MAX_PLAYER_CHARACTERS, MAX_PLAYER_INVENTORY, MAX_RECENT_PLAYERS,
+    MAX_STARTER_ITEMS, MarkSoloInGame, MarkSoloInGameOutcome, MarkStrokeInGame,
+    MarkStrokeInGameOutcome, MascotMessageUpdate, MatchAbortReason, MatchId, MatchRepository,
+    MatchRepositoryError, MatchResultKey, MessageEligibilityRepository, MyRoomFurniture,
+    MyRoomProjection, NewAccount, NewHandover, NewMessageEligibility, Nickname,
+    NoopStorageObserver, NormalizedNickname, NormalizedUsername, OfflineNote, OfflineNoteClaim,
+    OfflineNoteCommit, OfflineNoteRequest, PlayerRepository, PlayerSnapshot, Profile,
+    PurchaseRequest, PurchaseResult, RecentPlayer, RepairItem, RepairItemResult, RepositoryError,
+    RepositoryFuture, RetailEquipmentChange, RetailEquipmentState, ServerBalances, ServiceKind,
+    SetupState, SoloMatchResult, StarterGrant, StarterKey, StorageFault, StorageFaulted,
+    StorageObserver, StrokeCompletion, StrokeCount, StrokeMatchResult, StrokePlace,
+    StrokePlayerCommit, StrokePlayerResult, StrokeReward, StrokeRosterOrder, Weather,
+    WindConditions, synthetic_solo_reward_v1, synthetic_stroke_reward_v1,
 };
 use sqlx::{
     FromRow, PgPool, Postgres, Row, Transaction,
@@ -672,7 +673,8 @@ impl PgRepository {
             i64::try_from(MAX_PLAYER_CHARACTERS + 1).map_err(|_| RepositoryError::CorruptData)?;
         let characters = sqlx::query_as!(
             CharacterRow,
-            "SELECT id, account_id, item_type_id, starter_key FROM characters \
+            "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, \
+                    stat_control, stat_accuracy, stat_spin, stat_curve FROM characters \
              WHERE account_id = $1 ORDER BY id LIMIT $2",
             account_id.get(),
             character_limit
@@ -1870,6 +1872,49 @@ impl AccountRepository for PgRepository {
 }
 
 impl PgRepository {
+    async fn load_character_parts_inner(
+        &self,
+        account_id: AccountId,
+        character_id: CharacterId,
+    ) -> Result<CharacterPartSlots, RepositoryError> {
+        let mut connection = self.pool.acquire().await.map_err(repository_db_error)?;
+        let owned = sqlx::query_scalar!(
+            "SELECT id FROM characters WHERE account_id = $1 AND id = $2",
+            account_id.get(),
+            character_id.get()
+        )
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(repository_db_error)?;
+        if owned.is_none() {
+            return Err(RepositoryError::NotFound);
+        }
+        let rows = sqlx::query!(
+            "SELECT slot_index, item_type_id, inventory_item_id FROM character_part_slots \
+             WHERE account_id = $1 AND character_id = $2 ORDER BY slot_index",
+            account_id.get(),
+            character_id.get()
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(repository_db_error)?;
+        let mut types = [0_u32; 24];
+        let mut ids = [0_u32; 24];
+        for row in rows {
+            let index =
+                usize::try_from(row.slot_index).map_err(|_| RepositoryError::CorruptData)?;
+            let (Some(type_slot), Some(id_slot)) = (types.get_mut(index), ids.get_mut(index))
+            else {
+                return Err(RepositoryError::CorruptData);
+            };
+            *type_slot =
+                u32::try_from(row.item_type_id).map_err(|_| RepositoryError::CorruptData)?;
+            *id_slot = u32::try_from(row.inventory_item_id.unwrap_or(0))
+                .map_err(|_| RepositoryError::CorruptData)?;
+        }
+        Ok((types, ids))
+    }
+
     async fn load_retail_equipment_inner(
         &self,
         account_id: AccountId,
@@ -2920,6 +2965,14 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.load_retail_equipment_inner(account_id)))
     }
 
+    fn load_character_parts(
+        &self,
+        account_id: AccountId,
+        character_id: CharacterId,
+    ) -> RepositoryFuture<'_, Result<CharacterPartSlots, RepositoryError>> {
+        Box::pin(self.observed(self.load_character_parts_inner(account_id, character_id)))
+    }
+
     fn update_retail_equipment(
         &self,
         account_id: AccountId,
@@ -3110,6 +3163,27 @@ struct CharacterRow {
     account_id: i64,
     item_type_id: i64,
     starter_key: String,
+    mastery: i32,
+    stat_power: i16,
+    stat_control: i16,
+    stat_accuracy: i16,
+    stat_spin: i16,
+    stat_curve: i16,
+}
+
+/// Decodes the five stat columns and mastery into the domain projection.
+pub(crate) fn character_progress_from_columns(
+    mastery: i32,
+    stats: [i16; CHARACTER_STAT_COUNT],
+) -> Result<CharacterProgress, RepositoryError> {
+    let mut levels = [0_u8; CHARACTER_STAT_COUNT];
+    for (level, value) in levels.iter_mut().zip(stats) {
+        *level = u8::try_from(value).map_err(|_| RepositoryError::CorruptData)?;
+    }
+    Ok(CharacterProgress {
+        stats: levels,
+        mastery: u32::try_from(mastery).map_err(|_| RepositoryError::CorruptData)?,
+    })
 }
 
 #[derive(FromRow)]
@@ -3919,6 +3993,16 @@ fn player_snapshot_from_rows(
                     .map_err(|_| RepositoryError::CorruptData)?,
                 starter_key: StarterKey::parse(&row.starter_key)
                     .map_err(|_| RepositoryError::CorruptData)?,
+                progress: character_progress_from_columns(
+                    row.mastery,
+                    [
+                        row.stat_power,
+                        row.stat_control,
+                        row.stat_accuracy,
+                        row.stat_spin,
+                        row.stat_curve,
+                    ],
+                )?,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -4012,7 +4096,8 @@ async fn load_aggregate_in_transaction(
     .map_err(repository_db_error)?;
     let character = sqlx::query_as!(
         CharacterRow,
-        "SELECT c.id, c.account_id, c.item_type_id, c.starter_key \
+        "SELECT c.id, c.account_id, c.item_type_id, c.starter_key, c.mastery, c.stat_power, \
+                c.stat_control, c.stat_accuracy, c.stat_spin, c.stat_curve \
          FROM characters c JOIN profiles p ON p.selected_character_id = c.id \
          WHERE p.account_id = $1",
         account_id.get()
@@ -4066,6 +4151,16 @@ async fn load_aggregate_in_transaction(
                 .map_err(|_| RepositoryError::CorruptData)?,
             starter_key: StarterKey::parse(&character.starter_key)
                 .map_err(|_| RepositoryError::CorruptData)?,
+            progress: character_progress_from_columns(
+                character.mastery,
+                [
+                    character.stat_power,
+                    character.stat_control,
+                    character.stat_accuracy,
+                    character.stat_spin,
+                    character.stat_curve,
+                ],
+            )?,
         },
         inventory: inventory
             .into_iter()

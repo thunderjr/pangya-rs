@@ -18,9 +18,9 @@ use std::{
 
 use cap_std::{ambient_authority, fs::Dir};
 use pangya_domain::{
-    CatalogFingerprint, CourseId, InventoryClass, InventoryDurability, ItemCompatibility,
-    ItemDefinition, ItemDurability, ItemKind, ItemSale, ItemStacking, ItemTypeId, MatchPlan,
-    PlayerSnapshot, StarterGrant,
+    CHARACTER_STAT_COUNT, CatalogFingerprint, CharacterStat, CourseId, InventoryClass,
+    InventoryDurability, ItemCompatibility, ItemDefinition, ItemDurability, ItemKind, ItemSale,
+    ItemStacking, ItemTypeId, MatchPlan, PlayerSnapshot, StarterGrant,
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -94,6 +94,26 @@ pub const CLIENT_UNAVAILABLE_PRICE: u32 = 10_000_000;
 /// The per-item stack limit has not been located in the client records, so this is a stated
 /// server policy rather than data read from the table.
 pub const CLIENT_CONSUMABLE_MAX_STACK: u32 = 100;
+/// Byte offset of a real client `Part.iff` record's `slot[5]` stat-slot array.
+///
+/// Five little-endian `u16`, one per stat in power, control, accuracy, spin, curve order, each
+/// the number of upgrade slots the part opens for that stat. Two references order the fields
+/// identically — `c[5]` (direct stat bonus), then `slot[5]`, then `equippable_with[40]`, then
+/// `sub_part[2]` — SuperSS-Dev `Projeto IOCP/TYPE/data_iff.h:359-362` and K4T `IffPartData`
+/// (`C0..C4`, `Slot1..Slot5`). Anchored against the acquired U.S. 851 table, whose 524-byte
+/// records carry `Part.iff` type ids in `sub_part` at `0x1f8`; counting back forty bytes of
+/// `equippable_with` and ten of `slot` lands here, and every value in both arrays is a small
+/// count (at most 10), never a type id or text.
+pub const CLIENT_PART_STAT_SLOTS_OFFSET: usize = 0x1c6;
+/// Byte offset of the `u64` Pang price in a real client `Enchant.iff` record.
+///
+/// The record is `active:u32`, `typeid:u32`, `pang:u64` (SuperSS-Dev
+/// `Projeto IOCP/TYPE/data_iff.h:880-885`); the U.S. 851 table's 16-byte records match, and its
+/// first power row prices 2,100 Pang, the base K4T hardcodes for power
+/// (`Py_Game/Client/Inventory/Data/PlayerCharacterData.cs:104`).
+pub const CLIENT_ENCHANT_PANG_OFFSET: usize = 0x08;
+/// `iff::ENCHANT`, the item group whose type ids key `Enchant.iff` rows.
+const ENCHANT_ITEM_GROUP: u32 = 0x0d;
 /// Hard catalog stack bound independent of operator input.
 pub const MAX_CATALOG_STACK: u32 = 10_000;
 /// Maximum manifest bytes read from an operator mount.
@@ -145,6 +165,12 @@ pub enum CatalogKind {
     HairStyle,
     /// Bundled clothing-set records.
     SetItem,
+    /// Character stat upgrade price rows (`Enchant.iff`).
+    ///
+    /// Not an item family: each row prices one stat level, keyed by a type id that encodes the
+    /// stat and the level being upgraded from. Optional; without it every stat upgrade is
+    /// refused because no price can be read.
+    Enchant,
 }
 
 /// One versioned manifest entry.
@@ -466,6 +492,43 @@ impl Catalog {
             .find_map(|records| records.get(&type_id.get())?.definition())
     }
 
+    /// Returns the stat upgrade slots one worn part opens, in wire stat order.
+    ///
+    /// Only real client tables carry the array; a synthetic catalog, a part absent from the
+    /// catalog, or a record too narrow to hold it opens no slots rather than a guessed count.
+    #[must_use]
+    pub fn part_stat_slots(&self, type_id: ItemTypeId) -> Option<[u16; CHARACTER_STAT_COUNT]> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::CharacterPart, type_id)?;
+        let start = CLIENT_PART_STAT_SLOTS_OFFSET.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+        let bytes = record
+            .opaque
+            .get(start..start.checked_add(2 * CHARACTER_STAT_COUNT)?)?;
+        let mut slots = [0_u16; CHARACTER_STAT_COUNT];
+        for (slot, pair) in slots.iter_mut().zip(bytes.chunks_exact(2)) {
+            *slot = u16::from_le_bytes([pair[0], pair[1]]);
+        }
+        Some(slots)
+    }
+
+    /// Returns the Pang price of raising `stat` from `level` to `level + 1`.
+    ///
+    /// The row key is `(iff::ENCHANT << 26 | stat << 20) + level`, exactly as SuperSS-Dev builds
+    /// it (`Game Server/GAME/channel.cpp:7343`). `None` — no `Enchant.iff` loaded, or no row for
+    /// this level — means the level cannot be bought, which is also the client table's own
+    /// ceiling for that stat.
+    #[must_use]
+    pub fn enchant_pang_cost(&self, stat: CharacterStat, level: u8) -> Option<u64> {
+        let stat = u32::try_from(stat.index()).ok()?;
+        let type_id = ((ENCHANT_ITEM_GROUP << 26) | (stat << 20)) + u32::from(level);
+        let record = self.record(CatalogKind::Enchant, ItemTypeId::new(type_id))?;
+        let start = CLIENT_ENCHANT_PANG_OFFSET.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+        let bytes: [u8; 8] = record.opaque.get(start..start + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    }
+
     /// Checks a generated character-part compatibility edge.
     #[must_use]
     pub fn part_is_compatible(
@@ -731,7 +794,7 @@ fn client_definition(
     record: &[u8],
 ) -> Result<Option<ItemDefinition>, CatalogError> {
     let item_kind = match kind {
-        CatalogKind::Character | CatalogKind::Course => return Ok(None),
+        CatalogKind::Character | CatalogKind::Course | CatalogKind::Enchant => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -844,7 +907,7 @@ impl CatalogKind {
     #[must_use]
     pub const fn authorable_client_table(self) -> Option<&'static str> {
         match self {
-            Self::Character | Self::Course => None,
+            Self::Character | Self::Course | Self::Enchant => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -883,6 +946,9 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         CatalogKind::Caddie => &[0x1c],
         CatalogKind::CaddieItem => &[0x20, 0x22, 0x23],
         CatalogKind::SetItem => &[0x24, 0x25],
+        // `iff::ENCHANT` (`0x0d`) shifted into the top six bits, as SuperSS-Dev builds the key
+        // (`Game Server/GAME/channel.cpp:7343`); every row of the U.S. 851 table carries it.
+        CatalogKind::Enchant => &[0x34],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -1002,7 +1068,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::Furniture
         | CatalogKind::Skin
         | CatalogKind::HairStyle
-        | CatalogKind::SetItem => return Err(CatalogError::Manifest),
+        | CatalogKind::SetItem
+        | CatalogKind::Enchant => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -1064,7 +1131,8 @@ fn parse_v2_definition(
         | CatalogKind::Furniture
         | CatalogKind::Skin
         | CatalogKind::HairStyle
-        | CatalogKind::SetItem => return Err(CatalogError::Manifest),
+        | CatalogKind::SetItem
+        | CatalogKind::Enchant => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -1275,6 +1343,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::Skin => 12,
         CatalogKind::HairStyle => 13,
         CatalogKind::SetItem => 14,
+        CatalogKind::Enchant => 15,
     }
 }
 

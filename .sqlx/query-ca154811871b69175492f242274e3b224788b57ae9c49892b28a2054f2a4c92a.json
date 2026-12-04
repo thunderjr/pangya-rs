@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT slot_index, item_type_id, inventory_item_id FROM character_part_slots WHERE account_id = $1 AND character_id = $2 ORDER BY slot_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "slot_index",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 1,
+        "name": "item_type_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "inventory_item_id",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "ca154811871b69175492f242274e3b224788b57ae9c49892b28a2054f2a4c92a"
+}

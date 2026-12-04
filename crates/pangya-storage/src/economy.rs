@@ -584,7 +584,234 @@ impl PgRepository {
     }
 }
 
+impl PgRepository {
+    /// Moves one owned character stat by one level, debiting an upgrade's catalog cost in the
+    /// same transaction, or replays the committed result for the same operation key.
+    ///
+    /// Replay identity is the wire request — account, character, stat and direction. The level
+    /// and cost are server-derived from live state, which has legitimately advanced once the
+    /// original committed, so they are recorded for audit but deliberately not compared.
+    async fn change_character_stat_economy(
+        &self,
+        request: CharacterStatChange,
+    ) -> Result<EconomyCommit<CharacterStatChangeResult>, EconomyError> {
+        validate_operation_id(request.operation_id)?;
+        let (direction, pang_cost) = match request.direction {
+            CharacterStatDirection::Upgrade { pang_cost } => ("upgrade", pang_cost),
+            CharacterStatDirection::Downgrade => ("downgrade", 0),
+        };
+        let cost_i64 = i64::try_from(pang_cost).map_err(|_| EconomyError::ArithmeticOverflow)?;
+        let stat_index = request.stat.index();
+        let stat_tag = i16::try_from(stat_index).map_err(|_| EconomyError::Invalid)?;
+        let mut transaction = self.pool.begin().await.map_err(economy_db_error)?;
+        lock_operation(&mut transaction, request.operation_id).await?;
+        if let Some(row) = sqlx::query!(
+            "SELECT o.account_id, o.character_id, o.direction, o.stat, o.pang_cost, \
+                    o.result_pang_balance, o.result_power, o.result_control, o.result_accuracy, \
+                    o.result_spin, o.result_curve, c.item_type_id \
+             FROM character_stat_operations o \
+             JOIN characters c ON c.account_id = o.account_id AND c.id = o.character_id \
+             WHERE o.operation_id = $1",
+            request.operation_id.get()
+        )
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        {
+            if row.account_id != request.account_id.get()
+                || row.character_id != request.character_id.get()
+                || row.direction != direction
+                || row.stat != stat_tag
+            {
+                return Err(EconomyError::IdempotencyDrift);
+            }
+            let result = CharacterStatChangeResult {
+                character_id: request.character_id,
+                character_type_id: ItemTypeId::try_from(row.item_type_id)
+                    .map_err(|_| EconomyError::CorruptData)?,
+                stats: stat_levels([
+                    row.result_power,
+                    row.result_control,
+                    row.result_accuracy,
+                    row.result_spin,
+                    row.result_curve,
+                ])?,
+                pang_cost: u64::try_from(row.pang_cost).map_err(|_| EconomyError::CorruptData)?,
+                pang_balance: u64::try_from(row.result_pang_balance)
+                    .map_err(|_| EconomyError::CorruptData)?,
+            };
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(EconomyCommit::Replayed(result));
+        }
+        lock_economy_account(&mut transaction, request.account_id).await?;
+        let pang = lock_profile_pang(&mut transaction, request.account_id).await?;
+        let character = sqlx::query!(
+            "SELECT item_type_id, stat_power, stat_control, stat_accuracy, stat_spin, stat_curve \
+             FROM characters WHERE account_id = $1 AND id = $2 FOR UPDATE",
+            request.account_id.get(),
+            request.character_id.get()
+        )
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        .ok_or(EconomyError::NotOwned)?;
+        let mut stats = stat_levels([
+            character.stat_power,
+            character.stat_control,
+            character.stat_accuracy,
+            character.stat_spin,
+            character.stat_curve,
+        ])?;
+        let current = stats[stat_index];
+        if current != request.expected_level {
+            return Err(EconomyError::VersionConflict);
+        }
+        let (level_after, balance_after) = match request.direction {
+            CharacterStatDirection::Upgrade { .. } => {
+                if pang < cost_i64 {
+                    return Err(EconomyError::InsufficientPang);
+                }
+                (
+                    current
+                        .checked_add(1)
+                        .ok_or(EconomyError::ArithmeticOverflow)?,
+                    pang.checked_sub(cost_i64)
+                        .ok_or(EconomyError::ArithmeticOverflow)?,
+                )
+            }
+            CharacterStatDirection::Downgrade => {
+                (current.checked_sub(1).ok_or(EconomyError::Invalid)?, pang)
+            }
+        };
+        stats[stat_index] = level_after;
+        let columns = stats.map(i16::from);
+        sqlx::query!(
+            "UPDATE characters SET stat_power = $3, stat_control = $4, stat_accuracy = $5, \
+                    stat_spin = $6, stat_curve = $7 \
+             WHERE account_id = $1 AND id = $2",
+            request.account_id.get(),
+            request.character_id.get(),
+            columns[0],
+            columns[1],
+            columns[2],
+            columns[3],
+            columns[4]
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        if balance_after != pang {
+            sqlx::query!(
+                "UPDATE profiles SET pang = $2, updated_at = now() WHERE account_id = $1",
+                request.account_id.get(),
+                balance_after
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        }
+        sqlx::query!(
+            "INSERT INTO character_stat_operations \
+             (operation_id, account_id, character_id, direction, stat, expected_level, pang_cost, \
+              result_pang_balance, result_power, result_control, result_accuracy, result_spin, \
+              result_curve) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            request.operation_id.get(),
+            request.account_id.get(),
+            request.character_id.get(),
+            direction,
+            stat_tag,
+            i16::from(request.expected_level),
+            cost_i64,
+            balance_after,
+            columns[0],
+            columns[1],
+            columns[2],
+            columns[3],
+            columns[4]
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        transaction.commit().await.map_err(economy_db_error)?;
+        Ok(EconomyCommit::Committed(CharacterStatChangeResult {
+            character_id: request.character_id,
+            character_type_id: ItemTypeId::try_from(character.item_type_id)
+                .map_err(|_| EconomyError::CorruptData)?,
+            stats,
+            pang_cost,
+            pang_balance: u64::try_from(balance_after).map_err(|_| EconomyError::CorruptData)?,
+        }))
+    }
+}
+
+impl PgRepository {
+    async fn replay_character_stat_economy(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+    ) -> Result<Option<CharacterStatChangeResult>, EconomyError> {
+        let Some(row) = sqlx::query!(
+            "SELECT o.character_id, o.pang_cost, o.result_pang_balance, o.result_power, \
+                    o.result_control, o.result_accuracy, o.result_spin, o.result_curve, \
+                    c.item_type_id \
+             FROM character_stat_operations o \
+             JOIN characters c ON c.account_id = o.account_id AND c.id = o.character_id \
+             WHERE o.operation_id = $1 AND o.account_id = $2",
+            operation_id.get(),
+            account_id.get()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(economy_db_error)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CharacterStatChangeResult {
+            character_id: CharacterId::new(row.character_id)
+                .map_err(|_| EconomyError::CorruptData)?,
+            character_type_id: ItemTypeId::try_from(row.item_type_id)
+                .map_err(|_| EconomyError::CorruptData)?,
+            stats: stat_levels([
+                row.result_power,
+                row.result_control,
+                row.result_accuracy,
+                row.result_spin,
+                row.result_curve,
+            ])?,
+            pang_cost: u64::try_from(row.pang_cost).map_err(|_| EconomyError::CorruptData)?,
+            pang_balance: u64::try_from(row.result_pang_balance)
+                .map_err(|_| EconomyError::CorruptData)?,
+        }))
+    }
+}
+
+fn stat_levels(
+    columns: [i16; CHARACTER_STAT_COUNT],
+) -> Result<[u8; CHARACTER_STAT_COUNT], EconomyError> {
+    let mut levels = [0_u8; CHARACTER_STAT_COUNT];
+    for (level, value) in levels.iter_mut().zip(columns) {
+        *level = u8::try_from(value).map_err(|_| EconomyError::CorruptData)?;
+    }
+    Ok(levels)
+}
+
 impl EconomyRepository for PgRepository {
+    fn replay_character_stat(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+    ) -> RepositoryFuture<'_, Result<Option<CharacterStatChangeResult>, EconomyError>> {
+        Box::pin(self.observed(self.replay_character_stat_economy(account_id, operation_id)))
+    }
+
+    fn change_character_stat(
+        &self,
+        request: CharacterStatChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<CharacterStatChangeResult>, EconomyError>> {
+        Box::pin(self.observed(self.change_character_stat_economy(request)))
+    }
+
     fn purchase(
         &self,
         request: PurchaseRequest,

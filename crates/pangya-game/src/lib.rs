@@ -45,50 +45,55 @@ use pangya_data::Catalog;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
-    BeginStrokeMatchOutcome, CatalogFingerprint, CharacterId, ConsumeHandover, ConsumeItem,
-    CourseId, EconomyCommit, EconomyError, EconomyItemSelector, EconomyOperationId,
-    EconomyRepository, EquipmentChange, HandoverRepository, InventoryClass, InventoryItemId,
-    ItemDefinition, ItemDurability, ItemKind, ItemStacking, ItemTypeId, LoginBonusReward,
-    MarkSoloInGame, MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome,
-    MascotMessageUpdate, MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchResultKey,
-    MatchSeed, MemberCard, MemberSnapshot, Nickname, OfflineNoteClaim, OfflineNoteRequest,
-    PlayerConnectionId, PlayerRepository, PlayerSnapshot, PurchaseRequest, RecentPlayer,
-    RepairItem, RepositoryError, RetailEquipmentChange, RetailEquipmentState, RoomError, RoomId,
-    RoomName, RoomPassword, RoomProfile, RoomSettings, RoomSnapshot, RoomSummary,
-    ServiceKind as DomainServiceKind, ShopOverlay, SoloMatchResult, SourceAddressPrefix,
-    StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
-    StrokeRosterOrder,
+    BeginStrokeMatchOutcome, CatalogFingerprint, CharacterId, CharacterStat, CharacterStatChange,
+    CharacterStatChangeResult, CharacterStatDirection, ConsumeHandover, ConsumeItem, CourseId,
+    EconomyCommit, EconomyError, EconomyItemSelector, EconomyOperationId, EconomyRepository,
+    EquipmentChange, HandoverRepository, InventoryClass, InventoryItemId, ItemDefinition,
+    ItemDurability, ItemKind, ItemStacking, ItemTypeId, LoginBonusReward, MarkSoloInGame,
+    MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate,
+    MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchResultKey, MatchSeed, MemberCard,
+    MemberSnapshot, Nickname, OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId,
+    PlayerRepository, PlayerSnapshot, PurchaseRequest, RecentPlayer, RepairItem, RepositoryError,
+    RetailEquipmentChange, RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword,
+    RoomProfile, RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind,
+    ShopOverlay, SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
+    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_login::{
     CapacityRegistry, FixedWindowLimiter, KeyedCapacityGuard, KeyedCapacityRegistry, RateDecision,
     RegistryError, RegistryGuard, generate_handover, parse_handover,
 };
 use pangya_protocol::{
-    BalanceUpdate, CHARACTER_PARTS, CHARACTER_STATS, ChannelJoined, CharacterBootstrap,
-    CharacterInfo, CodecLimits, CompatibilityProfile, ConsumeOneRequest, DecodePacket,
-    EQUIPPED_ITEM_SLOTS, EconomyCommand, EconomyCommandResult, EconomyItemKind, EconomyOutcome,
-    EncodePacket, EquipRequest, EquipmentChanged, EquipmentInfo, FinishHole, FrameCodec,
-    GAME_INVENTORY_SEGMENT_ITEMS, GameAuth, GameChat, GameChatResponse, GmRequest, GmSubcommand,
-    HandoverControl, HandoverReply, HoleResult, IffContainerChunk, IffContainerKind,
-    InventoryBootstrap, InventoryChanged, InventorySegment, Lie, LoadingComplete, LoungeAction,
-    LoungeActionResponse, LoungeEnterRequest, LoungeEnterResponse, MacroUpdate,
-    MatchAbortReason as ProtocolMatchAbortReason, MatchAborted, MatchPhase, MatchStarted,
-    MessageServerList, MessageServerListRequest, NoteSend, OutboundFrame, PacketEncodeError,
-    PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
-    RETAIL_C2S_FIRST_SHOT_READY, RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest,
-    RetailCaddie, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter,
-    RetailClientException, RetailCookieBalanceRequest, RetailDailyQuestDelta,
-    RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment, RetailEquipmentAnnounce,
-    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
-    RetailFinishHole, RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest,
-    RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression, RetailHoleWeather,
-    RetailHoleWind, RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign,
-    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant,
-    RetailLoginBonusRequest, RetailLoginBonusStatus, RetailMascotMessageResult,
-    RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo,
-    RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
+    BalanceUpdate, CHARACTER_PARTS, CHARACTER_ROSTER_CHUNK_ENTRIES, ChannelJoined,
+    CharacterBootstrap, CharacterInfo, CodecLimits, CompatibilityProfile, ConsumeOneRequest,
+    DecodePacket, EQUIPPED_ITEM_SLOTS, EconomyCommand, EconomyCommandResult, EconomyItemKind,
+    EconomyOutcome, EncodePacket, EquipRequest, EquipmentChanged, EquipmentInfo, FinishHole,
+    FrameCodec, GAME_INVENTORY_SEGMENT_ITEMS, GameAuth, GameChat, GameChatResponse, GmRequest,
+    GmSubcommand, HandoverControl, HandoverReply, HoleResult, IFF_CONTAINER_CHUNK_ENTRIES,
+    IffContainerChunk, IffContainerKind, InventoryBootstrap, InventoryChanged, InventorySegment,
+    Lie, LoadingComplete, LoungeAction, LoungeActionResponse, LoungeEnterRequest,
+    LoungeEnterResponse, MacroUpdate, MatchAbortReason as ProtocolMatchAbortReason, MatchAborted,
+    MatchPhase, MatchStarted, MessageServerList, MessageServerListRequest, NoteSend, OutboundFrame,
+    PacketEncodeError, PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
+    RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
+    RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE, RETAIL_RECENT_PLAYERS,
+    RepairCommitted, RepairRequest, RetailCaddie, RetailChannel, RetailChannelJoinNotice,
+    RetailChannelJoined, RetailCharacter, RetailCharacterMasteryCardApply,
+    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
+    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
+    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
+    RetailCharacterStatusUpdate, RetailClientException, RetailCookieBalanceRequest,
+    RetailDailyQuestDelta, RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment,
+    RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate,
+    RetailEquipmentUpdated, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
+    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
+    RetailInventorySlotAssign, RetailLoadProgress, RetailLobbyEquipmentUpdate,
+    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
+    RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
+    RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
+    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
     RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
     RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
     RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
@@ -133,9 +138,10 @@ use pangya_protocol::{
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
     UserStatisticsInfoResponse, UserStatusRequest, UserStatusResponse, UserTrophiesInfoResponse,
     Weather as ProtocolWeather, Whisper, WhisperRefusalResponse, WhisperResponse, Wind,
-    authorize_gm_request, decode_gm_request, decode_packet_payload, encode_packet_payload,
-    is_retail_accepted_match_opcode, is_retail_accepted_session_opcode,
-    is_retail_explicit_social_refusal, packed_system_time, synthetic_game_hello, us852_game_hello,
+    authorize_gm_request, decode_gm_request, decode_packet_payload, downgrade_status,
+    encode_packet_payload, is_retail_accepted_match_opcode, is_retail_accepted_session_opcode,
+    is_retail_explicit_social_refusal, packed_system_time, synthetic_game_hello, upgrade_status,
+    us852_game_hello,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
@@ -1865,6 +1871,10 @@ where
         // transport retry from repeating a durable write while the bounded windows still allow
         // intentional later updates.
         let mut social_replays = RetailWireReplayWindow::new();
+        // Character stat changes spend Pang and have no application operation id either, so
+        // they follow the purchase scheme: one transport scope and a bounded replay window.
+        let character_stat_scope = uuid::Uuid::new_v4();
+        let mut character_stat_replays = RetailWireReplayWindow::new();
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
         let mut retail_stroke_sequence = RetailStrokeSequence::default();
@@ -2462,7 +2472,7 @@ where
                                 let request = decode_packet_payload::<UserInfoRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if !user_info_requests.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
                                 if let Some(target) = self.social.members.lock().ok().and_then(|members| members.iter().find(|(_, member)| u32::try_from(member.account_id.get()).ok() == Some(request.user_id)).map(|(_, member)| member.clone())) {
-                                    self.social.user_info(connection_id, request.user_id, request.request_type, MemberCard { username: String::new(), character_iff_id: 0, character_uid: 0, caddie_uid: 0, club_set_uid: 0, club_set_iff_id: 0, comet_iff_id: 0, experience: 0, pang: 0 });
+                                    self.social.user_info(connection_id, request.user_id, request.request_type, MemberCard { username: String::new(), character_iff_id: 0, character_uid: 0, caddie_uid: 0, club_set_uid: 0, club_set_iff_id: 0, comet_iff_id: 0, experience: 0, pang: 0, character_progress: pangya_domain::CharacterProgress::default() });
                                     let _ = target;
                                 } else { let _ = self.social.events.send(SocialEvent::UserInfo { target: connection_id, user_id: request.user_id, request_type: request.request_type, nickname: Vec::new(), card: MemberCard::default() }); }
                             } else if self.config.retail_bootstrap && frame.opcode == 0x0055 {
@@ -2562,6 +2572,54 @@ where
                                 let mut payload = Vec::with_capacity(action.action_payload.len() + 1);
                                 payload.push(action.action_type); payload.extend_from_slice(&action.action_payload);
                                 self.social.lounge(connection_id, payload);
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
+                                    <RetailCharacterMasteryExpand as DecodePacket>::OPCODE
+                                        | <RetailCharacterStatUpgrade as DecodePacket>::OPCODE
+                                        | <RetailCharacterStatDowngrade as DecodePacket>::OPCODE
+                                        | <RetailCharacterMasteryCardApply as DecodePacket>::OPCODE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let account_id = established.account_id;
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let replay = character_stat_replays
+                                    .is_replay(frame.metadata.salt, &payload_digest);
+                                let sequence = character_stat_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_character_mastery(
+                                        &mut framed,
+                                        account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                        CharacterStatOperation {
+                                            scope: character_stat_scope,
+                                            sequence,
+                                            replay,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                                // Rooms, user-info and match rosters read the member card, so a
+                                // changed stat must reach it before the next projection.
+                                let fresh = self
+                                    .refresh_social_projection(connection_id, account_id)
+                                    .await
+                                    .map_err(|_| GameRuntimeError::Snapshot)?;
+                                if let Some(established) = identity.as_mut() {
+                                    established.card = member_card(&fresh);
+                                }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode == RetailPurchaseRequest::OPCODE
                             {
@@ -4949,6 +5007,8 @@ where
                             user_id,
                             character_iff_id: card.character_iff_id,
                             character_uid: card.character_uid,
+                            stats: card.character_progress.stats,
+                            mastery: card.character_progress.mastery,
                         },
                     )
                     .await?;
@@ -7903,8 +7963,8 @@ where
                     hair_color: u32::from(state.character_hair_color),
                     part_iff_ids: durable_types,
                     part_uids: durable_uids,
-                    stats: [0; CHARACTER_STATS],
-                    mastery: 0,
+                    stats: character.progress.stats,
+                    mastery: character.progress.mastery,
                 }))
             }
             RetailEquipmentRequested::Caddie(item_id) => {
@@ -8469,6 +8529,322 @@ where
             },
         )
         .await
+    }
+
+    /// Answers one character mastery screen request: `0x0187`, `0x0188`, `0x0189` or `0x018A`.
+    ///
+    /// Every refusal is a status code in the request's own response, never a disconnect: the
+    /// client shows SuperSS-Dev's codes as a failed upgrade and stays usable.
+    async fn handle_retail_character_mastery(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        opcode: u16,
+        payload: &[u8],
+        operation: CharacterStatOperation,
+    ) -> Result<(), GameRuntimeError> {
+        let profile = &CompatibilityProfile::US_852;
+        match opcode {
+            <RetailCharacterMasteryExpand as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailCharacterMasteryExpand>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                );
+                tracing::debug!(
+                    decoded = request.is_ok(),
+                    payload_bytes = payload.len(),
+                    "retail mastery slot unlock refused"
+                );
+                // SuperSS-Dev unlocks a slot from `CharacterMastery.iff` and refuses with this
+                // code when the server holds no row for the character (`channel.cpp:7549-7553`).
+                // The U.S. 851 client ships no such table, so every character is in that case.
+                self.send(
+                    framed,
+                    &RetailCharacterMasteryExpandResult {
+                        status: RETAIL_MASTERY_EXPAND_NO_TABLE,
+                    },
+                )
+                .await
+            }
+            <RetailCharacterMasteryCardApply as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailCharacterMasteryCardApply>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                );
+                let card_iff_id = request.as_ref().map_or(0, |value| value.card_iff_id);
+                tracing::debug!(
+                    decoded = request.is_ok(),
+                    card_iff_id,
+                    "retail mastery card apply refused"
+                );
+                // Applying a card needs owned, equippable cards (issue #5); until they exist the
+                // request receives SuperSS-Dev's generic refusal and nothing changes.
+                self.send(
+                    framed,
+                    &RetailCharacterMasteryCardApplyResult {
+                        status: RETAIL_MASTERY_CARD_FAILED,
+                        card_iff_id,
+                    },
+                )
+                .await
+            }
+            _ => {
+                let (action, decoded) =
+                    if opcode == <RetailCharacterStatUpgrade as DecodePacket>::OPCODE {
+                        (
+                            RetailCharacterStatAction::Upgrade,
+                            decode_packet_payload::<RetailCharacterStatUpgrade>(
+                                payload,
+                                profile,
+                                ServiceKind::Game,
+                            )
+                            .map(|value| value.0),
+                        )
+                    } else {
+                        (
+                            RetailCharacterStatAction::Downgrade,
+                            decode_packet_payload::<RetailCharacterStatDowngrade>(
+                                payload,
+                                profile,
+                                ServiceKind::Game,
+                            )
+                            .map(|value| value.0),
+                        )
+                    };
+                let failed = match action {
+                    RetailCharacterStatAction::Upgrade => upgrade_status::FAILED,
+                    RetailCharacterStatAction::Downgrade => downgrade_status::FAILED,
+                };
+                let outcome = match decoded {
+                    Ok(request) => {
+                        self.change_retail_character_stat(account_id, action, request, operation)
+                            .await?
+                    }
+                    Err(_) => {
+                        // A width this server does not expect is worth seeing in the log: both
+                        // references agree on 517 bytes, but no U.S. client has confirmed it.
+                        tracing::warn!(
+                            opcode,
+                            payload_bytes = payload.len(),
+                            expected_bytes = RETAIL_CHARACTER_STAT_REQUEST_BYTES,
+                            "retail character stat request has an unexpected width"
+                        );
+                        Err((failed, 0))
+                    }
+                };
+                match outcome {
+                    Ok((result, stat)) => {
+                        if action == RetailCharacterStatAction::Upgrade {
+                            self.send(
+                                framed,
+                                &RetailPangSpent {
+                                    remaining: result.pang_balance,
+                                    spent: result.pang_cost,
+                                },
+                            )
+                            .await?;
+                        }
+                        let status_date_unix_time = self
+                            .clock
+                            .now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |duration| {
+                                u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
+                            });
+                        self.send(
+                            framed,
+                            &RetailCharacterStatusUpdate {
+                                status_date_unix_time,
+                                character_iff_id: result.character_type_id.get(),
+                                character_uid: u32::try_from(result.character_id.get())
+                                    .map_err(|_| GameRuntimeError::Snapshot)?,
+                                stats: result.stats,
+                            },
+                        )
+                        .await?;
+                        self.send_character_stat_result(
+                            framed,
+                            RetailCharacterStatResult {
+                                action,
+                                status: RETAIL_CHARACTER_STAT_OK,
+                                stat,
+                            },
+                        )
+                        .await
+                    }
+                    Err((status, stat)) => {
+                        self.send_character_stat_result(
+                            framed,
+                            RetailCharacterStatResult {
+                                action,
+                                status,
+                                stat,
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_character_stat_result(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        result: RetailCharacterStatResult,
+    ) -> Result<(), GameRuntimeError> {
+        let mut writer = PacketWriter::default();
+        result
+            .encode_body(&mut writer, &CompatibilityProfile::US_852)
+            .map_err(|_| GameRuntimeError::Protocol)?;
+        self.send_raw(framed, result.opcode(), writer.into_inner())
+            .await
+    }
+
+    /// Validates and commits one stat change, returning the durable result or the SuperSS-Dev
+    /// refusal code, each paired with the stat selector to echo.
+    ///
+    /// Validation order follows SuperSS-Dev (`channel.cpp:7276-7351`, `7439-7463`): ownership,
+    /// selector, then the upgrade slot ceiling and the `Enchant.iff` price, or the downgrade
+    /// floor. Storage re-checks the level it was priced at, so a concurrent change refuses
+    /// rather than charging a stale price.
+    async fn change_retail_character_stat(
+        &self,
+        account_id: AccountId,
+        action: RetailCharacterStatAction,
+        request: RetailCharacterStatRequest,
+        operation: CharacterStatOperation,
+    ) -> Result<Result<(CharacterStatChangeResult, u32), (u32, u32)>, GameRuntimeError> {
+        let (not_owned, invalid_stat, failed) = match action {
+            RetailCharacterStatAction::Upgrade => (
+                upgrade_status::NOT_OWNED,
+                upgrade_status::INVALID_STAT,
+                upgrade_status::FAILED,
+            ),
+            RetailCharacterStatAction::Downgrade => (
+                downgrade_status::NOT_OWNED,
+                downgrade_status::INVALID_STAT,
+                downgrade_status::FAILED,
+            ),
+        };
+        let echo = request.stat;
+        let Some(economy) = self.config.economy else {
+            tracing::debug!(stage = "economy_disabled", "retail character stat refused");
+            return Ok(Err((failed, echo)));
+        };
+        let operation_id = character_stat_operation_id(account_id, action, &request, operation);
+        // An exact frame replay answers from the ledger first. Validating it against live state
+        // would judge it against the level its own original already raised.
+        if operation.replay {
+            match timeout(
+                economy.command_timeout,
+                self.repository
+                    .replay_character_stat(account_id, operation_id),
+            )
+            .await
+            {
+                Ok(Ok(Some(result))) => {
+                    tracing::debug!("retail character stat replayed");
+                    return Ok(Ok((result, echo)));
+                }
+                // The original was refused, so it is judged again exactly as it was then.
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(stage = "replay", %error, "retail character stat refused");
+                    return Ok(Err((failed, echo)));
+                }
+                Err(_) => {
+                    tracing::debug!(stage = "replay_timeout", "retail character stat refused");
+                    return Ok(Err((failed, echo)));
+                }
+            }
+        }
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        let Some(character) = snapshot.characters.iter().find(|value| {
+            u32::try_from(value.id.get()).ok() == Some(request.character_uid)
+                && value.item_type_id.get() == request.character_iff_id
+        }) else {
+            tracing::debug!(stage = "not_owned", "retail character stat refused");
+            return Ok(Err((not_owned, echo)));
+        };
+        let Some(stat) = CharacterStat::from_wire(request.stat) else {
+            tracing::debug!(
+                stage = "invalid_stat",
+                stat = request.stat,
+                "retail character stat refused"
+            );
+            return Ok(Err((invalid_stat, echo)));
+        };
+        let level = character.progress.stats[stat.index()];
+        let direction = match action {
+            RetailCharacterStatAction::Upgrade => {
+                let (part_iff_ids, part_uids) = self
+                    .repository
+                    .load_character_parts(account_id, character.id)
+                    .await
+                    .map_err(|_| GameRuntimeError::Snapshot)?;
+                let slots = character_stat_slots(&self.catalog, &part_iff_ids, &part_uids, stat);
+                if u32::from(level) >= slots {
+                    tracing::debug!(
+                        stage = "no_slot",
+                        ?stat,
+                        level,
+                        slots,
+                        "retail character stat refused"
+                    );
+                    return Ok(Err((upgrade_status::NO_SLOT, echo)));
+                }
+                let Some(pang_cost) = self.catalog.enchant_pang_cost(stat, level) else {
+                    tracing::debug!(
+                        stage = "no_enchant",
+                        ?stat,
+                        level,
+                        "retail character stat refused"
+                    );
+                    return Ok(Err((upgrade_status::NO_ENCHANT, echo)));
+                };
+                CharacterStatDirection::Upgrade { pang_cost }
+            }
+            RetailCharacterStatAction::Downgrade => {
+                if level == 0 {
+                    return Ok(Err((downgrade_status::AT_ZERO, echo)));
+                }
+                CharacterStatDirection::Downgrade
+            }
+        };
+        let committed = timeout(
+            economy.command_timeout,
+            self.repository.change_character_stat(CharacterStatChange {
+                account_id,
+                operation_id,
+                character_id: character.id,
+                stat,
+                expected_level: level,
+                direction,
+            }),
+        )
+        .await;
+        match committed {
+            Ok(Ok(commit)) => {
+                let (result, applied) = commit.into_parts();
+                tracing::debug!(?stat, applied, "retail character stat committed");
+                Ok(Ok((result, echo)))
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(stage = "economy", %error, "retail character stat refused");
+                Ok(Err((failed, echo)))
+            }
+            Err(_) => {
+                tracing::debug!(stage = "timeout", "retail character stat refused");
+                Ok(Err((failed, echo)))
+            }
+        }
     }
 
     /// Refuses a purchase without changing anything, reporting the untouched balances.
@@ -9243,8 +9619,8 @@ where
                         .filter(|(id, _, _)| *id == character.id)
                         .map(|(_, _, ids)| ids)
                         .unwrap_or([0; CHARACTER_PARTS]),
-                    stats: [0; CHARACTER_STATS],
-                    mastery: 0,
+                    stats: character.progress.stats,
+                    mastery: character.progress.mastery,
                 },
                 caddie: retail_state
                     .caddie
@@ -9262,15 +9638,47 @@ where
         };
         self.send(framed, &reply).await?;
 
+        // Every roster entry is a whole character block (PacketDoc `server/0070.ksy`): the
+        // character screen reads each owned character's stats and mastery from here, not from
+        // the handover's selected-character block.
         let mut roster = Vec::with_capacity(snapshot.characters.len());
         for value in &snapshot.characters {
-            let mut writer = PacketWriter::default();
-            writer.u32_le(value.item_type_id.get());
-            writer.u32_le(narrow(value.id.get())?);
-            roster.push(writer.into_inner());
+            let (part_iff_ids, part_uids) = match retail_state
+                .character_parts
+                .filter(|(id, _, _)| *id == value.id)
+            {
+                Some((_, types, ids)) => (types, ids),
+                None => self
+                    .repository
+                    .load_character_parts(snapshot.account.id, value.id)
+                    .await
+                    .map_err(|_| GameRuntimeError::Snapshot)?,
+            };
+            roster.push(
+                RetailCharacter {
+                    iff_id: value.item_type_id.get(),
+                    uid: narrow(value.id.get())?,
+                    // Hair colour is loaded only for the selected character.
+                    hair_color: if value.id == character.id {
+                        u32::from(retail_state.character_hair_color)
+                    } else {
+                        0
+                    },
+                    part_iff_ids,
+                    part_uids,
+                    stats: value.progress.stats,
+                    mastery: value.progress.mastery,
+                }
+                .roster_entry(),
+            );
         }
-        self.send_container(framed, IffContainerKind::CharacterRoster, roster)
-            .await?;
+        self.send_container_bounded(
+            framed,
+            IffContainerKind::CharacterRoster,
+            roster,
+            CHARACTER_ROSTER_CHUNK_ENTRIES,
+        )
+        .await?;
         // No caddie support yet; the client still expects the container to arrive.
         self.send_container(framed, IffContainerKind::CaddieRoster, Vec::new())
             .await?;
@@ -9358,8 +9766,19 @@ where
         kind: IffContainerKind,
         entries: Vec<Vec<u8>>,
     ) -> Result<(), GameRuntimeError> {
-        let chunks =
-            IffContainerChunk::split(kind, entries).map_err(|_| GameRuntimeError::Protocol)?;
+        self.send_container_bounded(framed, kind, entries, IFF_CONTAINER_CHUNK_ENTRIES)
+            .await
+    }
+
+    async fn send_container_bounded(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        kind: IffContainerKind,
+        entries: Vec<Vec<u8>>,
+        chunk_entries: usize,
+    ) -> Result<(), GameRuntimeError> {
+        let chunks = IffContainerChunk::split_bounded(kind, entries, chunk_entries)
+            .map_err(|_| GameRuntimeError::Protocol)?;
         for chunk in chunks {
             let mut writer = PacketWriter::default();
             chunk
@@ -9809,6 +10228,7 @@ fn member_card(snapshot: &PlayerSnapshot) -> MemberCard {
             .unwrap_or(0),
         experience: u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
         pang: snapshot.profile.pang,
+        character_progress: character.map(|value| value.progress).unwrap_or_default(),
     }
 }
 
@@ -9868,8 +10288,8 @@ fn retail_character_from_snapshot(
         hair_color: u32::from(state.character_hair_color),
         part_iff_ids,
         part_uids,
-        stats: [0; CHARACTER_STATS],
-        mastery: 0,
+        stats: character.progress.stats,
+        mastery: character.progress.mastery,
     })
 }
 
@@ -9906,8 +10326,8 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 hair_color: 0,
                 part_iff_ids: [0; CHARACTER_PARTS],
                 part_uids: [0; CHARACTER_PARTS],
-                stats: [0; CHARACTER_STATS],
-                mastery: 0,
+                stats: card.character_progress.stats,
+                mastery: card.character_progress.mastery,
             },
             caddie: RetailCaddie::default(),
             club_set_iff_id: card.club_set_iff_id,
@@ -9951,8 +10371,8 @@ fn retail_room_player(slot: usize, member: &MemberSnapshot) -> RetailRoomPlayer 
             hair_color: 0,
             part_iff_ids: [0; CHARACTER_PARTS],
             part_uids: [0; CHARACTER_PARTS],
-            stats: [0; CHARACTER_STATS],
-            mastery: 0,
+            stats: member.card().character_progress.stats,
+            mastery: member.card().character_progress.mastery,
         },
     }
 }
@@ -10045,6 +10465,71 @@ fn retail_equipment_operation_id(
     hasher.update([slot.tag()]);
     hasher.update(requested.to_le_bytes());
     hasher.update(requested_aux.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// Replay identity of one character mastery frame on its transport.
+#[derive(Clone, Copy, Debug)]
+struct CharacterStatOperation {
+    /// Fresh per authenticated transport.
+    scope: uuid::Uuid,
+    /// Sequence of the frame's `(salt, payload)` key in the bounded replay window.
+    sequence: u64,
+    /// Whether that exact key was already seen on this transport.
+    replay: bool,
+}
+
+/// Upgrade slots a character's worn parts open for one stat.
+///
+/// SuperSS-Dev sums four sources (`channel.cpp:7297-7333`): worn parts' `slot[stat]`, aux
+/// parts, the set-effect table, and character cards, then adds one power slot per five levels
+/// and one per unlocked `CharacterMastery.iff` row naming the stat. Only the first is durable
+/// here: aux parts and character cards have no storage yet, SuperSS-Dev's own set-effect
+/// helper never adds anything (`pangya_st.h:450-470`), the level this server reports is the
+/// rookie level (where `(level - 1) / 5` is zero), and the U.S. 851 client ships no
+/// `CharacterMastery.iff`. A part counts only when it is an owned row, as SuperSS-Dev's
+/// `parts_id[i] != 0` test requires.
+fn character_stat_slots(
+    catalog: &Catalog,
+    part_iff_ids: &[u32; CHARACTER_PARTS],
+    part_uids: &[u32; CHARACTER_PARTS],
+    stat: CharacterStat,
+) -> u32 {
+    part_iff_ids
+        .iter()
+        .zip(part_uids)
+        .filter(|(type_id, uid)| **type_id != 0 && **uid != 0)
+        .filter_map(|(type_id, _)| catalog.part_stat_slots(ItemTypeId::new(*type_id)))
+        .map(|slots| u32::from(slots[stat.index()]))
+        .sum()
+}
+
+/// Derives a stable operation key for one retail character stat frame.
+///
+/// Scoped like a retail purchase: an exact encrypted-frame replay on this transport derives the
+/// same key and replays the durable result, while a later identical request carries a new
+/// client salt, receives a new sequence, and is a new change.
+fn character_stat_operation_id(
+    account_id: AccountId,
+    action: RetailCharacterStatAction,
+    request: &RetailCharacterStatRequest,
+    operation: CharacterStatOperation,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-character-stat");
+    hasher.update(operation.scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(operation.sequence.to_le_bytes());
+    hasher.update([match action {
+        RetailCharacterStatAction::Upgrade => 1,
+        RetailCharacterStatAction::Downgrade => 2,
+    }]);
+    hasher.update(request.stat.to_le_bytes());
+    hasher.update(request.character_iff_id.to_le_bytes());
+    hasher.update(request.character_uid.to_le_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
