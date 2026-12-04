@@ -166,7 +166,8 @@ pub use us852_match::{
 pub use us852_match_relay::{
     RETAIL_MAX_CLUB_INDEX, RetailAimRotateRequest, RetailClubChangeAnnounce,
     RetailClubChangeRequest, RetailItemUseAnnounce, RetailItemUseRequest, RetailPauseAnnounce,
-    RetailPauseRequest, RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest,
+    RetailPauseRequest, RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailShotMeterInput,
+    RetailShotPowerAnnounce, RetailShotPowerRequest,
 };
 pub use us852_quest::{
     MAX_RETAIL_QUEST_IDS, RetailAcceptedQuest, RetailQuestAccept, RetailQuestAccepted,

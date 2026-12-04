@@ -8750,6 +8750,228 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
 /// are participants and both are paid once for the completed full card.
 /// Issue #1: during a two-player stroke match, each player's aim, power shot, club change,
 /// item use and pause reach both participants, in the order they were sent, over encrypted TCP.
+/// Two retail clients in one two-player stroke match: created, joined, readied and started,
+/// optionally past the hole-loaded barrier.
+struct RetailPair {
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<Result<(), pangya_game::GameRuntimeError>>,
+    host: TcpStream,
+    host_key: u8,
+    host_id: u32,
+    guest: TcpStream,
+    guest_key: u8,
+    guest_id: u32,
+    guest_account: AccountId,
+}
+
+async fn retail_two_player_match(pool: &PgPool, prefix: &str, loaded: bool) -> RetailPair {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
+        .expect("one-hole course");
+    let host_name = format!("{prefix}Host");
+    let guest_name = format!("{prefix}Guest");
+    let owner = create_account(pool, &host_name, 1, 0x1000_0000).await;
+    let visitor = create_account(pool, &guest_name, 1, 0x1000_0000).await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 400,
+                    outbound_room_event_capacity: 256,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: Some(StrokeRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    turn_timeout: Duration::from_secs(60),
+                    game_timeout: Duration::from_secs(300),
+                    commit_timeout: Duration::from_secs(10),
+                    max_strokes: 30,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 120,
+                }),
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail pair service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut host, host_key, host_id) =
+        connect_retail_social_client(pool, address, owner.account.id, &host_name).await;
+    let (mut guest, guest_key, guest_id) =
+        connect_retail_social_client(pool, address, visitor.account.id, &guest_name).await;
+    let mut create = pangya_protocol::PacketWriter::default();
+    create.u8(0);
+    create.u32_le(30_000);
+    create.u32_le(600_000);
+    create.u8(2);
+    create.u8(0);
+    create.u8(1);
+    create.u8(0);
+    create.bytes(&[0; 5]);
+    create.pstring(b"Pair", 64).expect("room name");
+    create.pstring(b"", 64).expect("room password");
+    send_packet(&mut host, host_key, 3, 0x0008, &create.into_inner()).await;
+    let (opcode, joined) = receive_packet(&mut host, host_key).await;
+    assert_eq!(
+        (opcode, u16::from_le_bytes([joined[0], joined[1]])),
+        (0x0049, 0)
+    );
+    let room_number =
+        u16::from_le_bytes([joined[2 + 64 + 5 + 17 + 3], joined[2 + 64 + 5 + 17 + 4]]);
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    let mut join = pangya_protocol::PacketWriter::default();
+    join.u16_le(room_number);
+    join.pstring(b"", 64).expect("join password");
+    send_packet(&mut guest, guest_key, 3, 0x0009, &join.into_inner()).await;
+    let _ = drain_available(&mut guest, guest_key, Duration::from_millis(600)).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    send_packet(&mut guest, guest_key, 4, 0x000d, &[0]).await;
+    let _ = drain_available(&mut guest, guest_key, Duration::from_millis(600)).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    send_packet(&mut host, host_key, 4, 0x000e, &0_u32.to_le_bytes()).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
+    let _ = drain_available(&mut guest, guest_key, Duration::from_millis(1200)).await;
+    if loaded {
+        send_packet(&mut host, host_key, 5, 0x0011, &[]).await;
+        send_packet(&mut guest, guest_key, 5, 0x0011, &[]).await;
+        let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
+        let _ = drain_available(&mut guest, guest_key, Duration::from_millis(1200)).await;
+    }
+    RetailPair {
+        shutdown,
+        task,
+        host,
+        host_key,
+        host_id,
+        guest,
+        guest_key,
+        guest_id,
+        guest_account: visitor.account.id,
+    }
+}
+
+/// Issue #24: whichever way a player leaves a two-player match (room leave or dropped
+/// connection, while loading or mid-hole, before or after the other finished loading), the
+/// remaining player is told who left (`0x0061`, `0x0040`), the match settles by forfeit with the
+/// usual `0x0065`/`0x0066`, a quitter who used Leave keeps its session in the lobby, and a later
+/// `0x0037` is harmless.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) {
+    #[derive(Clone, Copy, Debug)]
+    enum When {
+        MidHole,
+        LoadingBeforeHost,
+        LoadingAfterHost,
+    }
+    for (label, when, leave) in [
+        ("MidLeave", When::MidHole, true),
+        ("MidDrop", When::MidHole, false),
+        ("LoadLeave", When::LoadingBeforeHost, true),
+        ("LoadDrop", When::LoadingBeforeHost, false),
+        ("LateDrop", When::LoadingAfterHost, false),
+    ] {
+        let mut pair =
+            retail_two_player_match(&pool, &format!("Q{label}"), matches!(when, When::MidHole))
+                .await;
+        if matches!(when, When::LoadingAfterHost) {
+            send_packet(&mut pair.host, pair.host_key, 5, 0x0011, &[]).await;
+            assert!(
+                drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(600))
+                    .await
+                    .is_empty(),
+                "{label}: one loaded player waits"
+            );
+        }
+        if leave {
+            send_packet(&mut pair.guest, pair.guest_key, 9, 0x000f, &[]).await;
+            let quitter =
+                drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(1500)).await;
+            let opcodes: Vec<u16> = quitter.iter().map(|(opcode, _)| *opcode).collect();
+            assert_eq!(
+                opcodes,
+                vec![0x004c, 0x0047],
+                "{label}: the quitter is returned to the lobby"
+            );
+            send_packet(&mut pair.guest, pair.guest_key, 10, 0x005c, &[]).await;
+            assert_eq!(
+                receive_packet(&mut pair.guest, pair.guest_key).await.0,
+                0x00ba,
+                "{label}: quitter session lives"
+            );
+        } else {
+            drop(pair.guest);
+        }
+        let mut host =
+            drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(1500)).await;
+        assert_eq!(
+            host[0],
+            (0x0061, pair.guest_id.to_le_bytes().to_vec()),
+            "{label}: who left"
+        );
+        assert_eq!(host[1].0, 0x0040, "{label}: the left-game notice");
+        assert_eq!(host[1].1[0], 2, "{label}: notice subtype");
+        if matches!(when, When::LoadingBeforeHost) {
+            assert_eq!(host.len(), 2, "{label}: nothing else while still loading");
+            send_packet(&mut pair.host, pair.host_key, 15, 0x0011, &[]).await;
+            host.extend(
+                drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(2500)).await,
+            );
+        }
+        let opcodes: Vec<u16> = host.iter().map(|(opcode, _)| *opcode).collect();
+        assert_eq!(
+            &opcodes[opcodes.len() - 2..],
+            &[0x0065, 0x0066],
+            "{label}: the survivor's match settles: {opcodes:04x?}"
+        );
+        let (_, finish) = host.last().expect("finish");
+        assert_eq!(
+            &finish[1..5],
+            &pair.host_id.to_le_bytes(),
+            "{label}: the survivor ranks first"
+        );
+        let forfeits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM match_players mp JOIN matches m ON m.id = mp.match_id \
+             WHERE mp.account_id = $1 AND m.status = 'committed' AND mp.quit",
+        )
+        .bind(pair.guest_account.get())
+        .fetch_one(&pool)
+        .await
+        .expect("forfeit row");
+        assert_eq!(
+            forfeits, 1,
+            "{label}: the quitter's forfeit is settled durably"
+        );
+        // Last-player teardown from the remaining client is harmless after settlement.
+        send_packet(&mut pair.host, pair.host_key, 20, 0x0037, &[]).await;
+        send_packet(&mut pair.host, pair.host_key, 21, 0x005c, &[]).await;
+        assert_eq!(
+            drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(800))
+                .await
+                .iter()
+                .map(|(opcode, _)| *opcode)
+                .collect::<Vec<_>>(),
+            vec![0x00ba],
+            "{label}: 0x0037 is accepted silently and the session lives"
+        );
+        drop(pair.host);
+        pair.shutdown.cancel();
+        assert!(pair.task.await.expect("join").is_ok());
+    }
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool) {
     let catalog = economy_catalog();
