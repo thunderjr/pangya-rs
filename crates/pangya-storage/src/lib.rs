@@ -37,7 +37,7 @@ use pangya_domain::{
     RepositoryFuture, RetailEquipmentChange, RetailEquipmentState, ServerBalances, ServiceKind,
     SetupState, SoloMatchResult, StarterGrant, StarterKey, StorageFault, StorageFaulted,
     StorageObserver, StrokeCompletion, StrokeCount, StrokeMatchResult, StrokePlace,
-    StrokePlayerCommit, StrokePlayerResult, StrokeReward, StrokeRosterOrder, Weather,
+    StrokePlayerCommit, StrokePlayerResult, StrokeReward, StrokeRosterOrder, StrokeSeats, Weather,
     WindConditions, synthetic_solo_reward_v1, synthetic_stroke_reward_v1,
 };
 use sqlx::{
@@ -1302,7 +1302,7 @@ impl PgRepository {
         .fetch_all(&mut *transaction)
         .await
         .map_err(match_db_error)?;
-        if accounts.len() != 2
+        if accounts.len() != request.participants().len()
             || accounts
                 .iter()
                 .zip(account_ids)
@@ -1454,7 +1454,7 @@ impl PgRepository {
         .execute(&mut *transaction)
         .await
         .map_err(match_db_error)?;
-        if updated_players.rows_affected() != 2 {
+        if usize::try_from(updated_players.rows_affected()).ok() != Some(players.len()) {
             return Err(MatchRepositoryError::CorruptData);
         }
         let updated_match = sqlx::query!(
@@ -1532,7 +1532,7 @@ impl PgRepository {
         .fetch_all(&mut *transaction)
         .await
         .map_err(match_db_error)?;
-        if profiles.len() != 2
+        if profiles.len() != request.players().len()
             || profiles
                 .iter()
                 .zip(account_ids)
@@ -1545,7 +1545,7 @@ impl PgRepository {
             .map(|profile| (profile.account_id, (profile.pang, profile.experience)))
             .collect();
 
-        let mut results = Vec::with_capacity(2);
+        let mut results = Vec::with_capacity(request.players().len());
         for player in request.players() {
             let account_id = player.participant().account_id().get();
             let (old_pang, old_experience) = balances_by_account
@@ -1709,11 +1709,9 @@ impl PgRepository {
                 StorageFault::UnexpectedRowCount,
             ));
         }
-        let [first, second] = results.as_slice() else {
-            return Err(MatchRepositoryError::CorruptData);
-        };
-        let result =
-            StrokeMatchResult::new(request.match_id(), request.result_key(), [*first, *second]);
+        let seats =
+            StrokeSeats::from_slice(&results).map_err(|_| MatchRepositoryError::CorruptData)?;
+        let result = StrokeMatchResult::new(request.match_id(), request.result_key(), seats);
         transaction.commit().await.map_err(match_db_error)?;
         Ok(result)
     }
@@ -3509,6 +3507,7 @@ impl StrokeMatchPersistenceRow {
             && seed == request.seed()
             && parse_weather(&self.weather)? == request.weather()
             && wind == request.wind()
+            && players.len() == request.participants().len()
             && players
                 .iter()
                 .zip(request.participants())
@@ -3565,18 +3564,27 @@ fn validate_stroke_aggregate(
     if row.result_commit_key != result_key.get() {
         return Err(MatchRepositoryError::WrongResultKey);
     }
-    let [first, second] = players else {
+    if !(pangya_domain::MIN_STROKE_PLAYERS..=pangya_domain::MAX_STROKE_PLAYERS)
+        .contains(&players.len())
+    {
         return Err(MatchRepositoryError::CorruptData);
-    };
+    }
+    let distinct = players.iter().enumerate().all(|(index, player)| {
+        player.player_result_key != row.result_commit_key
+            && players[..index].iter().all(|earlier| {
+                earlier.account_id != player.account_id
+                    && earlier.player_result_key != player.player_result_key
+            })
+    });
+    let ordered = players
+        .iter()
+        .enumerate()
+        .all(|(index, player)| usize::try_from(player.participant_order).ok() == Some(index));
     if row.mode != "stroke_two"
         || row.reward_formula != "stroke-two-v1"
         || !(1..=18).contains(&row.hole)
-        || first.participant_order != 0
-        || second.participant_order != 1
-        || first.account_id == second.account_id
-        || first.player_result_key == second.player_result_key
-        || first.player_result_key == row.result_commit_key
-        || second.player_result_key == row.result_commit_key
+        || !ordered
+        || !distinct
     {
         return Err(MatchRepositoryError::CorruptData);
     }
@@ -3596,11 +3604,13 @@ fn validate_stroke_commit(
     {
         return Err(MatchRepositoryError::WrongConfig);
     }
-    if persisted.iter().zip(request.players()).any(|(row, input)| {
-        row.account_id != input.participant().account_id().get()
-            || row.participant_order != i16::from(input.participant().roster_order().get())
-            || row.player_result_key != input.participant().player_result_key().get()
-    }) {
+    if persisted.len() != request.players().len()
+        || persisted.iter().zip(request.players()).any(|(row, input)| {
+            row.account_id != input.participant().account_id().get()
+                || row.participant_order != i16::from(input.participant().roster_order().get())
+                || row.player_result_key != input.participant().player_result_key().get()
+        })
+    {
         return Err(MatchRepositoryError::InputDrift);
     }
     Ok(())
@@ -3622,7 +3632,7 @@ fn persisted_stroke_result(
         u8::try_from(row.par).map_err(|_| MatchRepositoryError::CorruptData)?,
     )
     .map_err(|_| MatchRepositoryError::CorruptData)?;
-    let mut results = Vec::with_capacity(2);
+    let mut results = Vec::with_capacity(players.len());
     for persisted in players {
         let participant = pangya_domain::StrokeParticipant::new(
             AccountId::new(persisted.account_id).map_err(|_| MatchRepositoryError::CorruptData)?,
@@ -3683,13 +3693,11 @@ fn persisted_stroke_result(
         );
         results.push(StrokePlayerResult::new(input, reward, balances));
     }
-    let [first, second] = results.as_slice() else {
-        return Err(MatchRepositoryError::CorruptData);
-    };
+    let seats = StrokeSeats::from_slice(&results).map_err(|_| MatchRepositoryError::CorruptData)?;
     Ok(StrokeMatchResult::new(
         MatchId::new(row.id),
         MatchResultKey::new(row.result_commit_key),
-        [*first, *second],
+        seats,
     ))
 }
 

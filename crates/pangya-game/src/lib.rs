@@ -903,7 +903,7 @@ impl RetailStrokeSequence {
 #[derive(Clone, Copy, Debug)]
 struct ConnectionStrokeContext {
     match_id: MatchId,
-    roster: [PlayerConnectionId; 2],
+    roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
     natural_wind: bool,
     /// One-based hole whose opening frame was last emitted.
@@ -5620,7 +5620,7 @@ where
                     match_context.atmosphere = Some(atmosphere);
                     match_context.stroke = Some(ConnectionStrokeContext {
                         match_id: begin.match_id(),
-                        roster: *plan.roster(),
+                        roster: plan.roster_seats(),
                         seed: begin.seed(),
                         natural_wind: self.retail_natural_wind(connection_id).await,
                         hole: 1,
@@ -6040,7 +6040,11 @@ where
                 let millis = |duration: Duration| {
                     u32::try_from(duration.as_millis()).map_err(|_| GameRuntimeError::InvalidConfig)
                 };
-                let roster = *plan.roster();
+                let roster = plan.roster_seats();
+                // The synthetic M6 start frame names exactly two players.
+                let [first, second] = roster.as_slice() else {
+                    return Err(GameRuntimeError::Protocol);
+                };
                 self.send(
                     framed,
                     &StrokeMatchStarted::new(
@@ -6053,8 +6057,8 @@ where
                         millis(plan.loading_timeout())?,
                         millis(plan.turn_timeout())?,
                         millis(plan.game_timeout())?,
-                        roster[0].get(),
-                        roster[1].get(),
+                        first.get(),
+                        second.get(),
                     )
                     .map_err(|_| GameRuntimeError::Protocol)?,
                 )
@@ -6201,6 +6205,10 @@ where
     ) -> Result<(), GameRuntimeError> {
         let context = context.ok_or(GameRuntimeError::Protocol)?;
         if context.match_id != result.match_id() {
+            return Err(GameRuntimeError::Protocol);
+        }
+        // The synthetic M6 standings frame carries exactly two entries.
+        if result.players().len() != 2 || context.roster.len() != 2 {
             return Err(GameRuntimeError::Protocol);
         }
         let entries = [0_usize, 1_usize].map(|index| {
@@ -6547,22 +6555,25 @@ where
         if context.match_id != result.match_id() {
             return Err(GameRuntimeError::Protocol);
         }
-        let mut standings = [0_usize, 1_usize]
-            .map(|index| {
-                let player = result.players()[index];
-                RetailStanding {
-                    connection_id: u32::try_from(context.roster[index].get()).unwrap_or(0),
-                    place: player.place().get(),
-                    score: player
-                        .score()
-                        .and_then(|score| i8::try_from(score).ok())
-                        .unwrap_or(0),
-                    experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
-                    pang: player.pang_reward(),
-                    bonus_pang: 0,
-                }
+        if result.players().len() != context.roster.len() {
+            return Err(GameRuntimeError::Protocol);
+        }
+        let mut standings = result
+            .players()
+            .iter()
+            .zip(&context.roster)
+            .map(|(player, connection_id)| RetailStanding {
+                connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+                place: player.place().get(),
+                score: player
+                    .score()
+                    .and_then(|score| i8::try_from(score).ok())
+                    .unwrap_or(0),
+                experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
+                pang: player.pang_reward(),
+                bonus_pang: 0,
             })
-            .to_vec();
+            .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
         // A terminal room event is delivered once to each captured roster member, including the
         // last finisher's opponent. Emit the terminal hole marker here (rather than in the command
@@ -7258,7 +7269,9 @@ where
                 else {
                     return Ok(None);
                 };
-                if snapshot.members().len() != 2 {
+                if !(pangya_domain::MIN_STROKE_PLAYERS..=pangya_domain::MAX_STROKE_PLAYERS)
+                    .contains(&snapshot.members().len())
+                {
                     return Ok(None);
                 }
                 if self.config.stroke_two.is_none() {
@@ -7659,7 +7672,7 @@ where
             .await;
     }
 
-    /// Reserves, persists, and confirms a two-player retail match for the room's roster.
+    /// Reserves, persists, and confirms a retail stroke match for the room's two to four players.
     async fn begin_retail_stroke_match(
         &self,
         snapshot: &RoomSnapshot,
@@ -7671,19 +7684,25 @@ where
         let stroke = self.config.stroke_two.ok_or(GameRuntimeError::Protocol)?;
         let course = self.retail_match_plan(snapshot.summary().profile())?;
         let members = snapshot.members();
-        let [first, second] = [0_usize, 1_usize].map(|index| &members[index]);
-        let participants = [
-            StrokeParticipant::new(
-                first.account_id(),
-                StrokeRosterOrder::First,
-                MatchResultKey::new(uuid::Uuid::new_v4()),
-            ),
-            StrokeParticipant::new(
-                second.account_id(),
-                StrokeRosterOrder::Second,
-                MatchResultKey::new(uuid::Uuid::new_v4()),
-            ),
-        ];
+        let participants = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                Ok(StrokeParticipant::new(
+                    member.account_id(),
+                    StrokeRosterOrder::from_index(index).ok_or(GameRuntimeError::Protocol)?,
+                    MatchResultKey::new(uuid::Uuid::new_v4()),
+                ))
+            })
+            .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        let participants = pangya_domain::StrokeSeats::from_slice(&participants)
+            .map_err(|_| GameRuntimeError::Protocol)?;
+        let roster = members
+            .iter()
+            .map(|member| member.connection_id())
+            .collect::<Vec<_>>();
+        let roster = pangya_domain::StrokeSeats::from_slice(&roster)
+            .map_err(|_| GameRuntimeError::Protocol)?;
         let mut seed_bytes = [0_u8; 32];
         OsRng.fill_bytes(&mut seed_bytes);
         let seed = MatchSeed::new(seed_bytes);
@@ -7709,7 +7728,7 @@ where
         let game_timeout = retail_stroke_game_timeout(profile, stroke.game_timeout);
         let plan = StrokeStartPlan::new(
             begin,
-            [first.connection_id(), second.connection_id()],
+            roster,
             stroke.loading_timeout,
             shot_timeout,
             game_timeout,
@@ -12208,7 +12227,7 @@ mod tests {
         let game_timeout = retail_stroke_game_timeout(profile, stroke.game_timeout);
         let plan = StrokeStartPlan::new(
             base.begin().clone(),
-            *base.roster(),
+            base.roster_seats(),
             base.loading_timeout(),
             Duration::from_millis(u64::from(profile.shot_timer_ms)),
             game_timeout,

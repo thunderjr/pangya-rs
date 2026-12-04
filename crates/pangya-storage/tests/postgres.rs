@@ -3195,7 +3195,7 @@ async fn stroke_begin_mark_and_normal_commit_are_atomic_and_exactly_once(pool: P
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
-async fn stroke_begin_rejects_player_key_reuse_and_schema_rejects_third_participant(pool: PgPool) {
+async fn stroke_begin_rejects_player_key_reuse_and_schema_rejects_fifth_participant(pool: PgPool) {
     let repository = PgRepository::new(pool.clone());
     let first = repository
         .create_account(account("StrokeKeysA", Some("StrokeKeysA")))
@@ -3243,7 +3243,7 @@ async fn stroke_begin_rejects_player_key_reuse_and_schema_rejects_third_particip
     assert!(
         sqlx::query(
             "INSERT INTO match_players \
-             (match_id, account_id, participant_order, player_result_key) VALUES ($1, $2, 2, $3)",
+             (match_id, account_id, participant_order, player_result_key) VALUES ($1, $2, 4, $3)",
         )
         .bind(begin.match_id().get())
         .bind(third.account.id.get())
@@ -3251,7 +3251,7 @@ async fn stroke_begin_rejects_player_key_reuse_and_schema_rejects_third_particip
         .execute(&pool)
         .await
         .is_err(),
-        "unique constrained orders must cap a match at two participants"
+        "unique constrained orders 0..=3 must cap a match at four participants"
     );
     assert!(
         sqlx::query(
@@ -3355,7 +3355,7 @@ async fn schema_defers_and_rejects_malformed_stroke_forfeit_aggregates(pool: PgP
         ("game_timeout", "winner_by_forfeit"),
         ("winner_by_forfeit", "game_timeout"),
         ("winner_by_forfeit", "holed"),
-        ("holed", "give_up"),
+        ("give_up", "holed"),
     ] {
         let mut transaction = pool.begin().await.expect("transaction");
         sqlx::query(
@@ -3386,6 +3386,112 @@ async fn schema_defers_and_rejects_malformed_stroke_forfeit_aggregates(pool: PgP
             "malformed aggregate {first_completion}/{second_completion} must fail at transaction end"
         );
     }
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn four_player_stroke_match_settles_every_seat_once_with_the_forfeit_last(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let mut accounts = Vec::new();
+    for name in ["StrokeFourA", "StrokeFourB", "StrokeFourC", "StrokeFourD"] {
+        accounts.push(
+            repository
+                .create_account(account(name, Some(name)))
+                .await
+                .expect("account")
+                .account
+                .id,
+        );
+    }
+    let participants: Vec<_> = accounts
+        .iter()
+        .enumerate()
+        .map(|(index, account_id)| {
+            pangya_domain::StrokeParticipant::new(
+                *account_id,
+                StrokeRosterOrder::from_index(index).expect("order"),
+                MatchResultKey::new(Uuid::new_v4()),
+            )
+        })
+        .collect();
+    let begin = BeginStrokeMatch::new(
+        MatchId::new(Uuid::new_v4()),
+        MatchResultKey::new(Uuid::new_v4()),
+        pangya_domain::StrokeSeats::from_slice(&participants).expect("seats"),
+        MatchPlan::with_holes(CourseId::new(17).expect("course"), 1, 0, 3).expect("configuration"),
+        CatalogFingerprint::new([0x62; 32]),
+        MatchSeed::new([0x26; 32]),
+        Weather::Cloudy,
+        WindConditions::new(51, 180).expect("wind"),
+    )
+    .expect("stroke begin");
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    assert_eq!(
+        repository.begin_stroke(begin.clone()).await,
+        Ok(BeginStrokeMatchOutcome::Existing)
+    );
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let seats = [
+        (4, StrokePlace::Second, StrokeCompletion::Holed),
+        (3, StrokePlace::First, StrokeCompletion::Holed),
+        (2, StrokePlace::Fourth, StrokeCompletion::GiveUp),
+        (5, StrokePlace::Third, StrokeCompletion::Holed),
+    ];
+    let players: Vec<_> = seats
+        .iter()
+        .enumerate()
+        .map(|(index, (strokes, place, completion))| {
+            StrokePlayerCommit::new(begin.participants()[index], *strokes, *place, *completion)
+                .expect("player")
+        })
+        .collect();
+    let commit = CommitStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        begin.config(),
+        pangya_domain::StrokeSeats::from_slice(&players).expect("seats"),
+    )
+    .expect("commit");
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("commit");
+    assert_eq!(result.players().len(), 4);
+    assert_eq!(
+        repository.commit_stroke_match(commit).await,
+        Ok(result),
+        "an exact replay returns the stored four-seat result"
+    );
+    let forfeited = result.players()[2];
+    assert_eq!(
+        (forfeited.pang_reward(), forfeited.experience_reward()),
+        (0, 0)
+    );
+    assert!(
+        result
+            .players()
+            .iter()
+            .filter(|player| player.completion() == StrokeCompletion::Holed)
+            .all(|player| player.pang_reward() > 0)
+    );
+    let (rows, settled): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE completion IS NOT NULL)          FROM match_players WHERE match_id = $1",
+    )
+    .bind(begin.match_id().get())
+    .fetch_one(&pool)
+    .await
+    .expect("seat count");
+    assert_eq!((rows, settled), (4, 4));
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM course_records")
+        .fetch_one(&pool)
+        .await
+        .expect("record count");
+    assert_eq!(
+        records, 3,
+        "every holed seat, and only those, records a round"
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
