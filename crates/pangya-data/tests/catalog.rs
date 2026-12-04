@@ -424,3 +424,118 @@ fn a_catalog_without_enchant_prices_no_upgrade() {
         None
     );
 }
+
+/// Issue #74: the tables the live client loads from the newest PAK are wider than the older base
+/// tables. Both generations must read the same values from their own offsets.
+#[test]
+fn pak_width_part_and_quest_tables_read_their_own_layout() {
+    let base = std::env::temp_dir().join(format!("pangya-catalog-pak-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let word = |record: &mut Vec<u8>, offset: usize, value: u32| {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[client_record(0x0400_0000, 16)],
+    );
+    manifest += &client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        16,
+        &[client_record(0x1000_0000, 16)],
+    );
+    manifest += &client_table(
+        &base,
+        "ball.bin",
+        "ball",
+        16,
+        &[client_record(0x1400_0000, 16)],
+    );
+    let mut part = client_record(0x0800_081a, pangya_data::CLIENT_PAK_PART_RECORD_BYTES);
+    for (index, value) in [0_u16, 0, 0, 1, 1].into_iter().enumerate() {
+        let offset = pangya_data::CLIENT_PAK_PART_STAT_SLOTS_OFFSET + 2 * index;
+        part[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    // The older table's slot offset holds part of `c[5]` in this layout; it must not be read.
+    let stale = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET;
+    part[stale..stale + 10].copy_from_slice(&[7; 10]);
+    manifest += &client_table(
+        &base,
+        "part.bin",
+        "character_part",
+        pangya_data::CLIENT_PAK_PART_RECORD_BYTES,
+        &[part],
+    );
+    let mut quest = client_record(0x7800_0004, pangya_data::CLIENT_PAK_QUEST_RECORD_BYTES);
+    word(&mut quest, pangya_data::CLIENT_PAK_QUEST_TYPE_OFFSET, 3);
+    word(
+        &mut quest,
+        pangya_data::CLIENT_PAK_QUEST_OBJECTIVE_COUNT_OFFSET,
+        1,
+    );
+    word(
+        &mut quest,
+        pangya_data::CLIENT_PAK_QUEST_OBJECTIVES_OFFSET,
+        0x7480_0001,
+    );
+    word(
+        &mut quest,
+        pangya_data::CLIENT_PAK_QUEST_REWARDS_OFFSET,
+        0x1a00_0011,
+    );
+    word(
+        &mut quest,
+        pangya_data::CLIENT_PAK_QUEST_REWARDS_OFFSET + 8,
+        50,
+    );
+    manifest += &client_table(
+        &base,
+        "quest_item.bin",
+        "quest_item",
+        pangya_data::CLIENT_PAK_QUEST_RECORD_BYTES,
+        &[quest],
+    );
+    let mut stuff = client_record(
+        0x7480_0001,
+        pangya_data::CLIENT_PAK_QUEST_STUFF_RECORD_BYTES,
+    );
+    word(
+        &mut stuff,
+        pangya_data::CLIENT_PAK_QUEST_STUFF_ENTRIES_OFFSET,
+        0x6c40_0004,
+    );
+    word(
+        &mut stuff,
+        pangya_data::CLIENT_PAK_QUEST_STUFF_ENTRIES_OFFSET + 20,
+        1,
+    );
+    manifest += &client_table(
+        &base,
+        "quest_stuff.bin",
+        "quest_stuff",
+        pangya_data::CLIENT_PAK_QUEST_STUFF_RECORD_BYTES,
+        &[stuff],
+    );
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("pak catalog");
+    assert_eq!(
+        catalog.part_stat_slots(ItemTypeId::new(0x0800_081a)),
+        Some([0, 0, 0, 1, 1])
+    );
+    let quest = catalog.quest(ItemTypeId::new(0x7800_0004)).expect("quest");
+    assert_eq!(quest.difficulty, 3);
+    assert_eq!(quest.objectives, vec![ItemTypeId::new(0x7480_0001)]);
+    assert_eq!(quest.rewards, vec![(0x1a00_0011, 50)]);
+    assert_eq!(
+        catalog.quest_stuff(ItemTypeId::new(0x7480_0001)),
+        Some(vec![(0x6c40_0004, 1)])
+    );
+    assert_eq!(catalog.daily_quests().len(), 1);
+    fs::remove_dir_all(base).expect("cleanup");
+}
