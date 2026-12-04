@@ -78,39 +78,41 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CONSUMABLE_SLOTS, RETAIL_RECENT_PLAYERS, RepairCommitted,
     RepairRequest, RetailAimRotate, RetailAimRotateRequest, RetailCaddie, RetailChannel,
     RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter, RetailClientException,
-    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailDailyQuestDelta,
-    RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment, RetailEquipmentAnnounce,
-    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
-    RetailFinishHole, RetailFirstShotReady, RetailGameAuth, RetailHole, RetailHoleProgression,
+    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCookieBalanceRequest,
+    RetailDailyQuestDelta, RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment,
+    RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate,
+    RetailEquipmentUpdated, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
     RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress, RetailLobbyEquipmentUpdate,
-    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
-    RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
-    RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
-    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
-    RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
-    RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
-    RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
+    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
+    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
+    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailLoginBonusClaimRequest,
+    RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant, RetailLoginBonusRequest,
+    RetailLoginBonusStatus, RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed,
+    RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer,
+    RetailMatchStart, RetailMessageServerList, RetailMessageServerListRequest,
+    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
+    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
     RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
     RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
     RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerStartHole,
     RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
     RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem,
-    RetailPurchaseRequest, RetailPurchaseResponse, RetailRateTable, RetailRecentPlayerSlot,
-    RetailRoom, RetailRoomCensus, RetailRoomCreate, RetailRoomEquipmentUpdate,
-    RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest, RetailRoomInformationResponse,
-    RetailRoomInformationUser, RetailRoomInvite, RetailRoomInviteInfo,
-    RetailRoomInviteInfoResponse, RetailRoomInviteNotification, RetailRoomInviteResponse,
-    RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick, RetailRoomLeave, RetailRoomList,
-    RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange, RetailRoomSettingsUpdate,
-    RetailRoomState, RetailRoomStatus, RetailRoomType, RetailSelectChannel, RetailServerEntry,
-    RetailServerList, RetailServerListRequest, RetailServerTime, RetailServerTimeRequest,
-    RetailShopJoin, RetailShopJoined, RetailShotCommitRelay, RetailShotMeterInput,
-    RetailShotPowerAnnounce, RetailShotPowerRequest, RetailShotSync, RetailStanding,
-    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
-    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened,
+    RetailRateTable, RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
+    RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest,
+    RetailRoomInformationResponse, RetailRoomInformationUser, RetailRoomInvite,
+    RetailRoomInviteInfo, RetailRoomInviteInfoResponse, RetailRoomInviteNotification,
+    RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick,
+    RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange,
+    RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus, RetailRoomType,
+    RetailSelectChannel, RetailServerEntry, RetailServerList, RetailServerListRequest,
+    RetailServerTime, RetailServerTimeRequest, RetailShopJoin, RetailShopJoined,
+    RetailShotCommitRelay, RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest,
+    RetailShotSync, RetailSlotAssignItem, RetailStanding, RetailSubServerConnect,
+    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd,
+    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
+    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
     RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
     RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
     RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
@@ -822,6 +824,60 @@ impl RetailItemUses {
 struct RetailHoleAtmosphere {
     weather: RetailWeather,
     wind: pangya_domain::WindConditions,
+}
+
+/// Connection-local order state for a retail stroke's opaque wire phases.
+///
+/// PacketDoc models `0x0012` as the committed shot (`gameservice/client/0012.ksy:21-64`),
+/// describes `0x001c` after the undocumented `0x001b` sync
+/// (`gameservice/client/001c.ksy:10-40`), and documents `0x0031` as the cumulative hole
+/// statistics submission (`gameservice/client/0031.ksy:10-27`). A real U.S. 851 trace at
+/// `/private/tmp/issue45-server-4f64913-restart.log` reverses the latter two barriers: accepted
+/// `0x0012` at `2026-08-11T13:23:49.906575`, `0x001b` at `13:23:50.206577`, `0x0031` at
+/// `13:23:54.356862`, then `0x001c` at `13:23:59.328564`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct RetailStrokeSequence {
+    awaiting_result: bool,
+    early_hole_finish: bool,
+}
+
+/// Whether the stroke actor admitted a client `0x0012` as this connection's next action.
+///
+/// A duplicate is a successful idempotence response, not a new action: it must leave any
+/// earlier pending `0x0031` claim intact until the original action's result arrives.
+fn retail_action_is_accepted(routed: &Result<LobbyStrokeRouteResult, StrokeMatchError>) -> bool {
+    matches!(
+        routed,
+        Ok(LobbyStrokeRouteResult::Relay(RelayDisposition::Accepted))
+    )
+}
+
+impl RetailStrokeSequence {
+    fn accepted_action(&mut self) {
+        self.awaiting_result = true;
+        self.early_hole_finish = false;
+    }
+
+    fn remember_early_hole_finish(&mut self) -> bool {
+        if !self.awaiting_result {
+            return false;
+        }
+        self.early_hole_finish = true;
+        true
+    }
+
+    fn accepted_result(&mut self) -> bool {
+        if !self.awaiting_result {
+            self.clear();
+            return false;
+        }
+        self.awaiting_result = false;
+        std::mem::take(&mut self.early_hole_finish)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1833,6 +1889,7 @@ where
         let mut lounge_actions = LocalRateWindow::new(self.config.limits.rate_window);
         let mut lounge_enters = LocalRateWindow::new(self.config.limits.rate_window);
         let mut user_info_requests = LocalRateWindow::new(self.config.limits.rate_window);
+        let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
         let mut macro_updates = LocalRateWindow::new(self.config.limits.rate_window);
 
@@ -1849,6 +1906,7 @@ where
         let mut social_replays = RetailWireReplayWindow::new();
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
+        let mut retail_stroke_sequence = RetailStrokeSequence::default();
         let mut unknown_strikes = 0_u32;
         let (outbound, mut room_events) =
             RoomOutbound::ordered(self.config.limits.outbound_room_event_capacity);
@@ -1945,18 +2003,32 @@ where
                     match handled {
                         Ok(RoomEventEffect::Remain) => {}
                         Ok(RoomEventEffect::EnterChannel) => {
+                            retail_stroke_sequence.clear();
                             state = GameState::InChannel;
                             room_id = None;
                             self.social.set_room(connection_id, None);
                         }
                         Ok(RoomEventEffect::EnterRoom) => {
+                            retail_stroke_sequence.clear();
                             state = GameState::InRoom;
                             match_context = ConnectionMatchContext::default();
                         }
-                        Ok(RoomEventEffect::EnterLoading) => state = GameState::InMatchLoading,
-                        Ok(RoomEventEffect::EnterMatch) => state = GameState::InMatch,
-                        Ok(RoomEventEffect::EnterStrokeLoading) => state = GameState::InStrokeLoading,
-                        Ok(RoomEventEffect::EnterStrokeMatch) => state = GameState::InStrokeMatch,
+                        Ok(RoomEventEffect::EnterLoading) => {
+                            retail_stroke_sequence.clear();
+                            state = GameState::InMatchLoading;
+                        }
+                        Ok(RoomEventEffect::EnterMatch) => {
+                            retail_stroke_sequence.clear();
+                            state = GameState::InMatch;
+                        }
+                        Ok(RoomEventEffect::EnterStrokeLoading) => {
+                            retail_stroke_sequence.clear();
+                            state = GameState::InStrokeLoading;
+                        }
+                        Ok(RoomEventEffect::EnterStrokeMatch) => {
+                            retail_stroke_sequence.clear();
+                            state = GameState::InStrokeMatch;
+                        }
                         Err(error) => break Err(error),
                     }
                 }
@@ -2448,8 +2520,25 @@ where
                                 if !lounge_enters.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
                                 self.send(&mut framed, &LoungeEnterResponse { connection_id: request.connection_id }).await?;
                             } else if self.config.retail_bootstrap && frame.opcode == <UserStatusRequest as DecodePacket>::OPCODE {
-                                let _request = decode_packet_payload::<UserStatusRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
-                                self.send(&mut framed, &UserStatusResponse).await?;
+                                let request = decode_packet_payload::<UserStatusRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                if identity.is_none() { break Err(GameRuntimeError::Protocol); }
+                                if !gift_recipient_checks.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
+                                let response = self.gift_recipient_status(&request).await?;
+                                self.send(&mut framed, &response).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == RetailGiftPurchaseRequest::OPCODE {
+                                let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
+                                self.refuse_retail_gift(&mut framed, established.account_id, &frame.payload).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == RetailCookieBalanceRequest::OPCODE {
+                                decode_packet_payload::<RetailCookieBalanceRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
+                                // SuperSS re-reads the stored balance on every request rather than
+                                // trusting a session copy (`Game Server/GAME/channel.cpp:11578-11588`).
+                                let (_, points) = self.retail_balances(established.account_id).await?;
+                                self.send(&mut framed, &RetailPointBalance { points }).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == RetailRareShopOpen::OPCODE {
+                                decode_packet_payload::<RetailRareShopOpen>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                if identity.is_none() { break Err(GameRuntimeError::Protocol); }
+                                self.send(&mut framed, &RetailRareShopOpened::PANGBOX).await?;
                             } else if self.config.retail_bootstrap && frame.opcode == <NoteSend as DecodePacket>::OPCODE {
                                 let request = decode_packet_payload::<NoteSend>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if request.subtype != 0x0111 {
@@ -2686,6 +2775,7 @@ where
                                         idle_deadline,
                                         &mut shots,
                                         &mut retail_strokes,
+                                        &mut retail_stroke_sequence,
                                         &mut match_context,
                                         frame.opcode,
                                         &frame.payload,
@@ -6555,6 +6645,7 @@ where
         idle_deadline: Instant,
         shots: &mut LocalRateWindow,
         strokes: &mut u32,
+        retail_sequence: &mut RetailStrokeSequence,
         match_context: &mut ConnectionMatchContext,
         opcode: u16,
         payload: &[u8],
@@ -6576,6 +6667,7 @@ where
                 idle_deadline,
                 shots,
                 strokes,
+                retail_sequence,
                 opcode,
                 payload,
             )
@@ -6854,6 +6946,7 @@ where
         idle_deadline: Instant,
         shots: &mut LocalRateWindow,
         strokes: &mut u32,
+        retail_sequence: &mut RetailStrokeSequence,
         opcode: u16,
         payload: &[u8],
     ) -> Result<Option<GameState>, GameRuntimeError> {
@@ -6967,6 +7060,8 @@ where
             }
             (GameState::InStrokeMatch, RETAIL_C2S_SHOT_COMMIT) => {
                 if !self.admit_retail_stroke_shot(shots) {
+                    // A rate-limited/rejected replay must not erase the original accepted
+                    // action's pending early-hole-finish claim.
                     return Ok(Some(state));
                 }
                 // The payload is the client's own shot. It is relayed unchanged and counted as
@@ -6974,22 +7069,21 @@ where
                 let sequence = strokes.saturating_add(1);
                 let action = StrokeShotAction::new(sequence, 0, 1.0, 0.0, 0.0, 0.0)
                     .map_err(|_| GameRuntimeError::Protocol)?;
-                if self
+                let routed = self
                     .lobby
                     .route_stroke(
                         identity.connection_id,
                         LobbyStrokeCommand::ShotAction(action),
                     )
-                    .await
-                    .is_err()
-                {
-                    return Ok(Some(state));
+                    .await;
+                if retail_action_is_accepted(&routed) {
+                    retail_sequence.accepted_action();
+                    self.relay_retail_match_frame(
+                        identity.connection_id,
+                        RetailMatchRelay::Shot(retail_shot_announce_payload(payload)?),
+                    )
+                    .await;
                 }
-                self.relay_retail_match_frame(
-                    identity.connection_id,
-                    RetailMatchRelay::Shot(retail_shot_announce_payload(payload)?),
-                )
-                .await;
                 Ok(Some(state))
             }
             (GameState::InStrokeMatch, RETAIL_C2S_SHOT_SYNC) => {
@@ -7005,6 +7099,7 @@ where
             }
             (GameState::InStrokeMatch, RETAIL_C2S_SHOT_END) => {
                 if !self.admit_retail_stroke_shot(shots) {
+                    retail_sequence.clear();
                     return Ok(Some(state));
                 }
                 // Both clients send this barrier after a shot; only the participant who owns
@@ -7024,38 +7119,25 @@ where
                 {
                     *strokes = sequence;
                     self.observer.stroke_shot(GameShotObservation::Accepted);
+                    if retail_sequence.accepted_result() {
+                        self.complete_retail_stroke_hole(framed, identity.connection_id, strokes)
+                            .await?;
+                    }
+                } else {
+                    // A declined/duplicate result cannot complete an earlier client claim.
+                    retail_sequence.clear();
                 }
                 Ok(Some(state))
             }
             (GameState::InStrokeMatch, RETAIL_C2S_HOLE_FINISH) => {
-                // The holing shot was already counted through the ordinary action/result pair,
-                // so this completes the caller's hole without charging another stroke. The
-                // finish frame precedes the next 0x0053/turn sequence for a multi-hole card.
-                let routed = self
-                    .lobby
-                    .route_stroke(identity.connection_id, LobbyStrokeCommand::HoleOut)
-                    .await;
-                match routed {
-                    Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Waiting)) => {
-                        // Each connection's counter mirrors that participant's per-hole sequence;
-                        // finishing this participant's hole resets it even while another
-                        // participant may still be finishing the current card entry.
-                        *strokes = 0;
-                        self.send(framed, &RetailFinishHole).await?;
-                    }
-                    Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Settlement(_))) => {
-                        // The terminal room event sends one 0x0065 and one 0x0066 to every
-                        // captured roster member. Sending 0x0065 here as well duplicates the
-                        // final completion for whichever participant triggered settlement.
-                        *strokes = 0;
-                    }
-                    Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Duplicate))
-                    | Err(_) => {
-                        // Replayed 0x0031 is idempotent and has no wire reply. A transport race
-                        // after settlement is handled by the retained terminal room event.
-                    }
-                    Ok(_) => return Err(GameRuntimeError::Protocol),
+                // U.S. 851 may send its cumulative `0x0031` during ball flight, before the
+                // ordinary `0x001c` result barrier. Retain one claim locally until that already
+                // accepted action is actually committed; replayed early claims remain one bit.
+                if retail_sequence.remember_early_hole_finish() {
+                    return Ok(Some(state));
                 }
+                self.complete_retail_stroke_hole(framed, identity.connection_id, strokes)
+                    .await?;
                 Ok(Some(state))
             }
             _ => Ok(None),
@@ -7241,6 +7323,43 @@ where
         }
         match_context.item_uses.record(item_type_id);
         Ok(Some(OsRng.next_u32()))
+    }
+
+    /// Completes a hole after its ordinary accepted result, regardless of which side of that
+    /// result barrier carried the opaque retail `0x0031` body.
+    async fn complete_retail_stroke_hole(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        connection_id: PlayerConnectionId,
+        strokes: &mut u32,
+    ) -> Result<(), GameRuntimeError> {
+        // The holing shot was already counted through the ordinary action/result pair, so this
+        // completes the caller's hole without charging another stroke. The finish frame precedes
+        // the next 0x0053/turn sequence for a multi-hole card.
+        let routed = self
+            .lobby
+            .route_stroke(connection_id, LobbyStrokeCommand::HoleOut)
+            .await;
+        match routed {
+            Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Waiting)) => {
+                // Each connection's counter mirrors that participant's per-hole sequence;
+                // finishing this participant resets it while another may still finish this card
+                // entry.
+                *strokes = 0;
+                self.send(framed, &RetailFinishHole).await?;
+            }
+            Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Settlement(_))) => {
+                // The terminal room event sends one 0x0065 and one 0x0066 to every captured
+                // roster member. Sending 0x0065 here would duplicate the final completion.
+                *strokes = 0;
+            }
+            Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Duplicate)) | Err(_) => {
+                // Replayed `0x0031` is idempotent and has no wire reply. A transport race after
+                // settlement is handled by the retained terminal room event.
+            }
+            Ok(_) => return Err(GameRuntimeError::Protocol),
+        }
+        Ok(())
     }
 
     /// Applies the shared shot rate window, reporting a refusal the same way the solo path does.
@@ -7518,8 +7637,14 @@ where
     /// Handles one retail lobby/room command.
     ///
     /// Serves the lobby-side services a real client opens from its menu bar: the shop and the
-    /// player's own room. Neither has durable content here yet, so both answer with the empty
-    /// forms upstream sends rather than inventing furniture or stock.
+    /// player's own room.
+    ///
+    /// Shop entry (`0x0140`) is answered with `0x020e` and eight zero bytes, which is the complete
+    /// state every reference sends: SuperSS (`Game Server/PACKET/packet_func_sv.cpp:3324-3338`,
+    /// two `u32` zeros, the second possibly a shop-blocked flag), pangbox
+    /// (`game/server/conn.go:818-819`) and K4T (`GameTools/PacketCreator.cs:103-106`). The shop's
+    /// stock is the client's own IFF tables; balances, rare-shop state and inventory deltas are
+    /// carried by `0x003d`, `0x0098` and the purchase path.
     async fn handle_retail_lobby_service(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -8424,6 +8549,7 @@ where
 
         let mut spent = 0_u64;
         let mut pang_balance = None;
+        let mut granted = Vec::with_capacity(request.items.len());
         for (line_index, item) in request.items.iter().enumerate() {
             if item.quantity == 0 || item.quantity > economy.max_purchase_quantity {
                 tracing::debug!(
@@ -8499,6 +8625,12 @@ where
                             .saturating_mul(u64::from(committed_quantity)),
                     );
                     pang_balance = Some(result.pang_balance);
+                    granted.push(RetailSlotAssignItem {
+                        item_type_id: result.item_type_id.get(),
+                        inventory_slot: u32::try_from(result.inventory_id.get())
+                            .map_err(|_| GameRuntimeError::Snapshot)?,
+                        quantity_after: u16::try_from(result.quantity_after).unwrap_or(u16::MAX),
+                    });
                 }
                 Ok(Err(error)) => {
                     tracing::debug!(stage = "economy", %error, "retail purchase refused");
@@ -8523,12 +8655,95 @@ where
         .await?;
         self.send(framed, &RetailPointBalance { points: balances.1 })
             .await?;
+        // SuperSS sends the slot assignment after the balances and before the purchase result
+        // (`Game Server/GAME/channel.cpp:6230-6260`), so the client files the new rows into its
+        // inventory without a relog. Shop purchases emit no `0x00ec`: every reference reserves it
+        // for personal-shop and locker transfers (`pangbox--packetdoc/.../server/00ec.ksy:12-20`).
+        self.send(
+            framed,
+            &RetailInventorySlotAssign {
+                items: granted,
+                pang,
+                cookie: balances.1,
+            },
+        )
+        .await?;
         self.send(
             framed,
             &RetailPurchaseResponse {
                 status: 0,
                 pang,
                 points: balances.1,
+            },
+        )
+        .await
+    }
+
+    /// Answers the gift dialog's recipient check (`0x0007`) from durable accounts.
+    async fn gift_recipient_status(
+        &self,
+        request: &UserStatusRequest,
+    ) -> Result<UserStatusResponse, GameRuntimeError> {
+        if !request.is_lookup() {
+            return Ok(UserStatusResponse::NotFound);
+        }
+        let Ok(username) = std::str::from_utf8(&request.username) else {
+            return Ok(UserStatusResponse::NotFound);
+        };
+        let recipient = self
+            .repository
+            .find_gift_recipient(username.to_owned())
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        Ok(match recipient {
+            Some(recipient) => UserStatusResponse::Found {
+                user_id: u32::try_from(recipient.account_id.get())
+                    .map_err(|_| GameRuntimeError::Snapshot)?,
+                username: recipient.username.into_bytes(),
+                nickname: recipient.nickname.into_bytes(),
+            },
+            None => UserStatusResponse::NotFound,
+        })
+    }
+
+    /// Refuses a shop gift (`0x001f`) without charging the buyer.
+    ///
+    /// Every reference delivers a gift through the recipient's mailbox: SuperSS commits it with
+    /// `MailBoxManager::sendMessageWithItem` (`Game Server/GAME/channel.cpp:6559`), and K4T's mail
+    /// system owns the recipient check. This server has no mailbox yet (thunderjr/pangya-rs#7), so
+    /// the gift is refused with the status SuperSS sends when mailbox delivery fails, before any
+    /// balance moves (SuperSS refunds at that point; here nothing was taken).
+    async fn refuse_retail_gift(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        // The body layout is SuperSS's alone (PacketDoc has only a stub), so a body this server
+        // cannot parse is still answered with the same side-effect-free refusal instead of
+        // dropping a real client's session over a gift it would not have delivered anyway.
+        match decode_packet_payload::<RetailGiftPurchaseRequest>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) {
+            Ok(request) => tracing::debug!(
+                recipient_uid = request.recipient_uid,
+                lines = request.items.len(),
+                "retail gift refused: no mailbox delivery"
+            ),
+            Err(_) => tracing::debug!(
+                bytes = payload.len(),
+                "retail gift refused: undecoded body, no mailbox delivery"
+            ),
+        }
+        let (pang, cookie) = self.retail_balances(account_id).await?;
+        self.send(
+            framed,
+            &RetailGiftPurchaseResponse {
+                status: RetailGiftPurchaseResponse::MAIL_DELIVERY_FAILED,
+                pang,
+                cookie,
             },
         )
         .await
@@ -10617,6 +10832,63 @@ mod tests {
             ServiceKind::Game,
         )
         .expect("documented retail room-create layout")
+    }
+
+    #[test]
+    fn retail_stroke_sequence_defers_one_early_hole_finish_until_accepted_result() {
+        let mut sequence = RetailStrokeSequence::default();
+        assert!(!sequence.remember_early_hole_finish());
+
+        sequence.accepted_action();
+        assert!(sequence.remember_early_hole_finish());
+        assert!(
+            sequence.remember_early_hole_finish(),
+            "a duplicate early 0031 remains one pending claim"
+        );
+        assert!(sequence.accepted_result());
+        assert_eq!(sequence, RetailStrokeSequence::default());
+        assert!(
+            !sequence.accepted_result(),
+            "a replayed result cannot complete the remembered claim twice"
+        );
+    }
+
+    #[test]
+    fn retail_stroke_sequence_duplicate_or_foreign_action_preserves_pending_early_finish() {
+        let accepted = Ok(LobbyStrokeRouteResult::Relay(RelayDisposition::Accepted));
+        let duplicate = Ok(LobbyStrokeRouteResult::Relay(RelayDisposition::Duplicate));
+        let foreign = Err(StrokeMatchError::InvalidTurn);
+        assert!(retail_action_is_accepted(&accepted));
+        assert!(!retail_action_is_accepted(&duplicate));
+        assert!(!retail_action_is_accepted(&foreign));
+
+        let mut sequence = RetailStrokeSequence::default();
+        sequence.accepted_action();
+        assert!(sequence.remember_early_hole_finish());
+        if retail_action_is_accepted(&duplicate) {
+            sequence.accepted_action();
+        }
+        if retail_action_is_accepted(&foreign) {
+            sequence.accepted_action();
+        }
+        assert!(
+            sequence.accepted_result(),
+            "duplicate/foreign 0012 cannot clear or replace the original early 0031"
+        );
+    }
+
+    #[test]
+    fn retail_stroke_sequence_leaves_post_result_hole_finish_for_normal_routing() {
+        let mut sequence = RetailStrokeSequence::default();
+        sequence.accepted_action();
+        assert!(
+            !sequence.accepted_result(),
+            "without early 0031, the normal post-result 0031 still routes HoleOut"
+        );
+        assert_eq!(sequence, RetailStrokeSequence::default());
+        sequence.accepted_action();
+        sequence.clear();
+        assert_eq!(sequence, RetailStrokeSequence::default());
     }
 
     #[test]

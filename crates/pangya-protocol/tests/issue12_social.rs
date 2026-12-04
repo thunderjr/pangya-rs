@@ -305,7 +305,7 @@ fn user_status_and_message_server_replies_match_reference_golden_bytes() {
     );
     assert_eq!(UserStatusResponse::OPCODE, 0x00a1);
     assert_eq!(
-        encode_packet_payload(&UserStatusResponse, &PROFILE)
+        encode_packet_payload(&UserStatusResponse::NotFound, &PROFILE)
             .expect("status response")
             .as_slice(),
         [2]

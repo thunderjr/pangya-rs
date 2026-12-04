@@ -6802,6 +6802,149 @@ async fn game_retail_bulk_equipment_is_acknowledged_owned_and_restart_safe(pool:
     assert!(task.await.expect("restart join").is_ok());
 }
 
+/// Issue #4: the shop surface a real client touches answers from durable state on the encrypted
+/// wire, and a purchase reaches the client's inventory through `0x00aa` without a relog.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_shop_surface_answers_from_durable_state(pool: PgPool) {
+    let buyer = create_account(&pool, "RShopBuyer", 0, 0x1000_0000).await;
+    let friend = create_account(&pool, "RShopFriend", 0, 0x1000_0000).await;
+    sqlx::query("UPDATE profiles SET pang = 1000, points = 7 WHERE account_id = $1")
+        .bind(buyer.account.id.get())
+        .execute(&pool)
+        .await
+        .expect("fund buyer");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_social_client(&pool, address, buyer.account.id, "RShopBuyer").await;
+
+    // 0x0140 shop entry: the exact eight-byte state every reference sends.
+    send_packet(&mut stream, key, 3, 0x0140, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x020e, vec![0; 8]));
+
+    // 0x003d cookie balance: the stored balance, not a bootstrap copy.
+    send_packet(&mut stream, key, 4, 0x003d, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0096, 7_u64.to_le_bytes().to_vec())
+    );
+
+    // 0x0098 rare shop open: pangbox's reply that avoids "No Draws Left".
+    send_packet(&mut stream, key, 5, 0x0098, &[]).await;
+    let mut rare = 50_i32.to_le_bytes().to_vec();
+    rare.extend_from_slice(&[0; 8]);
+    assert_eq!(receive_packet(&mut stream, key).await, (0x010b, rare));
+
+    let mut purchase = pangya_protocol::PacketWriter::default();
+    purchase.u8(0);
+    purchase.u16_le(1);
+    purchase.u32_le(u32::MAX);
+    purchase.u32_le(0x1000_0001);
+    purchase.u16_le(0);
+    purchase.u16_le(0xffff);
+    purchase.u32_le(1);
+    purchase.u32_le(500);
+    purchase.u32_le(0);
+    purchase.u32_le(0);
+    send_packet(&mut stream, key, 6, 0x001d, &purchase.into_inner()).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(&body[..8], &500_u64.to_le_bytes());
+    assert_eq!(&body[8..], &500_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0096);
+    let (opcode, slot) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00aa);
+    let bought: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    )
+    .bind(buyer.account.id.get())
+    .bind(0x1000_0001_i64)
+    .fetch_one(&pool)
+    .await
+    .expect("bought club row");
+    let mut expected = 1_u16.to_le_bytes().to_vec();
+    expected.extend_from_slice(&0x1000_0001_u32.to_le_bytes());
+    expected.extend_from_slice(&u32::try_from(bought).expect("slot").to_le_bytes());
+    expected.extend_from_slice(&[0, 0, 0]);
+    expected.extend_from_slice(&1_u16.to_le_bytes());
+    expected.extend_from_slice(&[0; 25]);
+    expected.extend_from_slice(&500_u64.to_le_bytes());
+    expected.extend_from_slice(&7_u64.to_le_bytes());
+    assert_eq!(
+        slot, expected,
+        "0x00aa names the durable row the client must file"
+    );
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_eq!(&body[..4], &[0; 4]);
+
+    // 0x0007 gift recipient check, typed-name form: found by login name.
+    let mut check = vec![0_u8];
+    check.extend_from_slice(&11_u16.to_le_bytes());
+    check.extend_from_slice(b"rshopfriend");
+    send_packet(&mut stream, key, 7, 0x0007, &check).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00a1);
+    assert_eq!(body.len(), 1 + 4 + 22 + 22 + 93 + 19 + 109 + 4);
+    assert_eq!(body[0], 0);
+    let friend_uid = u32::try_from(friend.account.id.get()).expect("friend uid");
+    assert_eq!(&body[1..5], &friend_uid.to_le_bytes());
+    assert!(body[5..27].starts_with(b"RShopFriend\0"));
+    assert!(body[27..49].starts_with(b"NRShopFriend\0"));
+    assert!(body[142..161].starts_with(b"RShopFriend@NT\0"));
+    assert_eq!(&body[270..], &friend_uid.to_le_bytes());
+
+    let mut missing = vec![1_u8];
+    missing.extend_from_slice(&6_u16.to_le_bytes());
+    missing.extend_from_slice(b"nobody");
+    send_packet(&mut stream, key, 8, 0x0007, &missing).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00a1, vec![2]));
+
+    // 0x001f gift: refused with SuperSS's mailbox-delivery status, and nothing moves.
+    let mut gift = pangya_protocol::PacketWriter::default();
+    gift.u16_le(0);
+    gift.u32_le(friend_uid);
+    gift.u16_le(2);
+    gift.bytes(b"hi");
+    gift.u8(0);
+    gift.u16_le(1);
+    gift.u32_le(u32::MAX);
+    gift.u32_le(0x1000_0001);
+    gift.u16_le(0);
+    gift.u16_le(0xffff);
+    gift.u32_le(1);
+    gift.u32_le(500);
+    gift.u32_le(0);
+    send_packet(&mut stream, key, 9, 0x001f, &gift.into_inner()).await;
+    let mut refused = 8_u32.to_le_bytes().to_vec();
+    refused.extend_from_slice(&500_u64.to_le_bytes());
+    refused.extend_from_slice(&7_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x006a, refused));
+    let pang: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(buyer.account.id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("buyer pang");
+    assert_eq!(pang, 500, "a refused gift is never charged");
+    let gifted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    )
+    .bind(friend.account.id.get())
+    .bind(0x1000_0001_i64)
+    .fetch_one(&pool)
+    .await
+    .expect("friend inventory");
+    assert_eq!(gifted, 0);
+
+    // The session is still live after every shop request.
+    send_packet(&mut stream, key, 10, 0x005c, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00ba);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(pool: PgPool) {
     let owner = create_account(&pool, "REquipOwner", 0, 0x1000_0000).await;
@@ -6891,6 +7034,7 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
     send_packet(&mut host, host_key, 3, 0x001d, &purchase.into_inner()).await;
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x00c8);
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0096);
+    assert_eq!(receive_packet(&mut host, host_key).await.0, 0x00aa);
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0068);
 
     let (mut visitor, visitor_key, _) =
@@ -8713,6 +8857,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     send_packet(&mut host, host_key, 3, 0x001d, &purchase.into_inner()).await;
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x00c8);
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0096);
+    assert_eq!(receive_packet(&mut host, host_key).await.0, 0x00aa);
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0068);
     let purchased_club: i64 = sqlx::query_scalar(
         "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = $2 ORDER BY id DESC LIMIT 1",
@@ -9007,6 +9152,30 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             );
         }
         salt = salt.wrapping_add(1);
+        if host_shoots {
+            // Real U.S. 851 sends its opaque sync and cumulative hole statistics before the
+            // end-shot barrier: `/private/tmp/issue45-server-4f64913-restart.log`,
+            // 2026-08-11T13:23:49.906575 (0012), 13:23:50.206577 (001b),
+            // 13:23:54.356862 (0031), then 13:23:59.328564 (001c). PacketDoc identifies
+            // 0012/001c/0031 in their respective gameservice client schemas; 001c documents
+            // 001b as its preceding undocumented sync.
+            send_packet(&mut host, host_key, salt, 0x001b, &[0; 54]).await;
+            salt = salt.wrapping_add(1);
+            send_packet(&mut host, host_key, salt, 0x0031, &[]).await;
+            salt = salt.wrapping_add(1);
+            // Replaying 0012 after the early 0031 is an actor-level duplicate, not a new
+            // accepted action: it cannot replace the retained finish or relay a second 0055.
+            let mut duplicate_shot = vec![0, 0];
+            duplicate_shot.extend_from_slice(&[0xab; 62]);
+            send_packet(&mut host, host_key, salt, 0x0012, &duplicate_shot).await;
+            assert!(
+                !drain_available(&mut visitor, visitor_key, Duration::from_millis(400))
+                    .await
+                    .contains(&0x0055),
+                "duplicate 0012 is not relayed as a new accepted action"
+            );
+            salt = salt.wrapping_add(1);
+        }
         {
             let (from, from_key) = if host_shoots {
                 (&mut host, host_key)
@@ -9017,8 +9186,8 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             send_packet(from, from_key, salt, 0x001c, &[]).await;
             let handover = drain_available(from, from_key, Duration::from_millis(900)).await;
             assert!(
-                handover.contains(&0x00cc) && handover.contains(&0x0063),
-                "the turn ends and the next one starts: {handover:04x?}"
+                handover.contains(&0x0063),
+                "the accepted result advances to the next turn: {handover:04x?}"
             );
         }
         {
@@ -9069,25 +9238,15 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         seen.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>()
     );
 
-    // Both hole out. The second completion advances the card and emits a fresh 0x0053;
-    // only hole 18 settles the two-player match.
+    // The host's early 0031 was committed immediately after its accepted 001c above. Its
+    // replay remains idempotent, while the visitor's ordinary post-result 0031 advances hole 2.
     send_packet(&mut host, host_key, salt, 0x0031, &[]).await;
-    // Drain the first finisher's valid current-hole handover from both sockets before asking the
-    // second player to finish; otherwise it remains queued ahead of hole 2's introduction.
-    let host_waiting = drain_frames(&mut host, host_key, Duration::from_millis(1200)).await;
-    let visitor_waiting =
-        drain_frames(&mut visitor, visitor_key, Duration::from_millis(1200)).await;
-    for (who, frames) in [("host", &host_waiting), ("visitor", &visitor_waiting)] {
-        assert_eq!(
-            frames
-                .iter()
-                .filter(|(opcode, _)| *opcode == 0x0063)
-                .count(),
-            1,
-            "{who} receives one current-hole handover: {frames:04x?}"
-        );
-        assert!(!frames.iter().any(|(opcode, _)| *opcode == 0x0053));
-    }
+    assert!(
+        drain_available(&mut host, host_key, Duration::from_millis(400))
+            .await
+            .is_empty(),
+        "replayed early 0031 has no second completion"
+    );
     send_packet(&mut visitor, visitor_key, salt, 0x0031, &[]).await;
     let first_next = drain_frames(&mut host, host_key, Duration::from_millis(1200)).await;
     let second_next = drain_frames(&mut visitor, visitor_key, Duration::from_millis(1200)).await;

@@ -4224,6 +4224,21 @@ pub struct RecentPlayer {
 /// Maximum persisted recent-player entries per account.
 pub const MAX_RECENT_PLAYERS: usize = 20;
 
+/// An active account a retail gift may be addressed to.
+///
+/// Resolved from the login name the client types into the gift dialog, as K4T does
+/// (`K4T--Py_Source_US/Src/Py_Game/Py_Game/Functions/MailBoxCoreSystem.cs:307-361`, which calls
+/// `ProcCheckUsername`, `Src/Py_DataBase/DB_Pangya.sql:2238-2245`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GiftRecipient {
+    /// Recipient account.
+    pub account_id: AccountId,
+    /// Login name as displayed.
+    pub username: String,
+    /// Profile nickname.
+    pub nickname: String,
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -4247,6 +4262,16 @@ pub trait PlayerRepository: Send + Sync {
         _recent: RecentPlayer,
     ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Resolves an active, set-up account by login name for the retail gift recipient check.
+    ///
+    /// Returns `None` when no such account exists; the caller answers "not found" either way.
+    fn find_gift_recipient(
+        &self,
+        _username: String,
+    ) -> RepositoryFuture<'_, Result<Option<GiftRecipient>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// Returns whether this account already claimed the configured server day.
