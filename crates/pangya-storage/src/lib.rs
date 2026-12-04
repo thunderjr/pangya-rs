@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 mod admin;
 mod economy;
+mod mail;
 
 /// Embedded forward-only PostgreSQL migrations.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -2829,6 +2830,62 @@ impl PlayerRepository for PgRepository {
         username: String,
     ) -> RepositoryFuture<'_, Result<Option<GiftRecipient>, RepositoryError>> {
         Box::pin(self.observed(self.find_gift_recipient_inner(username)))
+    }
+
+    fn mailbox_page(
+        &self,
+        account_id: AccountId,
+        page: u32,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MailboxPage, RepositoryError>> {
+        Box::pin(self.observed(self.mailbox_page_inner(account_id, page)))
+    }
+
+    fn unread_mails(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::MailSummary>, RepositoryError>> {
+        Box::pin(self.observed(self.unread_mails_inner(account_id)))
+    }
+
+    fn read_mail(
+        &self,
+        account_id: AccountId,
+        mail_id: i64,
+    ) -> RepositoryFuture<'_, Result<Option<pangya_domain::MailDetail>, RepositoryError>> {
+        Box::pin(self.observed(self.read_mail_inner(account_id, mail_id)))
+    }
+
+    fn mail_attachments(
+        &self,
+        account_id: AccountId,
+        mail_id: i64,
+    ) -> RepositoryFuture<'_, Result<Option<Vec<pangya_domain::MailAttachment>>, RepositoryError>>
+    {
+        Box::pin(self.observed(self.mail_attachments_inner(account_id, mail_id)))
+    }
+
+    fn delete_mails(
+        &self,
+        account_id: AccountId,
+        mail_ids: Vec<i64>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.delete_mails_inner(account_id, mail_ids)))
+    }
+
+    fn send_mail(
+        &self,
+        mail: pangya_domain::MailSend,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MailSendCommit, RepositoryError>> {
+        Box::pin(self.observed(self.send_mail_inner(mail)))
+    }
+
+    fn claim_mail(
+        &self,
+        account_id: AccountId,
+        mail_id: i64,
+        definitions: Vec<pangya_domain::ItemDefinition>,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::MailClaimedItem>, RepositoryError>> {
+        Box::pin(self.observed(self.claim_mail_inner(account_id, mail_id, definitions)))
     }
 
     fn load_recent_players(
