@@ -872,7 +872,7 @@ where
 {
     let cleanup_grace = grace
         .checked_add(SUPERVISOR_CLEANUP_ALLOWANCE)
-        .map_or(grace, |duration| duration);
+        .unwrap_or(grace);
     tokio::pin!(signal);
     let mut status = tokio::select! {
         signal_status = &mut signal => signal_status,
