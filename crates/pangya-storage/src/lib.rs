@@ -21,8 +21,8 @@ use pangya_domain::{
     BeginSoloMatchOutcome, BeginStrokeMatch, BeginStrokeMatchOutcome, Character, CharacterId,
     CommitSoloHole, CommitStrokeMatch, ConsumeHandover, ConsumeItem, ConsumeItemResult,
     CredentialHash, EconomyCommit, EconomyError, EconomyOperationId, EconomyRepository,
-    EquipmentChange, EquipmentChangeResult, EquipmentSet, EquipmentSetId, HandoverDigest,
-    HandoverError, HandoverRepository, IncompleteMatchAbortLimit, InventoryClass,
+    EquipmentChange, EquipmentChangeResult, EquipmentSet, EquipmentSetId, GiftRecipient,
+    HandoverDigest, HandoverError, HandoverRepository, IncompleteMatchAbortLimit, InventoryClass,
     InventoryDurability, InventoryItem, InventoryItemId, ItemDurability, ItemKind, ItemSale,
     ItemStacking, ItemTypeId, LoginBonusClaim, LoginBonusReward, MAX_PLAYER_CHARACTERS,
     MAX_PLAYER_INVENTORY, MAX_RECENT_PLAYERS, MAX_STARTER_ITEMS, MarkSoloInGame,
@@ -2567,6 +2567,42 @@ impl PgRepository {
 }
 
 impl PgRepository {
+    async fn find_gift_recipient_inner(
+        &self,
+        username: String,
+    ) -> Result<Option<GiftRecipient>, RepositoryError> {
+        // K4T `ProcCheckUsername` matches the trimmed login name
+        // (`K4T--Py_Source_US/Src/Py_DataBase/DB_Pangya.sql:2238-2245`). Login names are stored
+        // normalized to lower case here, so the comparison is case-insensitive. Only active
+        // accounts with a completed nickname can receive anything.
+        let normalized = username.trim().to_ascii_lowercase();
+        let row = sqlx::query(
+            "SELECT a.id, a.username_display, p.nickname_display FROM accounts a \
+             JOIN profiles p ON p.account_id = a.id \
+             WHERE a.username_normalized = $1 AND a.status = 'active' \
+               AND p.nickname_display IS NOT NULL",
+        )
+        .bind(normalized)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(repository_db_error)?;
+        row.map(|row| {
+            Ok(GiftRecipient {
+                account_id: AccountId::new(
+                    row.try_get::<i64, _>("id").map_err(repository_db_error)?,
+                )
+                .map_err(|_| RepositoryError::CorruptData)?,
+                username: row
+                    .try_get("username_display")
+                    .map_err(repository_db_error)?,
+                nickname: row
+                    .try_get("nickname_display")
+                    .map_err(repository_db_error)?,
+            })
+        })
+        .transpose()
+    }
+
     async fn load_recent_players_inner(
         &self,
         account_id: AccountId,
@@ -2788,6 +2824,13 @@ impl PgRepository {
 }
 
 impl PlayerRepository for PgRepository {
+    fn find_gift_recipient(
+        &self,
+        username: String,
+    ) -> RepositoryFuture<'_, Result<Option<GiftRecipient>, RepositoryError>> {
+        Box::pin(self.observed(self.find_gift_recipient_inner(username)))
+    }
+
     fn load_recent_players(
         &self,
         account_id: AccountId,

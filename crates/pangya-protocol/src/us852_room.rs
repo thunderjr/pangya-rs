@@ -825,21 +825,31 @@ impl DecodePacket for RetailPurchaseRequest {
         }
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
-            let _unknown = reader.u32_le()?;
-            let item_type_id = reader.u32_le()?;
-            let _unknown2 = reader.u16_le()?;
-            let _unknown3 = reader.u16_le()?;
-            let quantity = reader.u32_le()?;
-            let claimed_cost_pang = reader.u32_le()?;
-            let claimed_cost_point = reader.u32_le()?;
-            items.push(RetailPurchaseItem {
-                item_type_id,
-                quantity,
-                claimed_cost_pang,
-                claimed_cost_point,
-            });
+            items.push(RetailPurchaseItem::decode(reader)?);
         }
         Ok(Self { items })
+    }
+}
+
+impl RetailPurchaseItem {
+    /// Decodes one 24-byte `BuyItem` line, shared by purchase (`0x001d`) and gift (`0x001f`).
+    ///
+    /// SuperSS reads both with `readBuffer(&bi, sizeof(BuyItem))`
+    /// (`Game Server/GAME/channel.cpp:5870` and `:6332`).
+    fn decode(reader: &mut PacketReader<'_>) -> Result<Self, PacketDecodeError> {
+        let _unknown = reader.u32_le()?;
+        let item_type_id = reader.u32_le()?;
+        let _unknown2 = reader.u16_le()?;
+        let _unknown3 = reader.u16_le()?;
+        let quantity = reader.u32_le()?;
+        let claimed_cost_pang = reader.u32_le()?;
+        let claimed_cost_point = reader.u32_le()?;
+        Ok(Self {
+            item_type_id,
+            quantity,
+            claimed_cost_pang,
+            claimed_cost_point,
+        })
     }
 }
 
@@ -906,6 +916,261 @@ impl EncodePacket for RetailPurchaseResponse {
         writer.u32_le(self.status);
         writer.u64_le(self.pang);
         writer.u64_le(self.points);
+        Ok(())
+    }
+}
+
+/// Type id of the "ticket report" consumable, which carries an extra tail in `0x00aa`.
+///
+/// SuperSS `packet_func::pacote0AA` (`Game Server/PACKET/packet_func_sv.cpp:5185-5191`).
+pub const RETAIL_TICKET_REPORT_TYPE_ID: u32 = 0x1a00_0042;
+
+/// One item row of [`RetailInventorySlotAssign`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailSlotAssignItem {
+    /// Catalog type id.
+    pub item_type_id: u32,
+    /// Durable owner-local inventory id; the same id the `0x0073` inventory row carries.
+    pub inventory_slot: u32,
+    /// Owned quantity after the grant (`qntd_dep` upstream).
+    pub quantity_after: u16,
+}
+
+/// Inventory slot assignment after a shop purchase, server opcode `0x00aa`.
+///
+/// # Provenance
+///
+/// Layout from SuperSS `packet_func::pacote0AA`
+/// (`Acrisio-Filho--SuperSS-Dev/Server Lib/Game Server/PACKET/packet_func_sv.cpp:5165-5199`):
+/// `u16` count, then per item `u32` type id, `u32` inventory id, `u16` rental time, `u8` time
+/// flag, `u16` quantity after, a 16-byte `SYSTEMTIME` end date and the 9-byte UCC index; the
+/// ticket-report item appends `u16`, `u16` and another `SYSTEMTIME`. The packet ends with `u64`
+/// pang and `u64` cookie balances. PacketDoc agrees on every width
+/// (`pangbox--packetdoc/src/packets/gameservice/server/00aa.ksy:15-40`: 38-byte rows, then a
+/// `u4` pang balance and 12 unknown bytes). Shop items sold here are never timed or UCC, so those
+/// fields are zero, which is what SuperSS writes for a non-timed item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailInventorySlotAssign {
+    /// Granted items, in commit order.
+    pub items: Vec<RetailSlotAssignItem>,
+    /// Pang balance after the purchase.
+    pub pang: u64,
+    /// Cookie (point) balance after the purchase.
+    pub cookie: u64,
+}
+
+impl EncodePacket for RetailInventorySlotAssign {
+    const OPCODE: u16 = 0x00aa;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        if self.items.is_empty() || self.items.len() > MAX_RETAIL_PURCHASE_ITEMS {
+            return Err(PacketEncodeError::Limit {
+                field: "slot assign items",
+                actual: self.items.len(),
+                maximum: MAX_RETAIL_PURCHASE_ITEMS,
+            });
+        }
+        writer.u16_le(self.items.len() as u16);
+        for item in &self.items {
+            writer.u32_le(item.item_type_id);
+            writer.u32_le(item.inventory_slot);
+            writer.u16_le(0); // rental time
+            writer.u8(0); // time flag
+            writer.u16_le(item.quantity_after);
+            writer.bytes(&[0; 16]); // SYSTEMTIME end date
+            writer.bytes(&[0; 9]); // UCC index
+            if item.item_type_id == RETAIL_TICKET_REPORT_TYPE_ID {
+                writer.u16_le(0);
+                writer.u16_le(0);
+                writer.bytes(&[0; 16]);
+            }
+        }
+        writer.u64_le(self.pang);
+        writer.u64_le(self.cookie);
+        Ok(())
+    }
+}
+
+/// Rare (Papel/Memorial) shop open, client opcode `0x0098`.
+///
+/// # Provenance
+///
+/// No payload: `pangbox--packetdoc/src/packets/gameservice/client/0098.ksy:12-17`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailRareShopOpen;
+
+impl DecodePacket for RetailRareShopOpen {
+    const OPCODE: u16 = 0x0098;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        Ok(Self)
+    }
+}
+
+/// Rare shop open response, server opcode `0x010b`.
+///
+/// # Provenance
+///
+/// Twelve bytes in every reference, but their meaning disagrees:
+///
+/// - `pangbox--server/game/server/conn.go:493-496` sends `UnknownA: 50` (`i32`) with the other two
+///   words zero, commented "Prevents 'No Draws Left' bug with Big Papel Shop";
+/// - `K4T--Py_Source_US/.../Functions/MiniGames/PapelCoreSystem.cs:70-77` and the PacketDoc
+///   examples (`pangbox--packetdoc/src/packets/gameservice/server/010b.ksy:17-26`) show
+///   `-1, -1, 0`;
+/// - SuperSS (`Game Server/GAME/channel.cpp:15699-15705`) reads it as a `u32` status followed by
+///   an `i64` daily draw limit.
+///
+/// [`Self::PANGBOX`] follows pangbox, the only reference that records observed client behaviour
+/// for the "No Draws Left" symptom.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailRareShopOpened {
+    /// First word; pangbox `UnknownA`.
+    pub unknown_a: i32,
+    /// Second word; pangbox `UnknownB`.
+    pub unknown_b: i32,
+    /// Third word; pangbox `UnknownC`.
+    pub unknown_c: u32,
+}
+
+impl RetailRareShopOpened {
+    /// The reply `pangbox--server/game/server/conn.go:493-496` sends.
+    pub const PANGBOX: Self = Self {
+        unknown_a: 50,
+        unknown_b: 0,
+        unknown_c: 0,
+    };
+}
+
+impl EncodePacket for RetailRareShopOpened {
+    const OPCODE: u16 = 0x010b;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.i32_le(self.unknown_a);
+        writer.i32_le(self.unknown_b);
+        writer.u32_le(self.unknown_c);
+        Ok(())
+    }
+}
+
+/// Cookie balance request, client opcode `0x003d`.
+///
+/// # Provenance
+///
+/// No payload; answered by `0x0096`
+/// (`pangbox--packetdoc/src/packets/gameservice/client/003d.ksy:12-24`). SuperSS answers with the
+/// stored balance (`Game Server/GAME/channel.cpp:11567-11588`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCookieBalanceRequest;
+
+impl DecodePacket for RetailCookieBalanceRequest {
+    const OPCODE: u16 = 0x003d;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        Ok(Self)
+    }
+}
+
+/// Maximum gift message bytes accepted from `0x001f`.
+pub const MAX_RETAIL_GIFT_MESSAGE_BYTES: usize = 128;
+
+/// Shop gift purchase, client opcode `0x001f`.
+///
+/// # Provenance
+///
+/// PacketDoc only has a stub for this opcode
+/// (`pangbox--packetdoc/src/packets/gameservice/client/001f.ksy:12-31`). The layout here is
+/// SuperSS `channel::requestGiftItemShop` (`Game Server/GAME/channel.cpp:6308-6332`): `u16`
+/// option, `u32` recipient uid, pstring message, `u8`, `u16` count, then `BuyItem` lines identical
+/// to `0x001d`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailGiftPurchaseRequest {
+    /// Recipient account id, as returned by the `0x00a1` recipient check.
+    pub recipient_uid: u32,
+    /// Requested line items.
+    pub items: Vec<RetailPurchaseItem>,
+}
+
+impl DecodePacket for RetailGiftPurchaseRequest {
+    const OPCODE: u16 = 0x001f;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let _option = reader.u16_le()?;
+        let recipient_uid = reader.u32_le()?;
+        let _message = reader.pstring(MAX_RETAIL_GIFT_MESSAGE_BYTES)?;
+        let _option2 = reader.u8()?;
+        let count = usize::from(reader.u16_le()?);
+        if count > MAX_RETAIL_PURCHASE_ITEMS {
+            return Err(reader.invalid("gift carries too many items"));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(RetailPurchaseItem::decode(reader)?);
+        }
+        Ok(Self {
+            recipient_uid,
+            items,
+        })
+    }
+}
+
+/// Gift purchase outcome, server opcode `0x006a`.
+///
+/// # Provenance
+///
+/// SuperSS `channel::requestGiftItemShop` (`Game Server/GAME/channel.cpp:6286-6560`) always
+/// answers `u32` status, `u64` pang, `u64` cookie, success or refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGiftPurchaseResponse {
+    /// Zero on success.
+    pub status: u32,
+    /// Pang balance after the attempt.
+    pub pang: u64,
+    /// Cookie (point) balance after the attempt.
+    pub cookie: u64,
+}
+
+impl RetailGiftPurchaseResponse {
+    /// Status SuperSS sends when the gift cannot be placed in the recipient's mailbox, after
+    /// refunding the buyer (`Game Server/GAME/channel.cpp:6559-6583`, the `sendMessageWithItem`
+    /// failure).
+    pub const MAIL_DELIVERY_FAILED: u32 = 8;
+}
+
+impl EncodePacket for RetailGiftPurchaseResponse {
+    const OPCODE: u16 = 0x006a;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.status);
+        writer.u64_le(self.pang);
+        writer.u64_le(self.cookie);
         Ok(())
     }
 }
