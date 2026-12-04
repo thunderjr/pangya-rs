@@ -107,6 +107,11 @@ SERVER_TABLE_KINDS = {
     "Skin.iff": "skin",
     "HairStyle.iff": "hair_style",
     "SetItem.iff": "set_item",
+    # Not a shop table: `Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17).
+    # It is shipped verbatim so the server reads the same prices the client's character screen
+    # shows; without it every upgrade is refused with "no enchant". Fifteen tables, under the
+    # server's sixteen-file manifest bound (`pangya_data::MAX_MANIFEST_FILES`).
+    "Enchant.iff": "enchant",
 }
 
 
@@ -189,14 +194,16 @@ def load_catalog(path: pathlib.Path) -> tuple[list[str], list[Offer], bool]:
     return managed, offers, invent
 
 
-def table_shape(data: bytes, table: str) -> tuple[int, int]:
+def table_shape(data: bytes, table: str, *, priced: bool = True) -> tuple[int, int]:
     if len(data) < HEADER_BYTES:
         raise AuthorError(f"{table} is shorter than its header")
     count = struct.unpack_from("<H", data, 0)[0]
     if count == 0 or (len(data) - HEADER_BYTES) % count != 0:
         raise AuthorError(f"{table} has an invalid record count/width")
     record_size = (len(data) - HEADER_BYTES) // count
-    if record_size < MIN_PRICED_RECORD_BYTES:
+    # Only tables the shop authors must be wide enough to carry prices. Server-only tables such
+    # as Enchant.iff (stat-upgrade costs, 2.8 KB) are shipped verbatim and have narrow records.
+    if priced and record_size < MIN_PRICED_RECORD_BYTES:
         raise AuthorError(f"{table} records are too short to carry retail prices")
     return count, record_size
 
@@ -372,7 +379,7 @@ def write_server_iff_directory(archive_path: pathlib.Path, destination: pathlib.
     files: list[dict[str, object]] = []
     for filename, kind in SERVER_TABLE_KINDS.items():
         payload = payloads[filename]
-        count, record_size = table_shape(payload, filename)
+        count, record_size = table_shape(payload, filename, priced=False)
         binding, version = struct.unpack_from("<HI", payload, 2)
         digest = hashlib.sha256(payload).hexdigest()
         atomic_write(destination / filename, payload)

@@ -790,6 +790,10 @@ pub struct UserCharacterInfoResponse {
     pub user_id: u32,
     pub character_iff_id: u32,
     pub character_uid: u32,
+    /// Durable stat levels of the inspected character.
+    pub stats: [u8; crate::CHARACTER_STATS],
+    /// Durable mastery of the inspected character.
+    pub mastery: u32,
 }
 impl EncodePacket for UserCharacterInfoResponse {
     const OPCODE: u16 = 0x015e;
@@ -806,8 +810,8 @@ impl EncodePacket for UserCharacterInfoResponse {
             hair_color: 0,
             part_iff_ids: [0; crate::CHARACTER_PARTS],
             part_uids: [0; crate::CHARACTER_PARTS],
-            stats: [0; crate::CHARACTER_STATS],
-            mastery: 0,
+            stats: self.stats,
+            mastery: self.mastery,
         }
         .encode_body(writer);
         Ok(())

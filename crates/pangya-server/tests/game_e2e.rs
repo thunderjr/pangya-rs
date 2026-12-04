@@ -6508,8 +6508,10 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 6);
     assert_eq!(&reply[3..9], b"852.00");
 
-    // Character roster carries the account's real starter character type id.
+    // Character roster carries the account's real starter character type id, as one whole
+    // character block per entry (PacketDoc `server/0070.ksy`).
     let roster = &seen[4].1;
+    assert_eq!(roster.len(), 4 + pangya_protocol::CHARACTER_BLOCK_BYTES);
     assert_eq!(u16::from_le_bytes([roster[0], roster[1]]), 1);
     assert_eq!(u16::from_le_bytes([roster[2], roster[3]]), 1);
     assert_eq!(
@@ -8741,6 +8743,250 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
 /// This supersedes the pin that the retail start built a `BeginSoloMatch` for whoever pressed
 /// Start. What it asserts instead is the property that pin existed to expose: **both** accounts
 /// are participants and both are paid once for the completed full card.
+/// Issue #1: during a two-player stroke match, each player's aim, power shot, club change,
+/// item use and pause reach both participants, in the order they were sent, over encrypted TCP.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
+        .expect("one-hole course");
+    let owner = create_account(&pool, "RelayHost", 1, 0x1000_0000).await;
+    let guest = create_account(&pool, "RelayGuest", 1, 0x1000_0000).await;
+    // Two of consumable 0x1a000001 owned, one of them equipped: one use this match.
+    let consumable: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 0x1a000001, 'e2e.relay.item', 2, 'consumable') RETURNING id",
+    )
+    .bind(owner.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("consumable");
+    sqlx::query(
+        "INSERT INTO player_equipment_slots (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'consumable', 0, $2, 0x1a000001)",
+    )
+    .bind(owner.account.id.get())
+    .bind(consumable)
+    .execute(&pool)
+    .await
+    .expect("equip consumable");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 400,
+                    outbound_room_event_capacity: 256,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: Some(StrokeRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    turn_timeout: Duration::from_secs(60),
+                    game_timeout: Duration::from_secs(300),
+                    commit_timeout: Duration::from_secs(10),
+                    max_strokes: 30,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 120,
+                }),
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail relay service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut host, host_key, host_id) =
+        connect_retail_social_client(&pool, address, owner.account.id, "RelayHost").await;
+    let (mut guest_stream, guest_key, guest_id) =
+        connect_retail_social_client(&pool, address, guest.account.id, "RelayGuest").await;
+
+    let mut create = pangya_protocol::PacketWriter::default();
+    create.u8(0);
+    create.u32_le(30_000);
+    create.u32_le(600_000);
+    create.u8(2);
+    create.u8(0);
+    create.u8(1);
+    create.u8(0);
+    create.bytes(&[0; 5]);
+    create.pstring(b"Relay", 64).expect("room name");
+    create.pstring(b"", 64).expect("room password");
+    send_packet(&mut host, host_key, 3, 0x0008, &create.into_inner()).await;
+    let (opcode, joined) = receive_packet(&mut host, host_key).await;
+    assert_eq!(
+        (opcode, u16::from_le_bytes([joined[0], joined[1]])),
+        (0x0049, 0)
+    );
+    let room_number =
+        u16::from_le_bytes([joined[2 + 64 + 5 + 17 + 3], joined[2 + 64 + 5 + 17 + 4]]);
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    let mut join = pangya_protocol::PacketWriter::default();
+    join.u16_le(room_number);
+    join.pstring(b"", 64).expect("join password");
+    send_packet(&mut guest_stream, guest_key, 3, 0x0009, &join.into_inner()).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(600)).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    send_packet(&mut guest_stream, guest_key, 4, 0x000d, &[0]).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(600)).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
+    send_packet(&mut host, host_key, 4, 0x000e, &0_u32.to_le_bytes()).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(1200)).await;
+    send_packet(&mut host, host_key, 5, 0x0011, &[]).await;
+    send_packet(&mut guest_stream, guest_key, 5, 0x0011, &[]).await;
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
+    let _ = drain_available(&mut guest_stream, guest_key, Duration::from_millis(1200)).await;
+
+    let announce = |id: u32, tail: &[u8]| {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(tail);
+        body
+    };
+
+    // Aim, a meter press, power shot and club change from the host; the guest changes club.
+    // PacketDoc client 0013/0014/0015/0016 bodies; announcements 0056/0058/0059.
+    send_packet(&mut host, host_key, 6, 0x0013, &1.5_f32.to_le_bytes()).await;
+    let mut meter = vec![1];
+    meter.extend_from_slice(&140.0_f32.to_le_bytes());
+    send_packet(&mut host, host_key, 7, 0x0014, &meter).await;
+    send_packet(&mut host, host_key, 8, 0x0015, &[1]).await;
+    send_packet(&mut host, host_key, 9, 0x0016, &[0x0d]).await;
+    let expected = vec![
+        (0x0056, announce(host_id, &1.5_f32.to_le_bytes())),
+        (0x0058, announce(host_id, &[1])),
+        (0x0059, announce(host_id, &[0x0d])),
+    ];
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames, expected,
+            "{who} sees every host action once, in order"
+        );
+    }
+    send_packet(&mut guest_stream, guest_key, 6, 0x0016, &[0x03]).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x0059, announce(guest_id, &[0x03]))],
+            "{who} sees the guest's club change"
+        );
+    }
+
+    // Item use: owned and equipped once, so the first use is debited and announced to both and
+    // the second is refused in silence.
+    send_packet(
+        &mut host,
+        host_key,
+        10,
+        0x0017,
+        &0x1a00_0001_u32.to_le_bytes(),
+    )
+    .await;
+    let host_item = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let guest_item = drain_frames(&mut guest_stream, guest_key, Duration::from_millis(900)).await;
+    assert_eq!(host_item, guest_item, "both see the same announcement");
+    assert_eq!(host_item.len(), 1);
+    let (opcode, body) = &host_item[0];
+    assert_eq!(*opcode, 0x005a);
+    assert_eq!(body.len(), 12);
+    assert_eq!(&body[..4], &0x1a00_0001_u32.to_le_bytes());
+    assert_eq!(&body[8..], &host_id.to_le_bytes());
+    let remaining: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(consumable)
+        .fetch_one(&pool)
+        .await
+        .expect("debited consumable");
+    assert_eq!(remaining, 1, "the use is debited durably");
+    send_packet(
+        &mut host,
+        host_key,
+        11,
+        0x0017,
+        &0x1a00_0001_u32.to_le_bytes(),
+    )
+    .await;
+    assert!(
+        drain_frames(&mut guest_stream, guest_key, Duration::from_millis(600))
+            .await
+            .is_empty(),
+        "a second use beyond the equipped count is not announced"
+    );
+    let _ = drain_frames(&mut host, host_key, Duration::from_millis(200)).await;
+
+    // Pause, a refused second pause, and the guest's resume. hsreina/SuperSS 0030 -> 008b.
+    send_packet(&mut host, host_key, 12, 0x0030, &[1]).await;
+    send_packet(&mut host, host_key, 13, 0x0030, &[1]).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x008b, announce(host_id, &[1]))],
+            "{who} sees one pause; the second, while paused, is refused"
+        );
+    }
+    send_packet(&mut guest_stream, guest_key, 7, 0x0030, &[0]).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x008b, announce(guest_id, &[0]))],
+            "{who} sees the guest resume the match"
+        );
+    }
+
+    // A body outside its documented enum is dropped unrelayed, and the session survives it.
+    send_packet(&mut guest_stream, guest_key, 8, 0x0015, &[3]).await;
+    send_packet(&mut guest_stream, guest_key, 9, 0x0016, &[0x0e, 0]).await;
+    send_packet(
+        &mut guest_stream,
+        guest_key,
+        10,
+        0x0013,
+        &1.0_f32.to_le_bytes(),
+    )
+    .await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x0056, announce(guest_id, &1.0_f32.to_le_bytes()))],
+            "{who} sees only the well-formed action"
+        );
+    }
+
+    drop(guest_stream);
+    drop(host);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     let catalog = economy_catalog();
@@ -9232,7 +9478,9 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         ready.contains(&0x0090),
         "the client is told it may take its first shot: {ready:04x?}"
     );
-    for opcode in [0x0013_u16, 0x0015, 0x0016, 0x001a, 0x0022] {
+    // Aim, power, club, item and pause are relayed (issue #1, covered by
+    // `game_retail_match_actions_reach_every_participant_in_order`); these two remain consumed.
+    for opcode in [0x001a_u16, 0x0022] {
         salt = salt.wrapping_add(1);
         send_packet(&mut host, host_key, salt, opcode, &[0; 4]).await;
         let noise = drain_available(&mut host, host_key, Duration::from_millis(300)).await;
@@ -9894,6 +10142,480 @@ async fn game_issue23_topology_utility_opcodes_work_over_encrypted_tcp(pool: PgP
     let (opcode, body) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x01d4);
     assert!(body.len() > 4);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Writes one header-plus-records client-schema table and returns its manifest block.
+fn stat_client_table(
+    base: &std::path::Path,
+    filename: &str,
+    kind: &str,
+    record_size: usize,
+    records: &[Vec<u8>],
+) -> String {
+    use sha2::Digest as _;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&u16::try_from(records.len()).expect("count").to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&13_u32.to_le_bytes());
+    for record in records {
+        bytes.extend_from_slice(record);
+    }
+    std::fs::write(base.join(filename), &bytes).expect("table");
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(
+        "[[files]]\nfilename = \"{filename}\"\nsha256 = \"{digest}\"\nkind = \"{kind}\"\ncount = {}\nbinding = 0\nversion = 13\nrecord_size = {record_size}\n\n",
+        records.len()
+    )
+}
+
+const STAT_PART: u32 = 0x0800_0001;
+
+/// A client-schema catalog whose one part opens a power and an accuracy slot, and whose
+/// `Enchant.iff` prices power level 0 (2,100) and control level 0 (1,700) only.
+fn character_stat_catalog(tag: &str) -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-stats-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        16,
+        &[record(0x1000_0000, 16)],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    // An economy-enabled service needs one sold consumable; the row is otherwise irrelevant.
+    let mut consumable = record(0x1800_0000, 208);
+    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&100_u32.to_le_bytes());
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    let mut part = record(STAT_PART, 524);
+    for (index, value) in [1_u16, 0, 1, 0, 0].into_iter().enumerate() {
+        let offset = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET + 2 * index;
+        part[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(&base, "part.bin", "character_part", 524, &[part]);
+    let enchant = |type_id: u32, pang: u64| {
+        let mut row = record(type_id, 16);
+        row[8..16].copy_from_slice(&pang.to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "enchant.bin",
+        "enchant",
+        16,
+        &[enchant(0x3400_0000, 2_100), enchant(0x3410_0000, 1_700)],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("stat catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+fn character_stat_service(pool: PgPool, tag: &str) -> Arc<GameService<PgRepository>> {
+    Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool)),
+            character_stat_catalog(tag),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("character stat service"),
+    )
+}
+
+/// Authenticates a retail client and returns the bootstrap's `0x0070` roster body.
+async fn connect_retail_with_roster(
+    pool: &PgPool,
+    address: std::net::SocketAddr,
+    account_id: AccountId,
+    username: &str,
+) -> (TcpStream, u8, Vec<u8>) {
+    let token = issue_token(pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: username.as_bytes().to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut roster = Vec::new();
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0070 {
+            roster = body;
+        }
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+    (stream, key, roster)
+}
+
+fn stat_request(stat: u32, character_iff_id: u32, character_uid: u32) -> Vec<u8> {
+    encode_packet_payload(
+        &pangya_protocol::RetailCharacterStatUpgrade(pangya_protocol::RetailCharacterStatRequest {
+            stat,
+            character_iff_id,
+            character_uid,
+        }),
+        &CompatibilityProfile::US_852,
+    )
+    .expect("stat request")
+    .to_vec()
+}
+
+fn status_and_stat(body: &[u8]) -> (u32, u32) {
+    assert_eq!(body.len(), 8);
+    (
+        u32::from_le_bytes(body[0..4].try_into().expect("status")),
+        u32::from_le_bytes(body[4..8].try_into().expect("stat")),
+    )
+}
+
+async fn character_levels(pool: &PgPool, character_id: i64) -> (i16, i16, i16, i16, i16) {
+    sqlx::query_as(
+        "SELECT stat_power, stat_control, stat_accuracy, stat_spin, stat_curve \
+         FROM characters WHERE id = $1",
+    )
+    .bind(character_id)
+    .fetch_one(pool)
+    .await
+    .expect("levels")
+}
+
+async fn pang_of(pool: &PgPool, account_id: AccountId) -> i64 {
+    sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(pool)
+        .await
+        .expect("pang")
+}
+
+/// Issue #17 over the real encrypted transport: an upgrade is capped by worn-part slots, priced
+/// from `Enchant.iff`, charged once even when the exact frame is replayed, refused with
+/// SuperSS-Dev's codes without closing the connection, and projected by the `0x0070` roster after
+/// a server restart.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_character_stats_upgrade_downgrade_and_restart_projection(pool: PgPool) {
+    let account = create_account(&pool, "RetailStats", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let character_id = account.character.id.get();
+    let character_uid = u32::try_from(character_id).expect("character uid");
+    let part_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.stats.part', 1, 'character_part') RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(STAT_PART))
+    .fetch_one(&pool)
+    .await
+    .expect("part");
+    sqlx::query(
+        "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, $2, 0, $3, $4)",
+    )
+    .bind(account_id.get())
+    .bind(character_id)
+    .bind(part_id)
+    .bind(i64::from(STAT_PART))
+    .execute(&pool)
+    .await
+    .expect("worn part");
+    sqlx::query("UPDATE profiles SET pang = 5000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+
+    let (address, shutdown, task) = start_service(character_stat_service(pool.clone(), "a")).await;
+    let (mut stream, key, roster) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailStats").await;
+    // A roster entry is one whole 513-byte character block, with its worn part and zero stats.
+    assert_eq!(roster.len(), 4 + pangya_protocol::CHARACTER_BLOCK_BYTES);
+    assert_eq!(&roster[4..8], &0x0400_0000_u32.to_le_bytes());
+    assert_eq!(&roster[8..12], &character_uid.to_le_bytes());
+    assert_eq!(&roster[16..20], &STAT_PART.to_le_bytes());
+    assert_eq!(&roster[4 + 456..4 + 461], &[0; 5]);
+
+    // Upgrade power: Pang spent, the 0xC9 status update, then the acknowledgement.
+    let power = stat_request(0, 0x0400_0000, character_uid);
+    send_packet(&mut stream, key, 3, 0x0188, &power).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(
+        u64::from_le_bytes(spent[0..8].try_into().expect("remaining")),
+        2_900
+    );
+    assert_eq!(
+        u64::from_le_bytes(spent[8..16].try_into().expect("spent")),
+        2_100
+    );
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(update[8], 0xc9);
+    assert_eq!(&update[9..13], &0x0400_0000_u32.to_le_bytes());
+    assert_eq!(&update[13..17], &character_uid.to_le_bytes());
+    assert_eq!(&update[33..43], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x026f);
+    assert_eq!(status_and_stat(&ack), (0, 0));
+    assert_eq!(character_levels(&pool, character_id).await, (1, 0, 0, 0, 0));
+    assert_eq!(pang_of(&pool, account_id).await, 2_900);
+
+    // The exact encrypted frame again (same salt): the stored result is replayed, nothing is
+    // charged or raised a second time.
+    send_packet(&mut stream, key, 3, 0x0188, &power).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00c8);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, status_and_stat(&ack)), (0x026f, (0, 0)));
+    assert_eq!(character_levels(&pool, character_id).await, (1, 0, 0, 0, 0));
+    assert_eq!(pang_of(&pool, account_id).await, 2_900);
+    let ledger: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_stat_operations WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("ledger");
+    assert_eq!(ledger, 1);
+
+    // Refusals: the one power slot is used, spin has no slot, accuracy has a slot but no price,
+    // the character is not owned, and the selector is past curve. Each is a single response.
+    for (salt, payload, expected) in [
+        (4, power.clone(), (0x0520_0503, 0)),
+        (
+            5,
+            stat_request(3, 0x0400_0000, character_uid),
+            (0x0520_0503, 3),
+        ),
+        (
+            6,
+            stat_request(2, 0x0400_0000, character_uid),
+            (0x0520_0504, 2),
+        ),
+        (
+            7,
+            stat_request(0, 0x0400_0000, character_uid + 1),
+            (0x0520_0501, 0),
+        ),
+        (
+            8,
+            stat_request(7, 0x0400_0000, character_uid),
+            (0x0520_0502, 7),
+        ),
+    ] {
+        send_packet(&mut stream, key, salt, 0x0188, &payload).await;
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        assert_eq!((opcode, status_and_stat(&body)), (0x026f, expected));
+    }
+    assert_eq!(character_levels(&pool, character_id).await, (1, 0, 0, 0, 0));
+    assert_eq!(pang_of(&pool, account_id).await, 2_900);
+
+    // Downgrade power: no Pang moves, so no 0x00C8, and no refund.
+    send_packet(&mut stream, key, 9, 0x0189, &power).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(&update[33..43], &[0; 10]);
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, status_and_stat(&ack)), (0x0270, (0, 0)));
+    assert_eq!(character_levels(&pool, character_id).await, (0, 0, 0, 0, 0));
+    assert_eq!(pang_of(&pool, account_id).await, 2_900);
+    send_packet(&mut stream, key, 10, 0x0189, &power).await;
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, status_and_stat(&ack)), (0x0270, (0x0520_0553, 0)));
+
+    // Slot unlock and mastery card apply are refused with SuperSS-Dev's codes.
+    let mut expand = Vec::new();
+    expand.extend_from_slice(&0x0400_0000_u32.to_le_bytes());
+    expand.extend_from_slice(&character_uid.to_le_bytes());
+    send_packet(&mut stream, key, 11, 0x0187, &expand).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, body),
+        (0x026e, 0x0520_0652_u32.to_le_bytes().to_vec())
+    );
+    let mut card = expand.clone();
+    card.extend_from_slice(&0x7c00_0001_u32.to_le_bytes());
+    card.extend_from_slice(&0_u32.to_le_bytes());
+    card.extend_from_slice(&1_u32.to_le_bytes());
+    send_packet(&mut stream, key, 12, 0x018a, &card).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0271);
+    assert_eq!(status_and_stat(&body), (0x0520_0750, 0x7c00_0001));
+
+    // Buy the power level back, then restart the server and check the roster projects it.
+    send_packet(&mut stream, key, 13, 0x0188, &power).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00c8);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x026f);
+    assert_eq!(pang_of(&pool, account_id).await, 800);
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+
+    let (address, shutdown, task) = start_service(character_stat_service(pool.clone(), "b")).await;
+    let (stream, _key, roster) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailStats").await;
+    assert_eq!(&roster[4 + 456..4 + 461], &[1, 0, 0, 0, 0]);
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+async fn inventory_row_quantity(pool: &PgPool, id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .expect("inventory quantity")
+}
+
+/// Issue #26 over the real encrypted transport: the inventory screen's discard, rental, buff and
+/// refill buttons each get their reference response, durable removals persist exactly once, and
+/// nothing closes the connection.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_inventory_lifecycle_answers_every_button_without_disconnecting(pool: PgPool) {
+    let account = create_account(&pool, "RetailInvLife", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let stack: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207617, 'e2e.inventory.stack', 5, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("consumable stack");
+    let rental: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class, expires_at) \
+         VALUES ($1, 134217729, 'e2e.inventory.rental', 1, 'character_part', now() + interval '1 day') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("rental part");
+    let stack_id = u32::try_from(stack).expect("stack id");
+    let rental_id = u32::try_from(rental).expect("rental id");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_social_client(&pool, address, account_id, "RetailInvLife").await;
+
+    let mut discard_two = Vec::new();
+    discard_two.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    discard_two.extend_from_slice(&2_u32.to_le_bytes());
+    let mut expected = vec![1_u8];
+    expected.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    expected.extend_from_slice(&2_u32.to_le_bytes());
+    expected.extend_from_slice(&stack_id.to_le_bytes());
+
+    // Discard two: 0x00C5 success, three left.
+    send_packet(&mut stream, key, 3, 0x0064, &discard_two).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x00c5, expected.clone())
+    );
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+    // The exact frame again (same salt) replays the stored result and removes nothing.
+    send_packet(&mut stream, key, 3, 0x0064, &discard_two).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00c5, expected));
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+
+    // A club set is not an Item.iff row, more than owned, and a short body: one refusal byte each.
+    let mut club = Vec::new();
+    club.extend_from_slice(&0x1000_0000_u32.to_le_bytes());
+    club.extend_from_slice(&1_u32.to_le_bytes());
+    let mut too_many = Vec::new();
+    too_many.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    too_many.extend_from_slice(&4_u32.to_le_bytes());
+    for (salt, body) in [(4, club), (5, too_many), (6, vec![1, 2, 3])] {
+        send_packet(&mut stream, key, salt, 0x0064, &body).await;
+        assert_eq!(receive_packet(&mut stream, key).await, (0x00c5, vec![0xff]));
+    }
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+
+    // Delete the rental part: 0x0190 success, then a refusal once it is gone.
+    let rental_body = rental_id.to_le_bytes().to_vec();
+    send_packet(&mut stream, key, 7, 0x00e7, &rental_body).await;
+    let mut deleted = vec![0_u8];
+    deleted.extend_from_slice(&0x0800_0001_u32.to_le_bytes());
+    deleted.extend_from_slice(&rental_id.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0190, deleted));
+    assert_eq!(inventory_row_quantity(&pool, rental).await, None);
+    send_packet(&mut stream, key, 8, 0x00e7, &rental_body).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0190, vec![1]));
+
+    // Extend, buff and refill are refused with their reference responses and change nothing.
+    send_packet(&mut stream, key, 9, 0x00e6, &stack_id.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x018f, vec![1]));
+    send_packet(&mut stream, key, 10, 0x00d8, &0x1a00_0001_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0181, 0x0550_0404_u32.to_le_bytes().to_vec())
+    );
+    let mut refill = Vec::new();
+    refill.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    refill.extend_from_slice(&0x1400_0000_u32.to_le_bytes());
+    send_packet(&mut stream, key, 11, 0x00ec, &refill).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0197, vec![0; 11])
+    );
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+
+    // Discard the rest: the row is gone and the connection is still serving requests.
+    let mut discard_rest = Vec::new();
+    discard_rest.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    discard_rest.extend_from_slice(&3_u32.to_le_bytes());
+    send_packet(&mut stream, key, 12, 0x0064, &discard_rest).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00c5);
+    assert_eq!(inventory_row_quantity(&pool, stack).await, None);
+    send_packet(&mut stream, key, 13, 0x00d8, &0x1a00_0001_u32.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0181);
 
     drop(stream);
     shutdown.cancel();

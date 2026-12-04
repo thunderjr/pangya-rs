@@ -366,6 +366,27 @@ impl IffContainerChunk {
         kind: IffContainerKind,
         entries: Vec<Vec<u8>>,
     ) -> Result<Vec<Self>, PacketEncodeError> {
+        Self::split_bounded(kind, entries, IFF_CONTAINER_CHUNK_ENTRIES)
+    }
+
+    /// Splits pre-encoded entries into chunks of at most `chunk_entries` each.
+    ///
+    /// For containers whose entries are wide enough that the default entry count would make a
+    /// chunk far larger than the reference servers ever send.
+    ///
+    /// # Errors
+    /// Rejects a container with more entries than the wire count can express, and a zero
+    /// chunk size.
+    pub fn split_bounded(
+        kind: IffContainerKind,
+        entries: Vec<Vec<u8>>,
+        chunk_entries: usize,
+    ) -> Result<Vec<Self>, PacketEncodeError> {
+        if chunk_entries == 0 {
+            return Err(PacketEncodeError::Invalid {
+                field: "container chunk size",
+            });
+        }
         let total_entries = u16::try_from(entries.len()).map_err(|_| PacketEncodeError::Limit {
             field: "container entries",
             actual: entries.len(),
@@ -379,7 +400,7 @@ impl IffContainerChunk {
             }]);
         }
         Ok(entries
-            .chunks(IFF_CONTAINER_CHUNK_ENTRIES)
+            .chunks(chunk_entries)
             .map(|chunk| Self {
                 kind,
                 total_entries,
@@ -1037,7 +1058,26 @@ pub struct RetailCharacter {
     pub mastery: u32,
 }
 
+/// Character blocks per `0x0070` roster chunk.
+///
+/// SuperSS-Dev splits the roster once `count * sizeof(CharacterInfo)` reaches
+/// `MAX_BUFFER_PACKET - 100` (`Game Server/PACKET/packet_func_sv.cpp:5006`, `packet.h:25`, 10,000
+/// bytes): nineteen 513-byte blocks is the most that fits.
+pub const CHARACTER_ROSTER_CHUNK_ENTRIES: usize = 19;
+
 impl RetailCharacter {
+    /// Encodes this block alone, as one entry of the `0x0070` character roster container.
+    ///
+    /// PacketDoc `gameservice/server/0070.ksy` makes every roster entry a whole
+    /// `user_character_data` block, which is also what SuperSS-Dev writes
+    /// (`packet_func_sv.cpp:5011-5012`).
+    #[must_use]
+    pub fn roster_entry(&self) -> Vec<u8> {
+        let mut writer = PacketWriter::default();
+        self.encode_body(&mut writer);
+        writer.into_inner()
+    }
+
     pub(crate) fn encode_body(&self, writer: &mut PacketWriter) {
         let start = writer.as_slice().len();
         writer.u32_le(self.iff_id);

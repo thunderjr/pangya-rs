@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT item_type_id, stat_power, stat_control, stat_accuracy, stat_spin, stat_curve FROM characters WHERE account_id = $1 AND id = $2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "item_type_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "stat_power",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 2,
+        "name": "stat_control",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 3,
+        "name": "stat_accuracy",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 4,
+        "name": "stat_spin",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 5,
+        "name": "stat_curve",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d20b5179458addc3a510c4ec8377ad1b525471c06afb1a616d611f8ba973143e"
+}

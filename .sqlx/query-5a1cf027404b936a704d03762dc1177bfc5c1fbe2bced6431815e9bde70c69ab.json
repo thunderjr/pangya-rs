@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id, c.account_id, c.item_type_id, c.starter_key, c.mastery, c.stat_power, c.stat_control, c.stat_accuracy, c.stat_spin, c.stat_curve FROM characters c JOIN profiles p ON p.selected_character_id = c.id WHERE p.account_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "item_type_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "starter_key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "mastery",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "stat_power",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 6,
+        "name": "stat_control",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 7,
+        "name": "stat_accuracy",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 8,
+        "name": "stat_spin",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 9,
+        "name": "stat_curve",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5a1cf027404b936a704d03762dc1177bfc5c1fbe2bced6431815e9bde70c69ab"
+}

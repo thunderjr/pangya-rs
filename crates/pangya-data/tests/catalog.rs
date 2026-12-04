@@ -284,3 +284,143 @@ fn client_schema_rejects_a_record_whose_family_tag_is_wrong() {
     };
     assert!(pangya_data::parse_client_iff_bytes(&entry, &bytes).is_err());
 }
+
+/// Writes one header-plus-records client table and returns its manifest block.
+fn client_table(
+    base: &Path,
+    filename: &str,
+    kind: &str,
+    record_size: usize,
+    records: &[Vec<u8>],
+) -> String {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&u16::try_from(records.len()).expect("count").to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&13_u32.to_le_bytes());
+    for record in records {
+        assert_eq!(record.len(), record_size);
+        bytes.extend_from_slice(record);
+    }
+    fs::write(base.join(filename), &bytes).expect("table");
+    format!(
+        "[[files]]\nfilename = \"{filename}\"\nsha256 = \"{}\"\nkind = \"{kind}\"\ncount = {}\nbinding = 0\nversion = 13\nrecord_size = {record_size}\n\n",
+        sha256_hex(&bytes),
+        records.len()
+    )
+}
+
+fn client_record(type_id: u32, size: usize) -> Vec<u8> {
+    let mut record = vec![0_u8; size];
+    record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+    record[4..8].copy_from_slice(&type_id.to_le_bytes());
+    record
+}
+
+/// A client-schema catalog with `Part.iff`-width parts and an `Enchant.iff` table.
+fn character_stat_catalog(name: &str) -> (std::path::PathBuf, Catalog) {
+    let base = std::env::temp_dir().join(format!("pangya-catalog-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[client_record(0x0400_0000, 16)],
+    );
+    manifest += &client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        16,
+        &[client_record(0x1000_0000, 16)],
+    );
+    manifest += &client_table(
+        &base,
+        "ball.bin",
+        "ball",
+        16,
+        &[client_record(0x1400_0000, 16)],
+    );
+    let mut slotted = client_record(0x0800_0001, 524);
+    for (index, value) in [2_u16, 0, 1, 0, 3].into_iter().enumerate() {
+        let offset = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET + 2 * index;
+        slotted[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    // The direct-bonus array `c[5]` sits immediately before the slot array and must not leak
+    // into the slot count.
+    let bonus = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET - 10;
+    slotted[bonus..bonus + 10].copy_from_slice(&[9; 10]);
+    manifest += &client_table(
+        &base,
+        "part.bin",
+        "character_part",
+        524,
+        &[slotted, client_record(0x0800_0002, 524)],
+    );
+    let enchant = |type_id: u32, pang: u64| {
+        let mut record = client_record(type_id, 16);
+        record[8..16].copy_from_slice(&pang.to_le_bytes());
+        record
+    };
+    manifest += &client_table(
+        &base,
+        "enchant.bin",
+        "enchant",
+        16,
+        &[
+            enchant(0x3400_0000, 2_100),
+            enchant(0x3400_0001, 4_200),
+            enchant(0x3410_0000, 1_700),
+        ],
+    );
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("stat catalog");
+    (base, catalog)
+}
+
+#[test]
+fn part_stat_slots_read_the_slot_array_not_the_bonus_array() {
+    let (base, catalog) = character_stat_catalog("part-slots");
+    assert_eq!(
+        catalog.part_stat_slots(ItemTypeId::new(0x0800_0001)),
+        Some([2, 0, 1, 0, 3])
+    );
+    assert_eq!(
+        catalog.part_stat_slots(ItemTypeId::new(0x0800_0002)),
+        Some([0; 5])
+    );
+    assert_eq!(catalog.part_stat_slots(ItemTypeId::new(0x0800_0003)), None);
+    fs::remove_dir_all(base).expect("cleanup");
+}
+
+#[test]
+fn enchant_cost_is_keyed_by_stat_and_current_level() {
+    use pangya_domain::CharacterStat;
+    let (base, catalog) = character_stat_catalog("enchant");
+    assert_eq!(
+        catalog.enchant_pang_cost(CharacterStat::Power, 0),
+        Some(2_100)
+    );
+    assert_eq!(
+        catalog.enchant_pang_cost(CharacterStat::Power, 1),
+        Some(4_200)
+    );
+    assert_eq!(
+        catalog.enchant_pang_cost(CharacterStat::Control, 0),
+        Some(1_700)
+    );
+    // No row is the table's own ceiling for that stat and level.
+    assert_eq!(catalog.enchant_pang_cost(CharacterStat::Power, 2), None);
+    assert_eq!(catalog.enchant_pang_cost(CharacterStat::Spin, 0), None);
+    fs::remove_dir_all(base).expect("cleanup");
+}
+
+#[test]
+fn a_catalog_without_enchant_prices_no_upgrade() {
+    assert_eq!(
+        client_schema_catalog().enchant_pang_cost(pangya_domain::CharacterStat::Power, 0),
+        None
+    );
+}

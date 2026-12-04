@@ -374,7 +374,8 @@ impl PgRepository {
         .ok_or(RepositoryError::NotFound)?;
 
         let characters = sqlx::query!(
-            "SELECT id, account_id, item_type_id, starter_key FROM characters \
+            "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, \
+                    stat_control, stat_accuracy, stat_spin, stat_curve FROM characters \
              WHERE account_id = $1 ORDER BY id",
             account_id.get()
         )
@@ -432,6 +433,16 @@ impl PgRepository {
                             .map_err(|_| RepositoryError::CorruptData)?,
                         starter_key: StarterKey::parse(&row.starter_key)
                             .map_err(|_| RepositoryError::CorruptData)?,
+                        progress: crate::character_progress_from_columns(
+                            row.mastery,
+                            [
+                                row.stat_power,
+                                row.stat_control,
+                                row.stat_accuracy,
+                                row.stat_spin,
+                                row.stat_curve,
+                            ],
+                        )?,
                     })
                 })
                 .collect::<Result<Vec<_>, RepositoryError>>()?,
@@ -846,6 +857,8 @@ impl PgRepository {
                 .map_err(|_| AdminMutationError::CorruptData)?,
             starter_key: StarterKey::parse(&row.starter_key)
                 .map_err(|_| AdminMutationError::CorruptData)?,
+            // The row was inserted by this statement with every progression column defaulted.
+            progress: CharacterProgress::default(),
         })
     }
 

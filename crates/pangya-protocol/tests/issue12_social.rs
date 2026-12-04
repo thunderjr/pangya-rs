@@ -395,9 +395,15 @@ fn user_info_fanout_has_reference_widths_and_real_projection_fields() {
             user_id: 7,
             character_iff_id: 8,
             character_uid: 9,
+            stats: [1, 2, 3, 4, 5],
+            mastery: 6,
         },
         &PROFILE,
     )
     .expect("character");
     assert_eq!(character.len(), 4 + pangya_protocol::CHARACTER_BLOCK_BYTES);
+    // The inspected character's durable stats and mastery sit at block offset 456, after the
+    // parts, the 216 reserved bytes, the aux parts and the cut-in (SuperSS-Dev `pcl[5]`).
+    assert_eq!(&character[4 + 456..4 + 461], &[1, 2, 3, 4, 5]);
+    assert_eq!(&character[4 + 461..4 + 465], &6_u32.to_le_bytes());
 }

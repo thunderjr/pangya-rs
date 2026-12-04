@@ -10,20 +10,21 @@ use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AccountRepository, AccountStatus, AdminItemGrant, AdminRepository, BalanceGrant,
     BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch, BeginStrokeMatchOutcome,
-    CatalogFingerprint, CharacterId, CommitSoloHole, CommitStrokeMatch, ConsumeHandover,
-    ConsumeItem, CourseId, CredentialHash, EconomyCommit, EconomyError, EconomyItemSelector,
-    EconomyOperationId, EconomyRepository, EquipmentChange, HandoverDigest, HandoverError,
-    HandoverRepository, IncompleteMatchAbortLimit, InventoryClass, ItemCompatibility,
-    ItemDefinition, ItemDurability, ItemKind, ItemSale, ItemStacking, ItemTypeId, LoginBonusReward,
-    MAX_STARTER_ITEMS, MarkSoloInGame, MarkSoloInGameOutcome, MarkStrokeInGame,
-    MarkStrokeInGameOutcome, MascotMessageUpdate, MatchAbortReason, MatchId, MatchPlan,
-    MatchRepository, MatchRepositoryError, MatchResultKey, MatchSeed, NewAccount, Nickname,
-    NormalizedUsername, OfflineNoteClaim, OfflineNoteRequest, PlayerRepository, PurchaseRequest,
-    RepairItem, RepositoryError, RetailEquipmentChange, ServiceKind, SourceAddressPrefix,
-    StarterCharacter, StarterGrant, StarterItem, StarterKey, StorageFault, StorageObserver,
-    StrokeCompletion, StrokeCount, StrokePlace, StrokePlayerCommit, StrokeRosterOrder, Username,
-    Weather, WindConditions,
+    CatalogFingerprint, CharacterId, CharacterStat, CharacterStatChange, CharacterStatDirection,
+    CommitSoloHole, CommitStrokeMatch, ConsumeHandover, ConsumeItem, CourseId, CredentialHash,
+    EconomyCommit, EconomyError, EconomyItemSelector, EconomyOperationId, EconomyRepository,
+    EquipmentChange, HandoverDigest, HandoverError, HandoverRepository, IncompleteMatchAbortLimit,
+    InventoryClass, ItemCompatibility, ItemDefinition, ItemDurability, ItemKind, ItemSale,
+    ItemStacking, ItemTypeId, LoginBonusReward, MAX_STARTER_ITEMS, MarkSoloInGame,
+    MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate,
+    MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchRepositoryError, MatchResultKey,
+    MatchSeed, NewAccount, Nickname, NormalizedUsername, OfflineNoteClaim, OfflineNoteRequest,
+    PlayerRepository, PurchaseRequest, RepairItem, RepositoryError, RetailEquipmentChange,
+    ServiceKind, SourceAddressPrefix, StarterCharacter, StarterGrant, StarterItem, StarterKey,
+    StorageFault, StorageObserver, StrokeCompletion, StrokeCount, StrokePlace, StrokePlayerCommit,
+    StrokeRosterOrder, Username, Weather, WindConditions,
 };
+use pangya_domain::{InventoryItemId, InventoryRemoval, InventoryRemovalKind};
 use pangya_login::{generate_handover, parse_handover};
 use pangya_storage::{MIGRATOR, PgRepository, migrate};
 use sqlx::PgPool;
@@ -4995,4 +4996,785 @@ async fn login_bonus_cumulative_stack_cap_is_atomic(pool: PgPool) {
             .await
             .expect("claim count");
     assert_eq!(claims, 2);
+}
+
+fn stat_change(
+    account_id: AccountId,
+    operation_id: EconomyOperationId,
+    character_id: CharacterId,
+    stat: CharacterStat,
+    expected_level: u8,
+    direction: CharacterStatDirection,
+) -> CharacterStatChange {
+    CharacterStatChange {
+        account_id,
+        operation_id,
+        character_id,
+        stat,
+        expected_level,
+        direction,
+    }
+}
+
+async fn stat_ledger_rows(pool: &PgPool, account_id: AccountId) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM character_stat_operations WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(pool)
+        .await
+        .expect("ledger rows")
+}
+
+/// Issue #17: an upgrade debits its price and raises one level in one transaction, the level
+/// survives a fresh snapshot load, and an exact replay neither charges nor moves it again.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn character_stat_upgrade_is_durable_charged_once_and_replayed(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("StatUpgrade", Some("StatUpgrade")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id;
+    repository
+        .grant_balance(
+            account_id,
+            BalanceGrant {
+                pang: 10_000,
+                points: 0,
+            },
+        )
+        .await
+        .expect("pang");
+    let starting = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("snapshot");
+    let pang_before = starting.profile.pang;
+    assert_eq!(starting.characters[0].progress.stats, [0; 5]);
+
+    let operation = EconomyOperationId::new(Uuid::new_v4());
+    let upgrade = stat_change(
+        account_id,
+        operation,
+        character_id,
+        CharacterStat::Spin,
+        0,
+        CharacterStatDirection::Upgrade { pang_cost: 1_900 },
+    );
+    let committed = repository
+        .change_character_stat(upgrade)
+        .await
+        .expect("upgrade");
+    assert!(committed.was_applied());
+    let (result, _) = committed.into_parts();
+    assert_eq!(result.stats, [0, 0, 0, 1, 0]);
+    assert_eq!(result.pang_cost, 1_900);
+    assert_eq!(result.pang_balance, pang_before - 1_900);
+    assert_eq!(result.character_type_id, created.character.item_type_id);
+
+    let reloaded = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("reload");
+    let character = reloaded
+        .characters
+        .iter()
+        .find(|value| value.id == character_id)
+        .expect("character");
+    assert_eq!(character.progress.stats, [0, 0, 0, 1, 0]);
+    assert_eq!(reloaded.profile.pang, pang_before - 1_900);
+
+    // The level and price legitimately differ on a replay because live state has advanced;
+    // the stored result is returned and nothing is charged again.
+    let replayed = repository
+        .change_character_stat(stat_change(
+            account_id,
+            operation,
+            character_id,
+            CharacterStat::Spin,
+            1,
+            CharacterStatDirection::Upgrade { pang_cost: 3_800 },
+        ))
+        .await
+        .expect("replay");
+    assert!(!replayed.was_applied());
+    assert_eq!(replayed.into_parts().0, result);
+    let after_replay = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("after replay");
+    assert_eq!(after_replay.profile.pang, pang_before - 1_900);
+    assert_eq!(after_replay.characters[0].progress.stats, [0, 0, 0, 1, 0]);
+    assert_eq!(stat_ledger_rows(&pool, account_id).await, 1);
+    assert_eq!(
+        repository
+            .replay_character_stat(account_id, operation)
+            .await
+            .expect("ledger lookup"),
+        Some(result)
+    );
+    assert_eq!(
+        repository
+            .replay_character_stat(account_id, EconomyOperationId::new(Uuid::new_v4()))
+            .await
+            .expect("unknown key"),
+        None
+    );
+
+    // Reusing the key for a different stat is drift, not a replay.
+    assert_eq!(
+        repository
+            .change_character_stat(stat_change(
+                account_id,
+                operation,
+                character_id,
+                CharacterStat::Power,
+                0,
+                CharacterStatDirection::Upgrade { pang_cost: 2_100 },
+            ))
+            .await
+            .expect_err("drift"),
+        EconomyError::IdempotencyDrift
+    );
+}
+
+/// Issue #17: a refused change leaves level, balance and ledger untouched.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn character_stat_refusals_are_side_effect_free(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("StatRefusal", Some("StatRefusal")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id;
+    let pang = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("snapshot")
+        .profile
+        .pang;
+    let new_operation = || EconomyOperationId::new(Uuid::new_v4());
+
+    assert_eq!(
+        repository
+            .change_character_stat(stat_change(
+                account_id,
+                new_operation(),
+                character_id,
+                CharacterStat::Power,
+                0,
+                CharacterStatDirection::Upgrade {
+                    pang_cost: pang + 1
+                },
+            ))
+            .await
+            .expect_err("insufficient"),
+        EconomyError::InsufficientPang
+    );
+    assert_eq!(
+        repository
+            .change_character_stat(stat_change(
+                account_id,
+                new_operation(),
+                character_id,
+                CharacterStat::Power,
+                3,
+                CharacterStatDirection::Upgrade { pang_cost: 0 },
+            ))
+            .await
+            .expect_err("stale level"),
+        EconomyError::VersionConflict
+    );
+    assert_eq!(
+        repository
+            .change_character_stat(stat_change(
+                account_id,
+                new_operation(),
+                character_id,
+                CharacterStat::Curve,
+                0,
+                CharacterStatDirection::Downgrade,
+            ))
+            .await
+            .expect_err("below zero"),
+        EconomyError::Invalid
+    );
+    let foreign = repository
+        .create_operator_account(account("StatForeign", Some("StatForeign")))
+        .await
+        .expect("foreign account");
+    assert_eq!(
+        repository
+            .change_character_stat(stat_change(
+                account_id,
+                new_operation(),
+                foreign.character.id,
+                CharacterStat::Power,
+                0,
+                CharacterStatDirection::Downgrade,
+            ))
+            .await
+            .expect_err("not owned"),
+        EconomyError::NotOwned
+    );
+    let after = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("after");
+    assert_eq!(after.profile.pang, pang);
+    assert_eq!(after.characters[0].progress.stats, [0; 5]);
+    assert_eq!(stat_ledger_rows(&pool, account_id).await, 0);
+}
+
+/// Issue #17: a downgrade lowers one level and refunds nothing, as SuperSS-Dev does.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn character_stat_downgrade_lowers_one_level_without_a_refund(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("StatDowngrade", Some("StatDowngrade")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id;
+    sqlx::query(
+        "UPDATE characters SET stat_control = 2, mastery = 3 WHERE account_id = $1 AND id = $2",
+    )
+    .bind(account_id.get())
+    .bind(character_id.get())
+    .execute(&pool)
+    .await
+    .expect("seed levels");
+    let before = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("before");
+    assert_eq!(before.characters[0].progress.stats, [0, 2, 0, 0, 0]);
+    assert_eq!(before.characters[0].progress.mastery, 3);
+
+    let (result, applied) = repository
+        .change_character_stat(stat_change(
+            account_id,
+            EconomyOperationId::new(Uuid::new_v4()),
+            character_id,
+            CharacterStat::Control,
+            2,
+            CharacterStatDirection::Downgrade,
+        ))
+        .await
+        .expect("downgrade")
+        .into_parts();
+    assert!(applied);
+    assert_eq!(result.stats, [0, 1, 0, 0, 0]);
+    assert_eq!(result.pang_cost, 0);
+    assert_eq!(result.pang_balance, before.profile.pang);
+    let after = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("after");
+    assert_eq!(after.characters[0].progress.stats, [0, 1, 0, 0, 0]);
+    assert_eq!(after.characters[0].progress.mastery, 3);
+    assert_eq!(after.profile.pang, before.profile.pang);
+}
+
+/// Issue #17: the ledger is append-only and the stat columns refuse values the one-byte wire
+/// field cannot carry.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn character_stat_storage_constraints_hold(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("StatConstraint", Some("StatConstraint")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id;
+    assert!(
+        sqlx::query("UPDATE characters SET stat_power = 256 WHERE id = $1")
+            .bind(character_id.get())
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE characters SET stat_spin = -1 WHERE id = $1")
+            .bind(character_id.get())
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    repository
+        .change_character_stat(stat_change(
+            account_id,
+            EconomyOperationId::new(Uuid::new_v4()),
+            character_id,
+            CharacterStat::Power,
+            0,
+            CharacterStatDirection::Upgrade { pang_cost: 0 },
+        ))
+        .await
+        .expect("free upgrade");
+    assert!(
+        sqlx::query("UPDATE character_stat_operations SET pang_cost = 1")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM character_stat_operations")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+/// Issue #17: worn parts load for any owned character, not only the selected one, so the
+/// upgrade slot ceiling and the roster can be computed for every character.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn character_parts_load_for_any_owned_character(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("StatParts", Some("StatParts")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let second: i64 = sqlx::query_scalar(
+        "INSERT INTO characters (account_id, item_type_id, starter_key) \
+         VALUES ($1, 67108865, 'test.second.character') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("second character");
+    let part: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 134217729, 'test.second.part', 1, 'character_part') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("part");
+    sqlx::query(
+        "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, $2, 3, $3, 134217729)",
+    )
+    .bind(account_id.get())
+    .bind(second)
+    .bind(part)
+    .execute(&pool)
+    .await
+    .expect("slot");
+    let second_id = CharacterId::new(second).expect("second id");
+    let (types, ids) = repository
+        .load_character_parts(account_id, second_id)
+        .await
+        .expect("parts");
+    assert_eq!(types[3], 134_217_729);
+    assert_eq!(ids[3], u32::try_from(part).expect("part id"));
+    assert_eq!(types.iter().filter(|value| **value != 0).count(), 1);
+    let foreign = repository
+        .create_operator_account(account("StatPartsOther", Some("StatPartsOther")))
+        .await
+        .expect("foreign");
+    assert_eq!(
+        repository
+            .load_character_parts(account_id, foreign.character.id)
+            .await
+            .expect_err("foreign character"),
+        RepositoryError::NotFound
+    );
+}
+
+/// Issue #17: characters that exist before migration 0034 keep their rows and start at level
+/// zero in every stat.
+#[sqlx::test(migrations = false)]
+async fn character_stats_forward_migration_zeroes_existing_characters(pool: PgPool) {
+    for migration in MIGRATOR.iter().filter(|migration| migration.version <= 33) {
+        sqlx::raw_sql(&migration.sql)
+            .execute(&pool)
+            .await
+            .expect("previous released migration");
+    }
+    let account_id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (username_normalized, username_display) VALUES ('premigration', 'premigration') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("account");
+    sqlx::query(
+        "INSERT INTO characters (account_id, item_type_id, starter_key, mastery) VALUES ($1, 67108864, 'pre.character', 2)",
+    )
+    .bind(account_id)
+    .execute(&pool)
+    .await
+    .expect("character");
+    sqlx::raw_sql(include_str!("../migrations/0034_character_stats.sql"))
+        .execute(&pool)
+        .await
+        .expect("0034 character stats migration");
+    let row: (i32, i16, i16, i16, i16, i16) = sqlx::query_as(
+        "SELECT mastery, stat_power, stat_control, stat_accuracy, stat_spin, stat_curve \
+         FROM characters WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(&pool)
+    .await
+    .expect("migrated character");
+    assert_eq!(row, (2, 0, 0, 0, 0, 0));
+    assert_eq!(
+        MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 34)
+            .map(|migration| migration.description.as_ref()),
+        Some("character stats"),
+    );
+}
+
+async fn insert_item(
+    pool: &PgPool,
+    account_id: AccountId,
+    item_type_id: i64,
+    quantity: i64,
+    class: &str,
+    key: &str,
+) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(item_type_id)
+    .bind(key)
+    .bind(quantity)
+    .bind(class)
+    .fetch_one(pool)
+    .await
+    .expect("inventory row")
+}
+
+async fn item_quantity(pool: &PgPool, item_id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(item_id)
+        .fetch_optional(pool)
+        .await
+        .expect("quantity")
+}
+
+fn discard(
+    account_id: AccountId,
+    operation_id: EconomyOperationId,
+    item_type_id: u32,
+    quantity: u32,
+) -> InventoryRemoval {
+    InventoryRemoval {
+        account_id,
+        operation_id,
+        kind: InventoryRemovalKind::Discard {
+            item_type_id: ItemTypeId::new(item_type_id),
+            quantity,
+        },
+    }
+}
+
+/// Issue #26: a discard removes exactly the requested units, deletes the row (and the equipped
+/// consumable slot with it) at zero, replays without removing twice, and refuses more than owned.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn inventory_discard_is_partial_then_total_and_replay_safe(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("DiscardUser", Some("DiscardUser")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let item = insert_item(
+        &pool,
+        account_id,
+        0x1a00_0001,
+        5,
+        "consumable",
+        "test.discard",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO player_equipment_slots (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'consumable', 0, $2, $3)",
+    )
+    .bind(account_id.get())
+    .bind(item)
+    .bind(0x1a00_0001_i64)
+    .execute(&pool)
+    .await
+    .expect("equip");
+
+    let first = EconomyOperationId::new(Uuid::new_v4());
+    let (result, applied) = repository
+        .remove_inventory(discard(account_id, first, 0x1a00_0001, 2))
+        .await
+        .expect("partial discard")
+        .into_parts();
+    assert!(applied);
+    assert_eq!((result.quantity, result.quantity_after), (2, 3));
+    assert_eq!(result.inventory_id.get(), item);
+    assert_eq!(item_quantity(&pool, item).await, Some(3));
+
+    let (replayed, applied) = repository
+        .remove_inventory(discard(account_id, first, 0x1a00_0001, 2))
+        .await
+        .expect("replay")
+        .into_parts();
+    assert!(!applied);
+    assert_eq!(replayed, result);
+    assert_eq!(item_quantity(&pool, item).await, Some(3));
+    assert_eq!(
+        repository
+            .remove_inventory(discard(account_id, first, 0x1a00_0001, 1))
+            .await
+            .expect_err("drift"),
+        EconomyError::IdempotencyDrift
+    );
+
+    assert_eq!(
+        repository
+            .remove_inventory(discard(
+                account_id,
+                EconomyOperationId::new(Uuid::new_v4()),
+                0x1a00_0001,
+                4
+            ))
+            .await
+            .expect_err("more than owned"),
+        EconomyError::Invalid
+    );
+    assert_eq!(
+        repository
+            .remove_inventory(discard(
+                account_id,
+                EconomyOperationId::new(Uuid::new_v4()),
+                0x1a00_0002,
+                1
+            ))
+            .await
+            .expect_err("not owned"),
+        EconomyError::NotOwned
+    );
+    assert_eq!(item_quantity(&pool, item).await, Some(3));
+
+    let (result, _) = repository
+        .remove_inventory(discard(
+            account_id,
+            EconomyOperationId::new(Uuid::new_v4()),
+            0x1a00_0001,
+            3,
+        ))
+        .await
+        .expect("total discard")
+        .into_parts();
+    assert_eq!(result.quantity_after, 0);
+    assert_eq!(item_quantity(&pool, item).await, None);
+    let slots: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_equipment_slots WHERE account_id = $1 AND slot_family = 'consumable'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("slots");
+    assert_eq!(slots, 0, "the emptied stack leaves its equipped slot");
+    let snapshot = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("snapshot");
+    assert!(snapshot.inventory.iter().all(|row| row.id.get() != item));
+}
+
+/// Issue #26: the last unit of a login-bonus stack can be discarded and consumed; the claim keeps
+/// its history and its own idempotency.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn login_bonus_stack_is_removable_after_the_claim(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("BonusDiscard", Some("BonusDiscard")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let claim = repository
+        .claim_login_bonus(account_id, 10, 1, login_bonus_reward())
+        .await
+        .expect("claim");
+    repository
+        .remove_inventory(discard(
+            account_id,
+            EconomyOperationId::new(Uuid::new_v4()),
+            0x1a00_0001,
+            claim.quantity_after,
+        ))
+        .await
+        .expect("discard the whole bonus stack");
+    assert_eq!(
+        item_quantity(&pool, claim.inventory_item_id.get()).await,
+        None
+    );
+    let again = repository
+        .claim_login_bonus(account_id, 10, 1, login_bonus_reward())
+        .await
+        .expect("replayed claim");
+    assert!(again.already_claimed);
+    assert!(
+        repository
+            .login_bonus_claimed(account_id, 10)
+            .await
+            .expect("claimed")
+    );
+}
+
+/// Issue #26: a rental part is deleted with its worn slot; a part that is not a rental is
+/// refused untouched.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn rental_delete_removes_only_rental_parts_and_their_slots(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("RentalDelete", Some("RentalDelete")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id.get();
+    let rental = insert_item(
+        &pool,
+        account_id,
+        0x0800_0001,
+        1,
+        "character_part",
+        "test.rental",
+    )
+    .await;
+    let owned = insert_item(
+        &pool,
+        account_id,
+        0x0800_0002,
+        1,
+        "character_part",
+        "test.owned",
+    )
+    .await;
+    sqlx::query("UPDATE inventory_items SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(rental)
+        .execute(&pool)
+        .await
+        .expect("rental expiry");
+    sqlx::query(
+        "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, $2, 0, $3, 134217729)",
+    )
+    .bind(account_id.get())
+    .bind(character_id)
+    .bind(rental)
+    .execute(&pool)
+    .await
+    .expect("wear rental");
+
+    let delete = |inventory_id: i64| InventoryRemoval {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        kind: InventoryRemovalKind::DeleteRental {
+            inventory_id: InventoryItemId::new(inventory_id).expect("id"),
+        },
+    };
+    assert_eq!(
+        repository
+            .remove_inventory(delete(owned))
+            .await
+            .expect_err("not a rental"),
+        EconomyError::Incompatible
+    );
+    assert_eq!(item_quantity(&pool, owned).await, Some(1));
+    let (result, _) = repository
+        .remove_inventory(delete(rental))
+        .await
+        .expect("rental delete")
+        .into_parts();
+    assert_eq!(result.item_type_id.get(), 0x0800_0001);
+    assert_eq!(item_quantity(&pool, rental).await, None);
+    let worn: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_part_slots WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("worn");
+    assert_eq!(
+        worn, 0,
+        "the deleted rental leaves no bare catalog id on the character"
+    );
+}
+
+/// Issue #26: an expired worn rental comes off its character at login and stays owned; a
+/// rental still in date stays worn.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn expired_rental_parts_are_unequipped_but_kept(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("RentalExpiry", Some("RentalExpiry")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id.get();
+    let expired = insert_item(
+        &pool,
+        account_id,
+        0x0800_0001,
+        1,
+        "character_part",
+        "test.expired",
+    )
+    .await;
+    let current = insert_item(
+        &pool,
+        account_id,
+        0x0800_0002,
+        1,
+        "character_part",
+        "test.current",
+    )
+    .await;
+    sqlx::query("UPDATE inventory_items SET expires_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(expired)
+        .execute(&pool)
+        .await
+        .expect("expired");
+    sqlx::query("UPDATE inventory_items SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(current)
+        .execute(&pool)
+        .await
+        .expect("current");
+    for (slot, item, type_id) in [(0_i16, expired, 134_217_729_i64), (1, current, 134_217_730)] {
+        sqlx::query(
+            "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(account_id.get())
+        .bind(character_id)
+        .bind(slot)
+        .bind(item)
+        .bind(type_id)
+        .execute(&pool)
+        .await
+        .expect("wear");
+    }
+    assert_eq!(
+        repository
+            .release_expired_parts(account_id)
+            .await
+            .expect("release"),
+        1
+    );
+    let worn: Vec<i64> = sqlx::query_scalar(
+        "SELECT inventory_item_id FROM character_part_slots WHERE account_id = $1 ORDER BY slot_index",
+    )
+    .bind(account_id.get())
+    .fetch_all(&pool)
+    .await
+    .expect("worn");
+    assert_eq!(worn, vec![current]);
+    assert_eq!(
+        item_quantity(&pool, expired).await,
+        Some(1),
+        "the expired rental stays owned"
+    );
 }

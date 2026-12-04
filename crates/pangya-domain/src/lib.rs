@@ -576,6 +576,122 @@ pub struct Character {
     pub item_type_id: ItemTypeId,
     /// Stable grant key.
     pub starter_key: StarterKey,
+    /// Durable stat levels and mastery carried by the retail character block.
+    pub progress: CharacterProgress,
+}
+
+/// One character's 24 worn part catalog ids and their owned inventory row ids; zero is empty.
+pub type CharacterPartSlots = ([u32; 24], [u32; 24]);
+
+/// Number of upgradable character stats: power, control, accuracy, spin, curve.
+pub const CHARACTER_STAT_COUNT: usize = 5;
+
+/// Durable per-character progression carried in the retail character block.
+///
+/// `stats` is the block's `pcl[5]` (SuperSS-Dev `Projeto IOCP/TYPE/pangya_st.h:411`) in wire
+/// order; `mastery` is the block's following `int` (`pangya_st.h:412`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CharacterProgress {
+    /// Upgrade level of each stat in [`CharacterStat`] order.
+    pub stats: [u8; CHARACTER_STAT_COUNT],
+    /// Unlocked character mastery slots.
+    pub mastery: u32,
+}
+
+/// One upgradable character stat, numbered as the wire numbers it.
+///
+/// PacketDoc `gameservice/client/0188.ksy` enum `masteries` and SuperSS-Dev
+/// `CharacterInfo::Stats` (`Projeto IOCP/TYPE/pangya_st.h:390-396`) agree on this order.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CharacterStat {
+    /// Power.
+    Power = 0,
+    /// Control.
+    Control = 1,
+    /// Accuracy (PacketDoc: impact).
+    Accuracy = 2,
+    /// Spin.
+    Spin = 3,
+    /// Curve.
+    Curve = 4,
+}
+
+impl CharacterStat {
+    /// Every stat in wire order.
+    pub const ALL: [Self; CHARACTER_STAT_COUNT] = [
+        Self::Power,
+        Self::Control,
+        Self::Accuracy,
+        Self::Spin,
+        Self::Curve,
+    ];
+
+    /// Resolves a wire stat selector, refusing anything past curve.
+    #[must_use]
+    pub const fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Power),
+            1 => Some(Self::Control),
+            2 => Some(Self::Accuracy),
+            3 => Some(Self::Spin),
+            4 => Some(Self::Curve),
+            _ => None,
+        }
+    }
+
+    /// Index of this stat in [`CharacterProgress::stats`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Direction of one character stat change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CharacterStatDirection {
+    /// Raise the stat by one level for a catalog-priced Pang cost.
+    Upgrade {
+        /// Authoritative Pang cost resolved from the catalog for the expected level.
+        pang_cost: u64,
+    },
+    /// Lower the stat by one level. No Pang moves in either direction.
+    Downgrade,
+}
+
+/// One validated character stat change.
+///
+/// `expected_level` is the level the caller priced and capped the change against. Storage
+/// refuses the change when the durable level differs, so a concurrent change can never be
+/// charged at a stale price or pushed past a stale cap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CharacterStatChange {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// Owned character.
+    pub character_id: CharacterId,
+    /// Stat to move.
+    pub stat: CharacterStat,
+    /// Level the change was validated against.
+    pub expected_level: u8,
+    /// Upgrade with its cost, or downgrade.
+    pub direction: CharacterStatDirection,
+}
+
+/// Durable result of one character stat change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CharacterStatChangeResult {
+    /// Changed character.
+    pub character_id: CharacterId,
+    /// Character catalog id.
+    pub character_type_id: ItemTypeId,
+    /// Every stat level after the change.
+    pub stats: [u8; CHARACTER_STAT_COUNT],
+    /// Pang charged by the change.
+    pub pang_cost: u64,
+    /// Pang balance after the change.
+    pub pang_balance: u64,
 }
 
 /// Closed inventory classification persisted independently from mutable equipment.
@@ -843,6 +959,47 @@ pub struct ConsumeItemResult {
     /// Type identifier.
     pub item_type_id: ItemTypeId,
     /// Remaining quantity; zero means the row was deleted.
+    pub quantity_after: u32,
+}
+
+/// Which client request removes an inventory row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InventoryRemovalKind {
+    /// Client `0x0064`: discard part or all of one owned consumable stack.
+    Discard {
+        /// Consumable catalog id; the stack is resolved by type, as both references do.
+        item_type_id: ItemTypeId,
+        /// Units to discard; must be positive and at most the owned quantity.
+        quantity: u32,
+    },
+    /// Client `0x00E7`: delete one owned rental part row.
+    DeleteRental {
+        /// Inventory row id named by the client.
+        inventory_id: InventoryItemId,
+    },
+}
+
+/// One durable inventory removal request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InventoryRemoval {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// What to remove.
+    pub kind: InventoryRemovalKind,
+}
+
+/// Durable result of one inventory removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InventoryRemovalResult {
+    /// Affected row (deleted when `quantity_after` is zero).
+    pub inventory_id: InventoryItemId,
+    /// Catalog id of the row.
+    pub item_type_id: ItemTypeId,
+    /// Units removed.
+    pub quantity: u32,
+    /// Units left on the row.
     pub quantity_after: u32,
 }
 
@@ -4046,6 +4203,41 @@ pub trait EconomyRepository: Send + Sync {
         request: RepairItem,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<RepairItemResult>, EconomyError>>;
 
+    /// Changes one owned character's stat level by one, or exactly replays the committed
+    /// result. An upgrade debits its catalog cost in the same transaction. Repositories without
+    /// durable character progression refuse it without mutating state.
+    fn change_character_stat(
+        &self,
+        _request: CharacterStatChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<CharacterStatChangeResult>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Returns the committed result of one character stat operation, if that key committed.
+    ///
+    /// Lets an exact frame replay answer from the ledger before live validation, which would
+    /// otherwise judge the replay against the state its own original already advanced.
+    fn replay_character_stat(
+        &self,
+        _account_id: AccountId,
+        _operation_id: EconomyOperationId,
+    ) -> RepositoryFuture<'_, Result<Option<CharacterStatChangeResult>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Removes owned inventory the client asked to discard or delete, or exactly replays the
+    /// committed result. Repositories without durable inventory refuse it without mutating.
+    fn remove_inventory(
+        &self,
+        _request: InventoryRemoval,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<InventoryRemovalResult>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
     /// Atomically places a catalog-validated GM grant in inventory. Implementations that do not
     /// expose the operator repository refuse it without mutating state.
     fn gm_grant_item(
@@ -4506,6 +4698,15 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Err(RepositoryError::NotFound)))
     }
 
+    /// Removes every worn part whose rental has expired from its character, returning how many
+    /// slots were cleared. Expired rows stay owned, so the client can still renew or delete them.
+    fn release_expired_parts(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<u64, RepositoryError>> {
+        Box::pin(async { Ok(0) })
+    }
+
     /// Loads the durable retail equipment projection. Legacy/test repositories return the empty
     /// projection by default so retail equipment remains additive to the minimum contract.
     fn load_retail_equipment(
@@ -4513,6 +4714,16 @@ pub trait PlayerRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<RetailEquipmentState, RepositoryError>> {
         Box::pin(async { Ok(RetailEquipmentState::default()) })
+    }
+
+    /// Loads the 24 worn part catalog ids and owned row ids of one owned character, whether or
+    /// not it is the selected one. Legacy/test repositories report an unclothed character.
+    fn load_character_parts(
+        &self,
+        _account_id: AccountId,
+        _character_id: CharacterId,
+    ) -> RepositoryFuture<'_, Result<CharacterPartSlots, RepositoryError>> {
+        Box::pin(async { Ok(([0; 24], [0; 24])) })
     }
 
     /// Validates ownership and atomically persists or replays one retail equipment update against
@@ -4908,6 +5119,8 @@ pub struct MemberCard {
     pub experience: u32,
     /// Pang balance.
     pub pang: u64,
+    /// Equipped character's durable stat levels and mastery.
+    pub character_progress: CharacterProgress,
 }
 
 /// Immutable public member projection.

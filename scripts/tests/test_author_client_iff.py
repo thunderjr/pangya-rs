@@ -142,6 +142,10 @@ class AuthorClientIffTests(unittest.TestCase):
             self.assertEqual((server_dir / "ClubSet.iff").read_bytes(), authored)
             self.assertEqual(len(server_report["files"]), len(author.SERVER_TABLE_KINDS))
             self.assertIn("manifest_version = 3", (server_dir / "manifest.toml").read_text())
+            # Stat upgrade prices ship with every publish (issue #17).
+            self.assertIn('filename = "Enchant.iff"', (server_dir / "manifest.toml").read_text())
+            self.assertIn('kind = "enchant"', (server_dir / "manifest.toml").read_text())
+            self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 16)
 
             retail_pak = author.build_retail_pak(
                 "data/pangya_gb.iff", destination.read_bytes(), "us"
@@ -256,6 +260,21 @@ class AuthorClientIffTests(unittest.TestCase):
                 authored & author.SHOP_LISTED_BIT,
                 f"{original:#04x} authored to unlisted {authored:#04x}",
             )
+
+
+class ServerOnlyTableShapeTests(unittest.TestCase):
+    """Server-only tables such as Enchant.iff are narrower than any priced shop record."""
+
+    def narrow_table(self) -> bytes:
+        count, record_size = 3, 16
+        return struct.pack("<HHI", count, 0, 13) + bytes(count * record_size)
+
+    def test_unpriced_shape_accepts_narrow_records(self) -> None:
+        self.assertEqual(author.table_shape(self.narrow_table(), "Enchant.iff", priced=False), (3, 16))
+
+    def test_priced_shape_still_rejects_narrow_records(self) -> None:
+        with self.assertRaises(author.AuthorError):
+            author.table_shape(self.narrow_table(), "Enchant.iff")
 
 
 if __name__ == "__main__":

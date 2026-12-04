@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM character_part_slots WHERE account_id = $1 AND inventory_item_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6614cbeb03db74b61a1e1dd5654d9672db593605cf7f5aafd18ffaf79a1df205"
+}
