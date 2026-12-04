@@ -1,7 +1,14 @@
 name: CI
 on:
+  # Branch pushes are covered by their pull request; running both doubled every job and
+  # produced two disagreeing verdicts for one SHA.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -33,6 +40,9 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features rustls,postgres
       - run: ./scripts/check-proprietary-assets.sh
       - run: cargo sqlx migrate run --source crates/pangya-storage/migrations
@@ -41,9 +51,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
         env:
           SQLX_OFFLINE: "true"
-      - run: cargo test --workspace --all-features --locked
+      - run: cargo nextest run --profile ci --workspace --all-features --locked
         env:
           SQLX_OFFLINE: "true"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.toolchain }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
       - run: cargo test --doc --workspace --locked
         env:
           SQLX_OFFLINE: "true"
