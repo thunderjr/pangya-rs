@@ -1,0 +1,11 @@
+# CI profile. The game/login e2e suites drive real sockets against wall-clock budgets, and
+# the same SHA has passed on one trigger and failed on another. A retry keeps one slow
+# runner from failing a PR, while nextest still reports the test as FLAKY by name, and the
+# JUnit file (uploaded as an artifact) keeps that name after the job log expires.
+[profile.ci]
+fail-fast = false
+retries = 1
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci.junit]
+path = "junit.xml"
