@@ -142,6 +142,10 @@ class AuthorClientIffTests(unittest.TestCase):
             self.assertEqual((server_dir / "ClubSet.iff").read_bytes(), authored)
             self.assertEqual(len(server_report["files"]), len(author.SERVER_TABLE_KINDS))
             self.assertIn("manifest_version = 3", (server_dir / "manifest.toml").read_text())
+            # Stat upgrade prices ship with every publish (issue #17).
+            self.assertIn('filename = "Enchant.iff"', (server_dir / "manifest.toml").read_text())
+            self.assertIn('kind = "enchant"', (server_dir / "manifest.toml").read_text())
+            self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 16)
 
             retail_pak = author.build_retail_pak(
                 "data/pangya_gb.iff", destination.read_bytes(), "us"

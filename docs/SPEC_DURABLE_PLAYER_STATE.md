@@ -49,8 +49,8 @@ Wire surface versus durable surface, as of 2026-08-09.
 | Club set | `RetailEquipment.club_set_uid` | 1 | `equipment_sets.club_item_id` | ✅ |
 | Ball ("comet") | `RetailEquipment.comet_iff_id` | 1 | `equipment_sets.ball_item_id` | ✅ |
 | Hair colour | `RetailCharacter.hair_color` | 1 | `characters.hair_color` — **stored, sent as zero** | ⬜ |
-| Character mastery | `RetailCharacter.mastery` | 1 | `characters.mastery` — **stored, sent as zero** | ⬜ |
-| Character stats | `RetailCharacter.stats` (power, control, accuracy, spin, curve) | 5 | — | ⬜ |
+| Character mastery | `RetailCharacter.mastery` | 1 | `characters.mastery` — projected at every character block (issue #17) | ⬜ |
+| Character stats | `RetailCharacter.stats` (power, control, accuracy, spin, curve) | 5 | `characters.stat_*` (migration 0034) — projected at every character block; changed by `0x0188`/`0x0189` (issue #17) | ⬜ |
 | Caddie | `RetailEquipment.caddie_uid`, `RetailCaddie` block, roster `0x0071` | 1 | — | ⬜ |
 | Character parts | `RetailCharacter.part_iff_ids` + `.part_uids` | 24 | `character_part_slots` (migration 0011) | 🟡 wire decoded, table exists, storage not wired |
 | Aux parts | character block, `CHARACTER_AUX_PARTS` | 5 | — | ⬜ |
@@ -94,6 +94,7 @@ priority from.
 | `DPS-002` | `RetailCharacter.mastery` must be projected from `characters.mastery` at the same three sites. |
 | `DPS-003` | `characters` gains five stat columns (power, control, accuracy, spin, curve), each `SMALLINT NOT NULL DEFAULT 0` with a nonnegative CHECK and an upper bound taken from the catalog's character record, not invented. `RetailCharacter.stats` projects them. |
 | `DPS-004` | Until `DPS-003` lands, `stats` stays `[0; 5]`. A stat value the server cannot derive is never guessed. |
+| `DPS-005` | *Delivered by issue #17.* The columns' CHECK is the one-byte wire range (0–255). The gameplay ceiling is enforced by the server, not the schema: the next level must have an `Enchant.iff` price row and an unused slot opened by the character's worn owned parts (`Part.iff` `slot[5]`), as SuperSS-Dev does (`Game Server/GAME/channel.cpp:7276-7351`). Upgrades and downgrades go through the `character_stat_operations` ledger. |
 
 **Exit:** a real client renders a non-default hair colour and a non-zero mastery for an
 operator-set account, and the value survives a restart and relog.

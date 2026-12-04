@@ -184,6 +184,7 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "skin" => Ok(CatalogKind::Skin),
         "hair_style" => Ok(CatalogKind::HairStyle),
         "set_item" => Ok(CatalogKind::SetItem),
+        "enchant" => Ok(CatalogKind::Enchant),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -204,6 +205,7 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::Skin => "skin",
         CatalogKind::HairStyle => "hair_style",
         CatalogKind::SetItem => "set_item",
+        CatalogKind::Enchant => "enchant",
     }
 }
 

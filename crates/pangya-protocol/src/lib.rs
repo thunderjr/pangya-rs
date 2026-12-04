@@ -19,6 +19,7 @@ mod reader;
 mod registry;
 mod social;
 mod us852_bootstrap;
+mod us852_character;
 mod us852_match;
 mod us852_match_relay;
 mod us852_room;
@@ -120,14 +121,23 @@ pub use social::{
 };
 pub use us852_bootstrap::{
     CHANNEL_NAME_BYTES, CHARACTER_AUX_PARTS, CHARACTER_BLOCK_BYTES, CHARACTER_CARDS,
-    CHARACTER_PARTS, CHARACTER_STATS, EQUIPPED_ITEM_SLOTS, HISTORY_COURSES, HISTORY_SEASONS,
-    HandoverControl, HandoverRejection, HandoverReply, IFF_CONTAINER_CHUNK_ENTRIES,
-    IffContainerChunk, IffContainerKind, MAX_BOOTSTRAP_STRING_BYTES, MAX_SERVER_CHANNELS,
-    PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES, RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie,
-    RetailChannel, RetailCharacter, RetailCourseStatistics, RetailEquipment, RetailGameAuth,
-    RetailInventoryClass, RetailInventoryItem, RetailPangBalance, RetailPlayerData,
-    RetailPlayerIdentity, RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
+    CHARACTER_PARTS, CHARACTER_ROSTER_CHUNK_ENTRIES, CHARACTER_STATS, EQUIPPED_ITEM_SLOTS,
+    HISTORY_COURSES, HISTORY_SEASONS, HandoverControl, HandoverRejection, HandoverReply,
+    IFF_CONTAINER_CHUNK_ENTRIES, IffContainerChunk, IffContainerKind, MAX_BOOTSTRAP_STRING_BYTES,
+    MAX_SERVER_CHANNELS, PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES,
+    RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter,
+    RetailCourseStatistics, RetailEquipment, RetailGameAuth, RetailInventoryClass,
+    RetailInventoryItem, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
+    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
+};
+pub use us852_character::{
+    RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES, RETAIL_MASTERY_CARD_FAILED,
+    RETAIL_MASTERY_EXPAND_NO_TABLE, RetailCharacterMasteryCardApply,
+    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
+    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
+    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
+    RetailCharacterStatusUpdate, downgrade_status, upgrade_status,
 };
 pub use us852_match::{
     MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,

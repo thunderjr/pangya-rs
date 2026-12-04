@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, stat_control, stat_accuracy, stat_spin, stat_curve FROM characters WHERE account_id = $1 ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "item_type_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "starter_key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "mastery",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "stat_power",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 6,
+        "name": "stat_control",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 7,
+        "name": "stat_accuracy",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 8,
+        "name": "stat_spin",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 9,
+        "name": "stat_curve",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d012003818ec9394e7bcbc0baa8c388f00e864a32aa8688eafaf25c5d32a93f7"
+}
