@@ -2773,7 +2773,8 @@ impl PgRepository {
         let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
         // The account lock serializes this reward with all other inventory mutations for the
         // account. The primary key below is still the durable exactly-once fence across sessions.
-        sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+        // `FOR NO KEY UPDATE` for the same reason as `lock_active_account` (#62).
+        sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
             .bind(account_id.get())
             .fetch_optional(&mut *transaction)
             .await
@@ -3876,8 +3877,13 @@ async fn lock_active_account(
     transaction: &mut Transaction<'_, Postgres>,
     account_id: AccountId,
 ) -> Result<(), RepositoryError> {
+    // `FOR NO KEY UPDATE`, not `FOR UPDATE`: it still serializes every mutation that takes this
+    // lock (and a status change, which is itself a no-key update), but it does not block the
+    // `FOR KEY SHARE` a foreign-key check takes. A match settlement locks `profiles` first and
+    // then inserts ledger rows referencing `accounts`; with `FOR UPDATE` here a purchase holding
+    // `accounts` and waiting on `profiles` deadlocked it (thunderjr/pangya-rs#62).
     let status = sqlx::query_scalar!(
-        "SELECT status FROM accounts WHERE id = $1 FOR UPDATE",
+        "SELECT status FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
         account_id.get()
     )
     .fetch_optional(&mut **transaction)

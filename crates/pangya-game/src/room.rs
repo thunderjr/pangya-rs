@@ -249,6 +249,16 @@ pub enum RoomEvent {
     },
     /// Exact durable stroke abort was acknowledged.
     StrokeAborted(AbortStrokeMatch),
+    /// A participant left the match in progress; the others are told who.
+    MatchParticipantLeft {
+        /// The departed participant.
+        from: PlayerConnectionId,
+        /// Their display nickname.
+        nickname: String,
+    },
+    /// A departure completed the loading barrier; the receiving participant persists the
+    /// durable in-game transition exactly as its own loading frame would have.
+    StrokeInGameRequested(MarkStrokeInGame),
     /// The room shut down.
     Closed,
 }
@@ -1496,6 +1506,16 @@ impl RoomState {
             phase: self.stroke.phase(),
         });
         self.broadcast_match(RoomEvent::StrokeTurn(self.stroke.phase()));
+        // Someone left during the load: they forfeit now that the hole is entered, and the
+        // remaining participant settles exactly as for a mid-hole disconnect.
+        if let Some(commit) = self.stroke.forfeit_departed()? {
+            self.deadlines.clear_stroke();
+            let _delivered = self.request_stroke_settlement(commit, None);
+            self.broadcast_match(RoomEvent::StrokePhase {
+                match_id: commit.match_id(),
+                phase: self.stroke.phase(),
+            });
+        }
         Ok(())
     }
 
@@ -1889,7 +1909,39 @@ impl RoomState {
             if self.pending_stroke_persistence.is_some() {
                 return self.claim_stroke_persistence();
             }
-            match self.stroke.disconnect(caller) {
+            let nickname = self
+                .member_index(caller)
+                .and_then(|index| self.members.get(index))
+                .map(|member| member.identity.nickname.display().to_owned());
+            let outcome = self.stroke.disconnect(caller);
+            // Every reference tells the others who left an in-progress game: pangbox broadcasts
+            // `ServerPlayerQuitGame` (`game/room/room.go:965-967`), SuperSS sends `0x0061` and a
+            // `0x0040` notice (`GAME/versus.cpp:140-156`), K4T `ShowGameLeave`
+            // (`GameTools/PacketCreator.cs:618-627`).
+            if let (
+                Some(nickname),
+                Ok(
+                    StrokeDeadlineOutcome::Settlement(_)
+                    | StrokeDeadlineOutcome::Departed
+                    | StrokeDeadlineOutcome::InGameRequired(_),
+                ),
+            ) = (nickname, &outcome)
+            {
+                self.broadcast_match_except(
+                    caller,
+                    RoomEvent::MatchParticipantLeft {
+                        from: caller,
+                        nickname,
+                    },
+                );
+            }
+            match outcome {
+                Ok(StrokeDeadlineOutcome::Departed) => RoomCloseOutcome::None,
+                Ok(StrokeDeadlineOutcome::InGameRequired(mark)) => {
+                    self.deadlines.stroke_loading = None;
+                    self.deliver_to_one_remaining(caller, RoomEvent::StrokeInGameRequested(mark));
+                    RoomCloseOutcome::None
+                }
                 Ok(StrokeDeadlineOutcome::Aborted(abort)) => {
                     self.deadlines.clear_stroke();
                     let _retained =
@@ -2019,7 +2071,12 @@ impl RoomState {
                     request: abort,
                 }
             }
-            Ok(StrokeDeadlineOutcome::Stale) | Err(_) => RoomCloseOutcome::None,
+            Ok(
+                StrokeDeadlineOutcome::Stale
+                | StrokeDeadlineOutcome::Departed
+                | StrokeDeadlineOutcome::InGameRequired(_),
+            )
+            | Err(_) => RoomCloseOutcome::None,
         }
     }
 
@@ -2041,6 +2098,30 @@ impl RoomState {
     fn broadcast_match(&self, event: RoomEvent) {
         if let Some(roster) = self.stroke.roster() {
             self.broadcast_connections(roster, event);
+        }
+    }
+
+    fn broadcast_match_except(&self, excluded: PlayerConnectionId, event: RoomEvent) {
+        if let Some(roster) = self.stroke.roster() {
+            for connection_id in roster.iter().filter(|id| **id != excluded) {
+                if let Some(member) = self
+                    .member_index(*connection_id)
+                    .and_then(|index| self.members.get(index))
+                {
+                    let _delivered = self.deliver(member, event.clone());
+                }
+            }
+        }
+    }
+
+    fn deliver_to_one_remaining(&self, excluded: PlayerConnectionId, event: RoomEvent) {
+        if let Some(roster) = self.stroke.roster()
+            && let Some(member) = roster.iter().filter(|id| **id != excluded).find_map(|id| {
+                self.member_index(*id)
+                    .and_then(|index| self.members.get(index))
+            })
+        {
+            let _delivered = self.deliver(member, event);
         }
     }
 

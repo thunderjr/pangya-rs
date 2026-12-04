@@ -339,3 +339,60 @@ impl EncodePacket for RetailPauseAnnounce {
         Ok(())
     }
 }
+
+/// A participant left the game in progress, server opcode `0x0061`.
+///
+/// # Provenance
+///
+/// One `u32` connection id. pangbox `ServerPlayerQuitGame` (`game/packet/server.go:591-594`),
+/// broadcast when a player is removed while the room is in game (`game/room/room.go:965-967`);
+/// SuperSS `Versus::deletePlayer` (`Game Server/GAME/versus.cpp:140-145`); K4T
+/// `PacketCreator.ShowGameLeave` option 1 (`GameTools/PacketCreator.cs:622-627`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailPlayerQuitGame {
+    /// Who left.
+    pub connection_id: u32,
+}
+
+impl EncodePacket for RetailPlayerQuitGame {
+    const OPCODE: u16 = 0x0061;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.connection_id);
+        Ok(())
+    }
+}
+
+/// "Player left" system notice, server opcode `0x0040` subtype `2`.
+///
+/// # Provenance
+///
+/// SuperSS sends it right after `0x0061` (`Game Server/GAME/versus.cpp:147-156`): `u8 2`, the
+/// player's nickname as a pstring, and an empty pstring, the client supplying the text itself.
+/// PacketDoc documents other `0x0040` subtypes only (`server/0040.ksy`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailPlayerLeftNotice {
+    /// The departed player's nickname.
+    pub nickname: Vec<u8>,
+}
+
+impl EncodePacket for RetailPlayerLeftNotice {
+    const OPCODE: u16 = 0x0040;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u8(2);
+        writer.pstring(&self.nickname, 64)?;
+        writer.u16_le(0);
+        Ok(())
+    }
+}
