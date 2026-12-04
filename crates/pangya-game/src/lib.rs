@@ -9751,8 +9751,11 @@ where
             .daily_quests()
             .into_iter()
             .filter_map(|quest| {
-                let bundle = self.catalog.quest_stuff(quest.reward?)?;
-                let grants = bundle
+                if quest.rewards.is_empty() {
+                    return None;
+                }
+                let grants = quest
+                    .rewards
                     .into_iter()
                     .map(|(type_id, quantity)| {
                         let definition = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
