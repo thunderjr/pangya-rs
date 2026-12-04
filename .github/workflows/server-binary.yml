@@ -1,0 +1,40 @@
+name: server-binary
+# Builds the release `pangya-server` for linux x86_64 so a deploy host downloads a binary
+# instead of compiling the workspace itself (homelab: ~5 min at -j2, competing with the VM for
+# RAM). The runner's glibc (ubuntu-24.04, 2.39) is older than the debian:trixie runtime image
+# (2.41), so the binary runs there unchanged.
+#
+# Runs on every push to main; dispatch it on any branch to deploy that branch:
+#   gh workflow run server-binary -R thunderjr/pangya-rs --ref <branch>
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: server-binary-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      SQLX_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --bin pangya-server
+      - run: |
+          cp target/release/pangya-server pangya-server
+          sha256sum pangya-server > pangya-server.sha256
+          git rev-parse HEAD > pangya-server.commit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pangya-server-linux-x86_64
+          path: |
+            pangya-server
+            pangya-server.sha256
+            pangya-server.commit
+          retention-days: 14
+          if-no-files-found: error
