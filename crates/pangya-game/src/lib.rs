@@ -6291,7 +6291,7 @@ where
         bytes: usize,
     ) -> Result<(), GameRuntimeError> {
         let now = Instant::now();
-        let weight = u64::try_from(bytes).map_or(u64::MAX, |value| value);
+        let weight = u64::try_from(bytes).unwrap_or(u64::MAX);
         for (decision, class) in [
             (
                 self.global_packets.check((), now),
@@ -10210,7 +10210,7 @@ impl LocalRateWindow {
         self.packets = self.packets.saturating_add(1);
         self.bytes = self
             .bytes
-            .saturating_add(u64::try_from(bytes).map_or(u64::MAX, |value| value));
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         self.packets <= packet_limit && self.bytes <= byte_limit
     }
 }

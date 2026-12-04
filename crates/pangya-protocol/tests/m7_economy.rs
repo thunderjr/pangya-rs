@@ -117,7 +117,7 @@ fn every_layout_rejects_all_truncations_and_trailing_bytes() {
         for n in 0..bytes.len() {
             assert!(!f(&bytes[..n]));
         }
-        let mut tail = bytes.clone();
+        let mut tail = bytes;
         tail.push(0);
         assert!(!f(&tail));
     }
