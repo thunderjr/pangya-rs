@@ -962,6 +962,47 @@ pub struct ConsumeItemResult {
     pub quantity_after: u32,
 }
 
+/// Which client request removes an inventory row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InventoryRemovalKind {
+    /// Client `0x0064`: discard part or all of one owned consumable stack.
+    Discard {
+        /// Consumable catalog id; the stack is resolved by type, as both references do.
+        item_type_id: ItemTypeId,
+        /// Units to discard; must be positive and at most the owned quantity.
+        quantity: u32,
+    },
+    /// Client `0x00E7`: delete one owned rental part row.
+    DeleteRental {
+        /// Inventory row id named by the client.
+        inventory_id: InventoryItemId,
+    },
+}
+
+/// One durable inventory removal request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InventoryRemoval {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// What to remove.
+    pub kind: InventoryRemovalKind,
+}
+
+/// Durable result of one inventory removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InventoryRemovalResult {
+    /// Affected row (deleted when `quantity_after` is zero).
+    pub inventory_id: InventoryItemId,
+    /// Catalog id of the row.
+    pub item_type_id: ItemTypeId,
+    /// Units removed.
+    pub quantity: u32,
+    /// Units left on the row.
+    pub quantity_after: u32,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4186,6 +4227,17 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(None)))
     }
 
+    /// Removes owned inventory the client asked to discard or delete, or exactly replays the
+    /// committed result. Repositories without durable inventory refuse it without mutating.
+    fn remove_inventory(
+        &self,
+        _request: InventoryRemoval,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<InventoryRemovalResult>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
     /// Atomically places a catalog-validated GM grant in inventory. Implementations that do not
     /// expose the operator repository refuse it without mutating state.
     fn gm_grant_item(
@@ -4454,6 +4506,15 @@ pub trait PlayerRepository: Send + Sync {
         _update: MascotMessageUpdate,
     ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
         Box::pin(std::future::ready(Err(RepositoryError::NotFound)))
+    }
+
+    /// Removes every worn part whose rental has expired from its character, returning how many
+    /// slots were cleared. Expired rows stay owned, so the client can still renew or delete them.
+    fn release_expired_parts(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<u64, RepositoryError>> {
+        Box::pin(async { Ok(0) })
     }
 
     /// Loads the durable retail equipment projection. Legacy/test repositories return the empty

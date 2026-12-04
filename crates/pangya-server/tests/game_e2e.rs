@@ -10240,3 +10240,118 @@ async fn game_retail_character_stats_upgrade_downgrade_and_restart_projection(po
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+async fn inventory_row_quantity(pool: &PgPool, id: i64) -> Option<i64> {
+    sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .expect("inventory quantity")
+}
+
+/// Issue #26 over the real encrypted transport: the inventory screen's discard, rental, buff and
+/// refill buttons each get their reference response, durable removals persist exactly once, and
+/// nothing closes the connection.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_inventory_lifecycle_answers_every_button_without_disconnecting(pool: PgPool) {
+    let account = create_account(&pool, "RetailInvLife", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let stack: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207617, 'e2e.inventory.stack', 5, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("consumable stack");
+    let rental: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class, expires_at) \
+         VALUES ($1, 134217729, 'e2e.inventory.rental', 1, 'character_part', now() + interval '1 day') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("rental part");
+    let stack_id = u32::try_from(stack).expect("stack id");
+    let rental_id = u32::try_from(rental).expect("rental id");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_social_client(&pool, address, account_id, "RetailInvLife").await;
+
+    let mut discard_two = Vec::new();
+    discard_two.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    discard_two.extend_from_slice(&2_u32.to_le_bytes());
+    let mut expected = vec![1_u8];
+    expected.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    expected.extend_from_slice(&2_u32.to_le_bytes());
+    expected.extend_from_slice(&stack_id.to_le_bytes());
+
+    // Discard two: 0x00C5 success, three left.
+    send_packet(&mut stream, key, 3, 0x0064, &discard_two).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x00c5, expected.clone())
+    );
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+    // The exact frame again (same salt) replays the stored result and removes nothing.
+    send_packet(&mut stream, key, 3, 0x0064, &discard_two).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00c5, expected));
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+
+    // A club set is not an Item.iff row, more than owned, and a short body: one refusal byte each.
+    let mut club = Vec::new();
+    club.extend_from_slice(&0x1000_0000_u32.to_le_bytes());
+    club.extend_from_slice(&1_u32.to_le_bytes());
+    let mut too_many = Vec::new();
+    too_many.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    too_many.extend_from_slice(&4_u32.to_le_bytes());
+    for (salt, body) in [(4, club), (5, too_many), (6, vec![1, 2, 3])] {
+        send_packet(&mut stream, key, salt, 0x0064, &body).await;
+        assert_eq!(receive_packet(&mut stream, key).await, (0x00c5, vec![0xff]));
+    }
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+
+    // Delete the rental part: 0x0190 success, then a refusal once it is gone.
+    let rental_body = rental_id.to_le_bytes().to_vec();
+    send_packet(&mut stream, key, 7, 0x00e7, &rental_body).await;
+    let mut deleted = vec![0_u8];
+    deleted.extend_from_slice(&0x0800_0001_u32.to_le_bytes());
+    deleted.extend_from_slice(&rental_id.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0190, deleted));
+    assert_eq!(inventory_row_quantity(&pool, rental).await, None);
+    send_packet(&mut stream, key, 8, 0x00e7, &rental_body).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0190, vec![1]));
+
+    // Extend, buff and refill are refused with their reference responses and change nothing.
+    send_packet(&mut stream, key, 9, 0x00e6, &stack_id.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x018f, vec![1]));
+    send_packet(&mut stream, key, 10, 0x00d8, &0x1a00_0001_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0181, 0x0550_0404_u32.to_le_bytes().to_vec())
+    );
+    let mut refill = Vec::new();
+    refill.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    refill.extend_from_slice(&0x1400_0000_u32.to_le_bytes());
+    send_packet(&mut stream, key, 11, 0x00ec, &refill).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0197, vec![0; 11])
+    );
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(3));
+
+    // Discard the rest: the row is gone and the connection is still serving requests.
+    let mut discard_rest = Vec::new();
+    discard_rest.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    discard_rest.extend_from_slice(&3_u32.to_le_bytes());
+    send_packet(&mut stream, key, 12, 0x0064, &discard_rest).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00c5);
+    assert_eq!(inventory_row_quantity(&pool, stack).await, None);
+    send_packet(&mut stream, key, 13, 0x00d8, &0x1a00_0001_u32.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0181);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

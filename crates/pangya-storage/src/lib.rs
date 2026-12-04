@@ -1872,6 +1872,26 @@ impl AccountRepository for PgRepository {
 }
 
 impl PgRepository {
+    /// Unequips every worn part whose rental has expired, as SuperSS-Dev does at login
+    /// (`Game Server/SESSION/player_manager.cpp:488-520`). The rows stay owned so the client can
+    /// renew (`0x00E6`) or delete (`0x00E7`) them.
+    async fn release_expired_parts_inner(
+        &self,
+        account_id: AccountId,
+    ) -> Result<u64, RepositoryError> {
+        let released = sqlx::query!(
+            "DELETE FROM character_part_slots s USING inventory_items i \
+             WHERE s.account_id = $1 AND i.account_id = s.account_id \
+               AND i.id = s.inventory_item_id AND i.expires_at IS NOT NULL \
+               AND i.expires_at <= now()",
+            account_id.get()
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(repository_db_error)?;
+        Ok(released.rows_affected())
+    }
+
     async fn load_character_parts_inner(
         &self,
         account_id: AccountId,
@@ -2971,6 +2991,13 @@ impl PlayerRepository for PgRepository {
         character_id: CharacterId,
     ) -> RepositoryFuture<'_, Result<CharacterPartSlots, RepositoryError>> {
         Box::pin(self.observed(self.load_character_parts_inner(account_id, character_id)))
+    }
+
+    fn release_expired_parts(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<u64, RepositoryError>> {
+        Box::pin(self.observed(self.release_expired_parts_inner(account_id)))
     }
 
     fn update_retail_equipment(
