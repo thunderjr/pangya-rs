@@ -106,15 +106,16 @@ version = 13
 record_size = 380
 ```
 
-`Item.iff` maps to `kind = "consumable"`, `Part.iff` to `kind = "character_part"` and
+`Item.iff` maps to `kind = "consumable"`, `Part.iff` to `kind = "character_part"`,
 `Enchant.iff` to `kind = "enchant"`, `QuestItem.iff` to `kind = "quest_item"` and
 `QuestStuff.iff` to `kind = "quest_stuff"` (the daily quest lineup, issue #8; without them
 the lineup is empty). `character`, `club_set`, and `ball` are required; the rest
 are optional.
 
 `scripts/author-client-iff.py` (run by `scripts/publish-shop.sh` → `sync-client-shop.sh`)
-writes all seventeen of these tables, `Enchant.iff`, `QuestItem.iff` and `QuestStuff.iff` included, from the authored `pangya_gb.iff`, so
-a shop publish ships upgrade prices without a hand-edited manifest.
+writes all seventeen of these tables, the server-only `Enchant.iff`, `QuestItem.iff` and
+`QuestStuff.iff` included, from the authored `pangya_gb.iff`, so a shop publish ships upgrade
+prices and the daily quest tables without a hand-edited manifest.
 
 `Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17). Without it every
 upgrade is refused with SuperSS-Dev's "no enchant" status `0x05200504` — the client stays
