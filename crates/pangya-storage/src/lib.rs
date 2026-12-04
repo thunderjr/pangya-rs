@@ -51,6 +51,7 @@ use uuid::Uuid;
 
 mod admin;
 mod economy;
+mod quests;
 
 /// Embedded forward-only PostgreSQL migrations.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -2917,6 +2918,41 @@ impl PlayerRepository for PgRepository {
         server_day: i64,
     ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
         Box::pin(self.observed(self.login_bonus_claimed_inner(account_id, server_day)))
+    }
+
+    fn refresh_daily_quests(
+        &self,
+        account_id: AccountId,
+        server_day: i64,
+        candidate: Vec<u32>,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::DailyQuestRefresh, RepositoryError>> {
+        Box::pin(self.observed(self.refresh_daily_quests_inner(account_id, server_day, candidate)))
+    }
+
+    fn accept_daily_quests(
+        &self,
+        account_id: AccountId,
+        quest_ids: Vec<i64>,
+        objectives: BTreeMap<u32, Vec<pangya_domain::QuestObjective>>,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::PlayerQuest>, RepositoryError>> {
+        Box::pin(self.observed(self.accept_daily_quests_inner(account_id, quest_ids, objectives)))
+    }
+
+    fn dismiss_daily_quests(
+        &self,
+        account_id: AccountId,
+        quest_ids: Vec<i64>,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::PlayerQuest>, RepositoryError>> {
+        Box::pin(self.observed(self.dismiss_daily_quests_inner(account_id, quest_ids)))
+    }
+
+    fn submit_daily_quests(
+        &self,
+        account_id: AccountId,
+        quest_ids: Vec<i64>,
+        rewards: BTreeMap<u32, Vec<pangya_domain::QuestRewardGrant>>,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::QuestSubmitOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.submit_daily_quests_inner(account_id, quest_ids, rewards)))
     }
 
     fn claim_login_bonus(
