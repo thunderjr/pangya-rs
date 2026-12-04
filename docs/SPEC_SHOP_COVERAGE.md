@@ -158,6 +158,23 @@ texture tree: **7,127 of 7,918** records in the original six tables, 4,378 disti
 gap is rows with an empty icon field and rows naming a texture absent from the extraction. The
 console draws a family glyph instead. The eight widened families have not been measured.
 
+### SHOP-008 — the shop's session packets 🔬
+
+Issue #4. What the server answers while a player is in the shop, each layout cited at its type in
+`crates/pangya-protocol/src/us852_room.rs` / `social.rs`:
+
+| Client | Server | Behaviour |
+|---|---|---|
+| `0x0140` shop entry | `0x020e`, 8 zero bytes | The complete state SuperSS, pangbox and K4T all send. |
+| `0x003d` cookie balance | `0x0096` | The stored `profiles.points`, read per request (SuperSS `requestCookie`). |
+| `0x0098` rare shop open | `0x010b` `50, 0, 0` | pangbox's reply that avoids "No Draws Left". K4T/PacketDoc show `-1, -1, 0` and SuperSS reads a status + `i64` limit; the references disagree. Papel play itself is not implemented. |
+| `0x001d` purchase | `0x00c8`, `0x0096`, `0x00aa`, `0x0068` | SuperSS order. `0x00aa` names the durable inventory row so the client files the item without a relog. No `0x00ec`: every reference reserves it for personal-shop and locker transfers. |
+| `0x0007` gift recipient | `0x00a1` | Found by login name (K4T), K4T's 274-byte body; otherwise the single byte `2`. |
+| `0x001f` gift | `0x006a` status `8` | Every reference delivers gifts by mailbox, which does not exist yet (#7). Refused with SuperSS's mailbox-delivery status before any balance moves. |
+
+Exit criteria: a real US client run that opens the shop and the rare shop, buys one item and sees
+it in My Room without relogging, and gets a clean refusal from the gift dialog.
+
 ## Verification
 
 1. `python3 -m unittest discover -s scripts/tests` — the authoring rules, including the

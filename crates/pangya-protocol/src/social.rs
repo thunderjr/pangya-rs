@@ -401,10 +401,24 @@ impl EncodePacket for MacroUpdate {
     }
 }
 /// Retail user-status request, client opcode `0x0007`.
+///
+/// The US client sends it from the gift dialog to check the recipient (K4T
+/// `PLAYER_CHECK_USER_FOR_GIFT`, `K4T--Py_Source_US/Src/Py_Game/Py_Game/Client/GPlayer.cs:350-353`).
+/// The leading byte is `1` for a friend-list pick and `0` for a typed name; K4T accepts both and
+/// answers "not found" for any other value (`Functions/MailBoxCoreSystem.cs:311-361`), and SuperSS
+/// only logs a non-zero value (`Game Server/PACKET/packet_func_sv.cpp:222-227`). Neither treats it
+/// as malformed, so neither does this decoder.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserStatusRequest {
     pub unknown: u8,
     pub username: Vec<u8>,
+}
+impl UserStatusRequest {
+    /// Whether the discriminator is one K4T resolves (`0` typed name, `1` friend pick).
+    #[must_use]
+    pub const fn is_lookup(&self) -> bool {
+        matches!(self.unknown, 0 | 1)
+    }
 }
 impl DecodePacket for UserStatusRequest {
     const OPCODE: u16 = 0x0007;
@@ -416,16 +430,55 @@ impl DecodePacket for UserStatusRequest {
         let unknown = reader.u8()?;
         let username = pstring(reader, MAX_NAME, "username")?;
         end(reader)?;
-        if unknown != 1 {
-            return Err(reader.invalid("user status discriminator"));
-        }
         Ok(Self { unknown, username })
     }
 }
 
-/// Retail user-status refusal/empty response, server opcode `0x00A1`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UserStatusResponse;
+/// Width of the login-name field in a found `0x00A1` reply.
+pub const USER_STATUS_USERNAME_BYTES: usize = 22;
+/// Width of the nickname field in a found `0x00A1` reply.
+pub const USER_STATUS_NICKNAME_BYTES: usize = 22;
+/// Width of the `<login>@NT` field in a found `0x00A1` reply.
+pub const USER_STATUS_NT_ID_BYTES: usize = 19;
+
+/// Retail user-status response, server opcode `0x00A1`.
+///
+/// # Provenance
+///
+/// `NotFound` is the single byte `2` (K4T `MailBoxCoreSystem.cs:313-361`; PacketDoc
+/// `pangbox--packetdoc/src/packets/gameservice/server/00a1.ksy:17-20`). `Found` is K4T
+/// `PacketCreator.ShowUserGift` (`K4T--Py_Source_US/Src/Py_Game/Py_Game/GameTools/PacketCreator.cs:48-62`):
+/// `u8 0`, `i32` uid, login name (22), nickname (22), 93 zero bytes, `<login>@NT` (19),
+/// 109 zero bytes, `i32` uid. SuperSS sends the same `u8 0` + uid prefix followed by its JP
+/// `MemberInfo` (`Game Server/PACKET/packet_func_sv.cpp:296-304`); the US layout is K4T's.
+/// Strings are NUL padded and truncated to leave a terminator, which K4T's `WriteStr` does not
+/// guard (`PangyaAPI/PangyaPacket/ClientPacket.cs:269-284`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UserStatusResponse {
+    /// No such user.
+    NotFound,
+    /// The user exists and may receive a gift.
+    Found {
+        /// Recipient account id.
+        user_id: u32,
+        /// Login name.
+        username: Vec<u8>,
+        /// Nickname.
+        nickname: Vec<u8>,
+    },
+}
+fn fixed_truncated(
+    writer: &mut PacketWriter,
+    value: &[u8],
+    width: usize,
+) -> Result<(), PacketEncodeError> {
+    let end = value
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(value.len())
+        .min(width.saturating_sub(1));
+    writer.fixed_nul(&value[..end], width)
+}
 impl EncodePacket for UserStatusResponse {
     const OPCODE: u16 = 0x00a1;
     fn encode(
@@ -434,7 +487,25 @@ impl EncodePacket for UserStatusResponse {
         profile: &CompatibilityProfile,
     ) -> Result<(), PacketEncodeError> {
         profile_encode(profile)?;
-        writer.u8(2);
+        match self {
+            Self::NotFound => writer.u8(2),
+            Self::Found {
+                user_id,
+                username,
+                nickname,
+            } => {
+                writer.u8(0);
+                writer.u32_le(*user_id);
+                fixed_truncated(writer, username, USER_STATUS_USERNAME_BYTES)?;
+                fixed_truncated(writer, nickname, USER_STATUS_NICKNAME_BYTES)?;
+                writer.bytes(&[0; 93]);
+                let mut nt_id = username.clone();
+                nt_id.extend_from_slice(b"@NT");
+                fixed_truncated(writer, &nt_id, USER_STATUS_NT_ID_BYTES)?;
+                writer.bytes(&[0; 109]);
+                writer.u32_le(*user_id);
+            }
+        }
         Ok(())
     }
 }
