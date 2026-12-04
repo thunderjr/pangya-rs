@@ -91,7 +91,7 @@ merely accepted, because that is the decision that matters when scoping work.
 | `0x003c` | offline note send (costs 10 Pang) | PD:152; PY (`PLAYER_REQUEST_CHAT_OFFLINE`) | `0x0095` money update | Balance never moves; client may resend |
 | `0x0029` + `0x00ba` | room invite (sent as a pair) | PD:147,175; PY:—; `client/00ba.ksy` doc | `0x0083` to invitee, `0x012f`/`0x0130` to inviter | Invite silently vanishes |
 | `0x0038` | change nickname in-game | PY:550 only | unknown | **unknown** — no layout in any permissive source |
-| `0x0007` | user status / gift eligibility | PD:125; `UserStatusRequest` | `0x00a1` body `0x02` | Implemented: validates discriminator `1` + username and answers the mandatory one-byte response. |
+| `0x0007` | user status / gift eligibility | PD:125; `UserStatusRequest` | `0x00a1` | Implemented (#4): resolves the login name against active accounts and answers K4T's found body, or `0x02`. See `SPEC_SHOP_COVERAGE.md` SHOP-008. |
 | `0x00c1` | **accepted-silent today**; PY calls it `PLAYER_REQUEST_WEB_COOKIES`, PB calls it my-room-related (conn.go:687) | PD:— ; PY:— ; AP:84 | unknown | Two references disagree on meaning. Currently harmless because the client reaches the lobby, but the cash-shop path is untested |
 
 `0x0003` is the highest-value single row in this document: it is one packet in,

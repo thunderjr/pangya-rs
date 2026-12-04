@@ -77,16 +77,18 @@ use pangya_protocol::{
     PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest,
     RetailCaddie, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter,
-    RetailClientException, RetailDailyQuestDelta, RetailDailyQuestRequest, RetailDailyQuestState,
-    RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot,
-    RetailEquipmentUpdate, RetailEquipmentUpdated, RetailFinishHole, RetailFirstShotReady,
-    RetailGameAuth, RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind,
-    RetailInventoryClass, RetailInventoryItem, RetailLoadProgress, RetailLobbyEquipmentUpdate,
-    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
-    RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
-    RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
-    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
+    RetailClientException, RetailCookieBalanceRequest, RetailDailyQuestDelta,
+    RetailDailyQuestRequest, RetailDailyQuestState, RetailEquipment, RetailEquipmentAnnounce,
+    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
+    RetailFinishHole, RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest,
+    RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression, RetailHoleWeather,
+    RetailHoleWind, RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign,
+    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant,
+    RetailLoginBonusRequest, RetailLoginBonusStatus, RetailMascotMessageResult,
+    RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo,
+    RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
     RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
     RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
     RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
@@ -94,20 +96,20 @@ use pangya_protocol::{
     RetailPlayerData, RetailPlayerHistoryEntries, RetailPlayerHistoryRequest, RetailPlayerIdentity,
     RetailPlayerInfo, RetailPlayerStartHole, RetailPlayerStatistics, RetailPlayerStatisticsReport,
     RetailPointBalance, RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailPracticeStart,
-    RetailPurchaseItem, RetailPurchaseRequest, RetailPurchaseResponse, RetailRateTable,
-    RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
-    RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest,
-    RetailRoomInformationResponse, RetailRoomInformationUser, RetailRoomInvite,
-    RetailRoomInviteInfo, RetailRoomInviteInfoResponse, RetailRoomInviteNotification,
-    RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick,
-    RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange,
-    RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus, RetailRoomType,
-    RetailSelectChannel, RetailServerEntry, RetailServerList, RetailServerListRequest,
-    RetailServerTime, RetailServerTimeRequest, RetailShopJoin, RetailShopJoined,
-    RetailShotCommitRelay, RetailShotSync, RetailStanding, RetailSubServerConnect,
-    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd,
-    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
-    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RetailPurchaseItem, RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen,
+    RetailRareShopOpened, RetailRateTable, RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus,
+    RetailRoomCreate, RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket,
+    RetailRoomInformationRequest, RetailRoomInformationResponse, RetailRoomInformationUser,
+    RetailRoomInvite, RetailRoomInviteInfo, RetailRoomInviteInfoResponse,
+    RetailRoomInviteNotification, RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult,
+    RetailRoomKick, RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync,
+    RetailRoomSettingChange, RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus,
+    RetailRoomType, RetailSelectChannel, RetailServerEntry, RetailServerList,
+    RetailServerListRequest, RetailServerTime, RetailServerTimeRequest, RetailShopJoin,
+    RetailShopJoined, RetailShotCommitRelay, RetailShotSync, RetailSlotAssignItem, RetailStanding,
+    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
+    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
+    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
     RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
     RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
     RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
@@ -1794,6 +1796,7 @@ where
         let mut lounge_actions = LocalRateWindow::new(self.config.limits.rate_window);
         let mut lounge_enters = LocalRateWindow::new(self.config.limits.rate_window);
         let mut user_info_requests = LocalRateWindow::new(self.config.limits.rate_window);
+        let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
         let mut macro_updates = LocalRateWindow::new(self.config.limits.rate_window);
 
@@ -2395,8 +2398,25 @@ where
                                 if !lounge_enters.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
                                 self.send(&mut framed, &LoungeEnterResponse { connection_id: request.connection_id }).await?;
                             } else if self.config.retail_bootstrap && frame.opcode == <UserStatusRequest as DecodePacket>::OPCODE {
-                                let _request = decode_packet_payload::<UserStatusRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
-                                self.send(&mut framed, &UserStatusResponse).await?;
+                                let request = decode_packet_payload::<UserStatusRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                if identity.is_none() { break Err(GameRuntimeError::Protocol); }
+                                if !gift_recipient_checks.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
+                                let response = self.gift_recipient_status(&request).await?;
+                                self.send(&mut framed, &response).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == RetailGiftPurchaseRequest::OPCODE {
+                                let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
+                                self.refuse_retail_gift(&mut framed, established.account_id, &frame.payload).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == RetailCookieBalanceRequest::OPCODE {
+                                decode_packet_payload::<RetailCookieBalanceRequest>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
+                                // SuperSS re-reads the stored balance on every request rather than
+                                // trusting a session copy (`Game Server/GAME/channel.cpp:11578-11588`).
+                                let (_, points) = self.retail_balances(established.account_id).await?;
+                                self.send(&mut framed, &RetailPointBalance { points }).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == RetailRareShopOpen::OPCODE {
+                                decode_packet_payload::<RetailRareShopOpen>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                if identity.is_none() { break Err(GameRuntimeError::Protocol); }
+                                self.send(&mut framed, &RetailRareShopOpened::PANGBOX).await?;
                             } else if self.config.retail_bootstrap && frame.opcode == <NoteSend as DecodePacket>::OPCODE {
                                 let request = decode_packet_payload::<NoteSend>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if request.subtype != 0x0111 {
@@ -7225,8 +7245,14 @@ where
     /// Handles one retail lobby/room command.
     ///
     /// Serves the lobby-side services a real client opens from its menu bar: the shop and the
-    /// player's own room. Neither has durable content here yet, so both answer with the empty
-    /// forms upstream sends rather than inventing furniture or stock.
+    /// player's own room.
+    ///
+    /// Shop entry (`0x0140`) is answered with `0x020e` and eight zero bytes, which is the complete
+    /// state every reference sends: SuperSS (`Game Server/PACKET/packet_func_sv.cpp:3324-3338`,
+    /// two `u32` zeros, the second possibly a shop-blocked flag), pangbox
+    /// (`game/server/conn.go:818-819`) and K4T (`GameTools/PacketCreator.cs:103-106`). The shop's
+    /// stock is the client's own IFF tables; balances, rare-shop state and inventory deltas are
+    /// carried by `0x003d`, `0x0098` and the purchase path.
     async fn handle_retail_lobby_service(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -8131,6 +8157,7 @@ where
 
         let mut spent = 0_u64;
         let mut pang_balance = None;
+        let mut granted = Vec::with_capacity(request.items.len());
         for (line_index, item) in request.items.iter().enumerate() {
             if item.quantity == 0 || item.quantity > economy.max_purchase_quantity {
                 tracing::debug!(
@@ -8206,6 +8233,12 @@ where
                             .saturating_mul(u64::from(committed_quantity)),
                     );
                     pang_balance = Some(result.pang_balance);
+                    granted.push(RetailSlotAssignItem {
+                        item_type_id: result.item_type_id.get(),
+                        inventory_slot: u32::try_from(result.inventory_id.get())
+                            .map_err(|_| GameRuntimeError::Snapshot)?,
+                        quantity_after: u16::try_from(result.quantity_after).unwrap_or(u16::MAX),
+                    });
                 }
                 Ok(Err(error)) => {
                     tracing::debug!(stage = "economy", %error, "retail purchase refused");
@@ -8230,12 +8263,95 @@ where
         .await?;
         self.send(framed, &RetailPointBalance { points: balances.1 })
             .await?;
+        // SuperSS sends the slot assignment after the balances and before the purchase result
+        // (`Game Server/GAME/channel.cpp:6230-6260`), so the client files the new rows into its
+        // inventory without a relog. Shop purchases emit no `0x00ec`: every reference reserves it
+        // for personal-shop and locker transfers (`pangbox--packetdoc/.../server/00ec.ksy:12-20`).
+        self.send(
+            framed,
+            &RetailInventorySlotAssign {
+                items: granted,
+                pang,
+                cookie: balances.1,
+            },
+        )
+        .await?;
         self.send(
             framed,
             &RetailPurchaseResponse {
                 status: 0,
                 pang,
                 points: balances.1,
+            },
+        )
+        .await
+    }
+
+    /// Answers the gift dialog's recipient check (`0x0007`) from durable accounts.
+    async fn gift_recipient_status(
+        &self,
+        request: &UserStatusRequest,
+    ) -> Result<UserStatusResponse, GameRuntimeError> {
+        if !request.is_lookup() {
+            return Ok(UserStatusResponse::NotFound);
+        }
+        let Ok(username) = std::str::from_utf8(&request.username) else {
+            return Ok(UserStatusResponse::NotFound);
+        };
+        let recipient = self
+            .repository
+            .find_gift_recipient(username.to_owned())
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        Ok(match recipient {
+            Some(recipient) => UserStatusResponse::Found {
+                user_id: u32::try_from(recipient.account_id.get())
+                    .map_err(|_| GameRuntimeError::Snapshot)?,
+                username: recipient.username.into_bytes(),
+                nickname: recipient.nickname.into_bytes(),
+            },
+            None => UserStatusResponse::NotFound,
+        })
+    }
+
+    /// Refuses a shop gift (`0x001f`) without charging the buyer.
+    ///
+    /// Every reference delivers a gift through the recipient's mailbox: SuperSS commits it with
+    /// `MailBoxManager::sendMessageWithItem` (`Game Server/GAME/channel.cpp:6559`), and K4T's mail
+    /// system owns the recipient check. This server has no mailbox yet (thunderjr/pangya-rs#7), so
+    /// the gift is refused with the status SuperSS sends when mailbox delivery fails, before any
+    /// balance moves (SuperSS refunds at that point; here nothing was taken).
+    async fn refuse_retail_gift(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        // The body layout is SuperSS's alone (PacketDoc has only a stub), so a body this server
+        // cannot parse is still answered with the same side-effect-free refusal instead of
+        // dropping a real client's session over a gift it would not have delivered anyway.
+        match decode_packet_payload::<RetailGiftPurchaseRequest>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) {
+            Ok(request) => tracing::debug!(
+                recipient_uid = request.recipient_uid,
+                lines = request.items.len(),
+                "retail gift refused: no mailbox delivery"
+            ),
+            Err(_) => tracing::debug!(
+                bytes = payload.len(),
+                "retail gift refused: undecoded body, no mailbox delivery"
+            ),
+        }
+        let (pang, cookie) = self.retail_balances(account_id).await?;
+        self.send(
+            framed,
+            &RetailGiftPurchaseResponse {
+                status: RetailGiftPurchaseResponse::MAIL_DELIVERY_FAILED,
+                pang,
+                cookie,
             },
         )
         .await
