@@ -35,6 +35,8 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("QuestItem.iff", "quest_item"),
     ("QuestStuff.iff", "quest_stuff"),
     ("Achievement.iff", "achievement"),
+    ("CadieMagicBox.iff", "caddie_magic_box"),
+    ("CadieMagicBoxRandom.iff", "caddie_magic_box_random"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -145,5 +147,14 @@ fn the_shipped_client_tables_load() {
         1532
     );
     assert!(!catalog.daily_quests().is_empty());
+    // 1,248 Magic Box recipes numbered 1..=1248, and the random ones draw from their box.
+    let last = catalog.magic_box_recipe(1247).expect("last recipe");
+    assert_eq!(last.sequence, 1248);
+    assert_eq!(catalog.magic_box_recipe(1248), None);
+    let random = (0..1248)
+        .filter_map(|index| catalog.magic_box_recipe(index))
+        .find(|recipe| recipe.random_box != 0)
+        .expect("a random recipe");
+    assert!(!catalog.magic_box_draws(random.random_box).is_empty());
     fs::remove_dir_all(base).expect("cleanup");
 }

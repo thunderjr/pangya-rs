@@ -6568,3 +6568,154 @@ async fn caddie_employment_expires_unequips_and_renews(pool: PgPool) {
             .holiday_notice
     );
 }
+
+/// Issue #19: a Magic Box exchange consumes its ingredients and grants its item atomically and
+/// is ledgered; a short, foreign, mistyped, duplicated or equipped ingredient, a set item, or a
+/// unique item already owned is refused with nothing changed.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn magic_box_exchange_is_atomic_and_refuses_unchanged(pool: PgPool) {
+    use pangya_domain::{MagicBoxExchange, MagicBoxIngredient, MagicBoxOutcome};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("MagicBoxer", Some("MagicBoxer")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let row = |type_id: i64, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account_id.get())
+            .bind(type_id)
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let part = row(0x0800_0016, "mb.part", 1, "character_part").await;
+    let shards = row(0x1800_000e, "mb.shards", 5, "consumable").await;
+    let owned_part = row(0x0800_0099, "mb.owned", 1, "character_part").await;
+    let id = |value: i64| InventoryItemId::new(value).expect("id");
+    let definition = |type_id: u32, kind: ItemKind, stacking: ItemStacking| ItemDefinition {
+        type_id: ItemTypeId::new(type_id),
+        kind,
+        sale: ItemSale::NotSold,
+        stacking,
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    };
+    let new_part = definition(0x0800_0014, ItemKind::CharacterPart, ItemStacking::Unique);
+    let exchange = |ingredients: Vec<(i64, u32, u32)>, grant: ItemDefinition, quantity: u32| {
+        MagicBoxExchange {
+            recipe: 1,
+            exchanges: 1,
+            ingredients: ingredients
+                .into_iter()
+                .map(|(row, type_id, quantity)| MagicBoxIngredient {
+                    inventory_id: id(row),
+                    type_id,
+                    quantity,
+                })
+                .collect(),
+            grant,
+            grant_quantity: quantity,
+        }
+    };
+    let refusals = [
+        exchange(vec![(shards, 0x1800_000e, 6)], new_part, 1),
+        exchange(vec![(shards, 0x1800_000f, 1)], new_part, 1),
+        exchange(
+            vec![(shards, 0x1800_000e, 1), (shards, 0x1800_000e, 1)],
+            new_part,
+            1,
+        ),
+        exchange(vec![(999_999, 0x1800_000e, 1)], new_part, 1),
+        exchange(
+            vec![(shards, 0x1800_000e, 1)],
+            definition(0x0800_0099, ItemKind::CharacterPart, ItemStacking::Unique),
+            1,
+        ),
+        exchange(
+            vec![(shards, 0x1800_000e, 1)],
+            definition(0x2400_0001, ItemKind::SetItem, ItemStacking::Unique),
+            1,
+        ),
+    ];
+    for refused in refusals {
+        assert_eq!(
+            repository
+                .exchange_magic_box(account_id, refused)
+                .await
+                .expect("refusal"),
+            MagicBoxOutcome::Refused
+        );
+    }
+    let MagicBoxOutcome::Exchanged { removed, granted } = repository
+        .exchange_magic_box(
+            account_id,
+            exchange(
+                vec![(part, 0x0800_0016, 1), (shards, 0x1800_000e, 2)],
+                new_part,
+                1,
+            ),
+        )
+        .await
+        .expect("exchange")
+    else {
+        panic!("the exchange runs");
+    };
+    assert_eq!(
+        removed
+            .iter()
+            .map(|r| (r.before, r.after))
+            .collect::<Vec<_>>(),
+        vec![(1, 0), (5, 3)]
+    );
+    assert_eq!(
+        (granted.type_id, granted.before, granted.after),
+        (0x0800_0014, 0, 1)
+    );
+    let (parts, shards_left, ledger): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM inventory_items WHERE account_id = $1 AND id = $2), \
+                (SELECT quantity FROM inventory_items WHERE account_id = $1 AND id = $3), \
+                (SELECT count(*) FROM magic_box_exchanges WHERE account_id = $1)",
+    )
+    .bind(account_id.get())
+    .bind(part)
+    .bind(shards)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((parts, shards_left, ledger), (0, 3, 1));
+
+    // A stackable grant lands on the existing stack.
+    let MagicBoxOutcome::Exchanged { granted, .. } = repository
+        .exchange_magic_box(
+            account_id,
+            exchange(
+                vec![(owned_part, 0x0800_0099, 1)],
+                definition(
+                    0x1800_000e,
+                    ItemKind::Consumable,
+                    ItemStacking::Stackable { max_stack: 100 },
+                ),
+                4,
+            ),
+        )
+        .await
+        .expect("stack")
+    else {
+        panic!("the stack grows");
+    };
+    assert_eq!(
+        (granted.inventory_id.get(), granted.before, granted.after),
+        (shards, 3, 7)
+    );
+}

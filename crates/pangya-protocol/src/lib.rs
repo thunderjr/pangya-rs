@@ -146,7 +146,9 @@ pub use us852_bootstrap::{
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };
 pub use us852_caddie::{
-    RetailCaddieHolidayNotice, RetailCaddieHolidayPaid, RetailCaddieHolidayPay,
+    MAX_RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_FAILED, RetailCaddieHolidayNotice,
+    RetailCaddieHolidayPaid, RetailCaddieHolidayPay, RetailMagicBoxExchange,
+    RetailMagicBoxIngredient, RetailMagicBoxResult,
 };
 pub use us852_character::{
     RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES, RETAIL_MASTERY_CARD_FAILED,

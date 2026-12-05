@@ -11640,11 +11640,33 @@ fn caddie_catalog() -> Catalog {
     ] {
         manifest += &stat_client_table(&base, filename, kind, 16, &[record(type_id, 16)]);
     }
-    let mut consumable = record(0x1a00_0001, 208);
-    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
-        .copy_from_slice(&100_u32.to_le_bytes());
-    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
-    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    let consumables = [0x1a00_0001_u32, 0x1a00_0002].map(|type_id| {
+        let mut consumable = record(type_id, 208);
+        consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        consumable
+    });
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
+    // Magic Box recipe 1: two 0x1a000001 make one 0x1a000002, at the real 140-byte width.
+    let mut recipe = vec![0_u8; pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES];
+    for (offset, value) in [
+        (0, 1_u32),
+        (4, 1),
+        (24, 0x1a00_0002),
+        (28, 1),
+        (32, 0x1a00_0001),
+        (48, 2),
+    ] {
+        recipe[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "magic_box.bin",
+        "caddie_magic_box",
+        pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES,
+        &[recipe],
+    );
     let mut pippin = record(0x1c00_0010, pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES);
     let at = pangya_data::CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET;
     pippin[at..at + 4].copy_from_slice(&30_000_u32.to_le_bytes());
@@ -11664,7 +11686,7 @@ fn caddie_catalog() -> Catalog {
 
 /// Issue #19 over the real encrypted transport: the roster carries an owned monthly caddie whose
 /// month ran out, the fee is refused without the pang and paid with it, the notice flag is saved
-/// silently, and nothing closes the session.
+/// silently, a Magic Box recipe runs and refuses, and nothing closes the session.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
     let account = create_account(&pool, "RetailCaddie", 0, 0x1000_0000).await;
@@ -11790,6 +11812,80 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
     .await
     .expect("notice");
     assert!(notice);
+
+    // Cadie's Magic Box: two 0x1a000001 become one 0x1a000002, item deltas then 0x022F; an
+    // unknown recipe or a short stack is 0x022F with the reference's error code alone.
+    let stack: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207617, 'e2e.magic.stack', 3, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("stack");
+    let stack_id = u32::try_from(stack).expect("stack id");
+    let magic = |recipe: u16| {
+        let mut body = recipe.to_le_bytes().to_vec();
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        body.push(1);
+        body.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+        body.extend_from_slice(&stack_id.to_le_bytes());
+        body
+    };
+    let failed = 5_200_450_u32.to_le_bytes().to_vec();
+    send_packet(&mut stream, key, 9, 0x0158, &magic(5)).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022f, failed.clone())
+    );
+    send_packet(&mut stream, key, 10, 0x0158, &magic(0)).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(le_u32_at(&update, 4), 2, "the ingredient and the grant");
+    assert_eq!(
+        (
+            le_u32_at(&update, 9),
+            le_u32_at(&update, 21),
+            le_u32_at(&update, 25)
+        ),
+        (0x1a00_0001, 3, 1)
+    );
+    assert_eq!(
+        (
+            le_u32_at(&update, 59),
+            le_u32_at(&update, 71),
+            le_u32_at(&update, 75)
+        ),
+        (0x1a00_0002, 0, 1)
+    );
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x022f);
+    assert_eq!(
+        (
+            le_u32_at(&result, 0),
+            le_u32_at(&result, 4),
+            le_u32_at(&result, 8)
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (
+            le_u32_at(&result, 12),
+            le_u32_at(&result, 20),
+            le_u32_at(&result, 24)
+        ),
+        (0x1a00_0002, 1, 1)
+    );
+    // One left: the next exchange is short and changes nothing.
+    send_packet(&mut stream, key, 11, 0x0158, &magic(0)).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x022f, failed));
+    let left: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(stack)
+        .fetch_one(&pool)
+        .await
+        .expect("left");
+    assert_eq!(left, 1);
 
     drop(stream);
     shutdown.cancel();

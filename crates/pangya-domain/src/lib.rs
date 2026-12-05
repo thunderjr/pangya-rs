@@ -4997,6 +4997,60 @@ pub enum CaddieFeeOutcome {
     Refused,
 }
 
+/// One ingredient a Magic Box exchange consumes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MagicBoxIngredient {
+    /// The owned row the client named.
+    pub inventory_id: InventoryItemId,
+    /// The catalog id the recipe requires there.
+    pub type_id: u32,
+    /// Quantity consumed: the recipe's per-exchange quantity times the exchanges.
+    pub quantity: u32,
+}
+
+/// A validated Cadie's Magic Box exchange: what to consume and what to grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MagicBoxExchange {
+    /// One-based recipe number.
+    pub recipe: u32,
+    /// Exchanges the player asked for.
+    pub exchanges: u32,
+    /// Ingredients, at most four, each a distinct row.
+    pub ingredients: Vec<MagicBoxIngredient>,
+    /// The item granted.
+    pub grant: ItemDefinition,
+    /// Quantity granted.
+    pub grant_quantity: u32,
+}
+
+/// One inventory row's quantity before and after a change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InventoryQuantityChange {
+    /// Row.
+    pub inventory_id: InventoryItemId,
+    /// Catalog id.
+    pub type_id: u32,
+    /// Quantity before; zero for a new row.
+    pub before: u32,
+    /// Quantity after; zero for a removed row.
+    pub after: u32,
+}
+
+/// Result of a Magic Box exchange.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MagicBoxOutcome {
+    /// Ingredients consumed and the item granted, atomically.
+    Exchanged {
+        /// The ingredient rows.
+        removed: Vec<InventoryQuantityChange>,
+        /// The granted row.
+        granted: InventoryQuantityChange,
+    },
+    /// An ingredient is missing, short, equipped or of the wrong kind, or the grant does not
+    /// fit; nothing changed.
+    Refused,
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -5066,6 +5120,16 @@ pub trait PlayerRepository: Send + Sync {
         _notice: bool,
     ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Consumes a Magic Box exchange's ingredients and grants its item in one transaction
+    /// (SuperSS-Dev `channel::requestCadieCauldronExchange`, `Game Server/GAME/channel.cpp:6960-7240`).
+    fn exchange_magic_box(
+        &self,
+        _account_id: AccountId,
+        _exchange: MagicBoxExchange,
+    ) -> RepositoryFuture<'_, Result<MagicBoxOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(MagicBoxOutcome::Refused)))
     }
 
     /// Records one encounter, retaining at most [`MAX_RECENT_PLAYERS`] newest distinct accounts.

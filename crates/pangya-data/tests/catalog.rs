@@ -646,3 +646,104 @@ fn pak_caddie_table_names_monthly_fees() {
     );
     fs::remove_dir_all(base).expect("cleanup");
 }
+
+/// Cadie's Magic Box tables are rows without type ids, read at their real widths (140 and 16).
+#[test]
+fn magic_box_tables_read_recipes_by_index_and_draws_by_box() {
+    let base = std::env::temp_dir().join(format!("pangya-catalog-magic-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &client_table(&base, filename, kind, 16, &[client_record(type_id, 16)]);
+    }
+    let words = |values: &[(usize, u32)], size: usize| {
+        let mut row = vec![0_u8; size];
+        for &(offset, value) in values {
+            row[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        row
+    };
+    let width = pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES;
+    // Shaped like the PAK's first row: two 0x18 items and two parts make one part.
+    let fixed = words(
+        &[
+            (0, 1),
+            (4, 1),
+            (24, 0x4000_0014),
+            (28, 1),
+            (32, 0x4000_0016),
+            (36, 0x1800_000e),
+            (48, 1),
+            (52, 2),
+        ],
+        width,
+    );
+    let mut dated = words(
+        &[(0, 2), (4, 1), (24, 0x1a00_00c2), (28, 1), (64, 0)],
+        width,
+    );
+    // 2014-08-21 08:00 to 2016-06-07 23:59 as SYSTEMTIMEs.
+    for (offset, fields) in [
+        (108, [2014_u16, 8, 0, 21, 8, 0, 0, 0]),
+        (124, [2016, 6, 0, 7, 23, 59, 0, 0]),
+    ] {
+        for (index, field) in fields.into_iter().enumerate() {
+            dated[offset + 2 * index..offset + 2 * index + 2].copy_from_slice(&field.to_le_bytes());
+        }
+    }
+    let random = words(
+        &[(0, 3), (4, 1), (32, 0x1a00_00f0), (48, 5), (64, 2)],
+        width,
+    );
+    manifest += &client_table(
+        &base,
+        "magic_box.bin",
+        "caddie_magic_box",
+        width,
+        &[fixed, dated, random],
+    );
+    let draws = [
+        (2, 0x0800_0001, 1, 10),
+        (4, 0x0800_0002, 1, 99),
+        (2, 0x0800_0003, 2, 30),
+    ]
+    .map(|(id, type_id, quantity, rate)| {
+        words(&[(0, id), (4, type_id), (8, quantity), (12, rate)], 16)
+    });
+    manifest += &client_table(
+        &base,
+        "magic_box_random.bin",
+        "caddie_magic_box_random",
+        pangya_data::CLIENT_MAGIC_BOX_DRAW_RECORD_BYTES,
+        &draws,
+    );
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("magic box catalog");
+    let recipe = catalog.magic_box_recipe(0).expect("first recipe");
+    assert_eq!(recipe.sequence, 1);
+    assert_eq!(recipe.receive, (0x4000_0014, 1));
+    assert_eq!(
+        recipe.ingredients,
+        [(0x4000_0016, 1), (0x1800_000e, 2), (0, 0), (0, 0)]
+    );
+    assert!(
+        recipe.available_at(0),
+        "an undated recipe is always offered"
+    );
+    let dated = catalog.magic_box_recipe(1).expect("dated recipe");
+    assert_eq!(dated.available_from, Some(1_408_608_000));
+    assert!(!dated.available_at(1_800_000_000), "the window has closed");
+    assert!(dated.available_at(1_450_000_000));
+    assert_eq!(catalog.magic_box_recipe(2).expect("random").random_box, 2);
+    assert_eq!(catalog.magic_box_recipe(3), None);
+    assert_eq!(
+        catalog.magic_box_draws(2),
+        vec![(0x0800_0001, 1, 10), (0x0800_0003, 2, 30)]
+    );
+    fs::remove_dir_all(base).expect("cleanup");
+}
