@@ -5669,6 +5669,36 @@ pub enum ClubWorkshopToolOutcome {
     Refused,
 }
 
+/// One mastery slot unlock (client `0x0187`): the character's mastery rises by one and the
+/// step's items are handed in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CharacterMasteryExpansion {
+    /// Owner.
+    pub account_id: AccountId,
+    /// Exactly-once key.
+    pub operation_id: EconomyOperationId,
+    /// The character.
+    pub character_id: CharacterId,
+    /// The mastery it was validated at; anything else refuses.
+    pub expected_mastery: u32,
+    /// Item catalog ids and quantities the step consumes.
+    pub items: Vec<(u32, u32)>,
+}
+
+/// Result of a mastery slot unlock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CharacterMasteryOutcome {
+    /// Applied, or the stored result of the same operation.
+    Expanded {
+        /// The spent rows.
+        consumed: Vec<InventoryQuantityChange>,
+        /// The character's mastery afterwards.
+        mastery: u32,
+    },
+    /// Not the player's character, the mastery moved, or an item is missing or short.
+    Refused,
+}
+
 /// How a drawn workshop level-up ends (clients `0x0165` and `0x0166`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClubWorkshopSettle {
@@ -5853,6 +5883,15 @@ pub trait PlayerRepository: Send + Sync {
         _use: ClubWorkshopToolUse,
     ) -> RepositoryFuture<'_, Result<ClubWorkshopToolOutcome, RepositoryError>> {
         Box::pin(std::future::ready(Ok(ClubWorkshopToolOutcome::Refused)))
+    }
+
+    /// Unlocks a character's next mastery slot exactly once (SuperSS-Dev
+    /// `channel::requestCharacterMasteryExpand`, `Game Server/GAME/channel.cpp:7526-7697`).
+    fn expand_character_mastery(
+        &self,
+        _expansion: CharacterMasteryExpansion,
+    ) -> RepositoryFuture<'_, Result<CharacterMasteryOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(CharacterMasteryOutcome::Refused)))
     }
 
     /// Keeps or undoes a drawn workshop point (SuperSS-Dev `channel.cpp:10249-10443`).

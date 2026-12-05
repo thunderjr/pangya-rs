@@ -7506,3 +7506,69 @@ async fn club_workshop_tools_spend_once_and_apply(pool: PgPool) {
         Some(u64::try_from(pang).expect("pang") + 1_000)
     );
 }
+
+/// Issue #17: a mastery slot unlock raises the character's mastery and spends its items once;
+/// a replay returns the stored result, and one validated at a stale mastery is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn mastery_expansions_spend_once_from_the_validated_mastery(pool: PgPool) {
+    use pangya_domain::{CharacterId, CharacterMasteryExpansion, CharacterMasteryOutcome};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("MasterySmith", Some("MasterySmith")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let character: i64 =
+        sqlx::query_scalar("SELECT selected_character_id FROM profiles WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("character");
+    sqlx::query(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436208294, 'mastery.items', 3, 'consumable')",
+    )
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("items");
+    let expansion = |expected_mastery| CharacterMasteryExpansion {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        character_id: CharacterId::new(character).expect("id"),
+        expected_mastery,
+        items: vec![(0x1a00_02a6, 2)],
+    };
+    let first = expansion(0);
+    let outcome = repository
+        .expand_character_mastery(first.clone())
+        .await
+        .expect("expand");
+    let CharacterMasteryOutcome::Expanded { consumed, mastery } = &outcome else {
+        panic!("refused: {outcome:?}");
+    };
+    assert_eq!((consumed[0].before, consumed[0].after, *mastery), (3, 1, 1));
+    assert_eq!(
+        repository
+            .expand_character_mastery(first)
+            .await
+            .expect("replay"),
+        outcome
+    );
+    assert_eq!(
+        repository
+            .expand_character_mastery(expansion(0))
+            .await
+            .expect("stale"),
+        CharacterMasteryOutcome::Refused
+    );
+    assert_eq!(
+        repository
+            .expand_character_mastery(expansion(1))
+            .await
+            .expect("short"),
+        CharacterMasteryOutcome::Refused,
+        "one item left of two"
+    );
+}

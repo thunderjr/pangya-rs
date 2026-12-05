@@ -168,7 +168,7 @@ pub use us852_card::{
 };
 pub use us852_character::{
     RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES, RETAIL_MASTERY_CARD_FAILED,
-    RETAIL_MASTERY_EXPAND_NO_TABLE, RetailCharacterMasteryCardApply,
+    RETAIL_MASTERY_EXPAND_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE, RetailCharacterMasteryCardApply,
     RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
     RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
     RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,

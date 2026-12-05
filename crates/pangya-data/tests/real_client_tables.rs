@@ -44,6 +44,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("ClubSetWorkShopLevelUpProb.iff", "club_workshop_level_prob"),
     ("ClubSetWorkShopRankUpExp.iff", "club_workshop_rank_exp"),
     ("CutinInfomation.iff", "cut_in_information"),
+    ("CharacterMastery.iff", "character_mastery"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -224,6 +225,16 @@ fn the_shipped_client_tables_load() {
         .find(|recipe| recipe.random_box != 0)
         .expect("a random recipe");
     assert!(!catalog.magic_box_draws(random.random_box).is_empty());
+    // Nuri's mastery: ten steps, the first needing two of item 0x1A0002A6, the second one more
+    // a QuestStuff objective, the third level 11.
+    let mastery = catalog.character_mastery(0x0400_0000);
+    assert_eq!(mastery.len(), 10);
+    assert_eq!(
+        (mastery[0].seq, mastery[0].conditions[0]),
+        (1, (0x1a00_02a6, 2))
+    );
+    assert_eq!(mastery[1].conditions[1], (0x7480_0330, 1));
+    assert_eq!((mastery[2].seq, mastery[2].level), (3, 11));
     // Power Cut In (N): Nuri's power-shot cut-in, three layers, six frames.
     let cut_in = catalog.cut_in(0x3940_0000).expect("Power Cut In (N)");
     assert_eq!(

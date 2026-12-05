@@ -108,7 +108,7 @@ async fn write_workshop_point(
 
 /// Spends `wanted` units of the fullest stack of `type_id` among items and cards, deleting the
 /// row at zero; `None` when no row holds that many.
-async fn spend_units(
+pub(crate) async fn spend_units(
     transaction: &mut Transaction<'_, Postgres>,
     account: i64,
     type_id: u32,
@@ -152,7 +152,7 @@ async fn spend_units(
     Ok(Some((item, before, after)))
 }
 
-fn quantity_change(
+pub(crate) fn quantity_change(
     item: i64,
     type_id: i64,
     before: i64,

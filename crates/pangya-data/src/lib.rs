@@ -355,6 +355,24 @@ impl ClubSetDefinition {
     }
 }
 
+/// Record width of `CharacterMastery.iff`: `active, typeid, seq, stats, level, condition[5],
+/// quantity[5]` (SuperSS-Dev `IFF::CharacterMastery`, `Projeto IOCP/TYPE/data_iff.h:733-745`).
+pub const CLIENT_CHARACTER_MASTERY_RECORD_BYTES: usize = 60;
+
+/// One step of a character's mastery: the slot `seq` unlocks once the player is at `level`
+/// and hands in what `conditions` asks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CharacterMasteryStep {
+    /// The mastery the step reaches, from 1.
+    pub seq: u32,
+    /// Stat points the step grants.
+    pub stats: u32,
+    /// Player level it needs.
+    pub level: u32,
+    /// Item or `QuestStuff.iff` ids and quantities; zero ids are unused.
+    pub conditions: [(u32, u32); 5],
+}
+
 /// Record width of `CutinInfomation.iff`: `active, typeid, rare_typeid, rarity, condition,
 /// sector, character, img[4] { sprite[40], kind:u32 }, duration` (SuperSS-Dev
 /// `IFF::CutinInfomation`, `Projeto IOCP/TYPE/data_iff.h:850-877`).
@@ -510,6 +528,9 @@ pub enum CatalogKind {
     /// Cut-in animations (`CutinInfomation.iff`). Its type ids are the cut-in skins' own, so the
     /// table is kept by position rather than in the type-id space `Skin.iff` already owns.
     CutInInformation,
+    /// Character mastery slot steps (`CharacterMastery.iff`): several rows per character, so
+    /// kept by position.
+    CharacterMastery,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1153,6 +1174,31 @@ impl Catalog {
         })
     }
 
+    /// A character's mastery steps in table order (SuperSS-Dev `iff::findCharacterMastery`,
+    /// `Projeto IOCP/UTIL/iff.cpp:1068-1070`).
+    #[must_use]
+    pub fn character_mastery(&self, character_type_id: u32) -> Vec<CharacterMasteryStep> {
+        self.positional_rows(
+            CatalogKind::CharacterMastery,
+            CLIENT_CHARACTER_MASTERY_RECORD_BYTES,
+        )
+        .filter(|row| le_u32(row, 4).ok() == Some(character_type_id))
+        .filter_map(|row| {
+            let word = |at: usize| le_u32(row, at).ok();
+            let mut conditions = [(0, 0); 5];
+            for (index, condition) in conditions.iter_mut().enumerate() {
+                *condition = (word(20 + 4 * index)?, word(40 + 4 * index)?);
+            }
+            Some(CharacterMasteryStep {
+                seq: word(8)?,
+                stats: word(12)?,
+                level: word(16)?,
+                conditions,
+            })
+        })
+        .collect()
+    }
+
     /// The cut-in whose catalog id is `type_id`.
     #[must_use]
     pub fn cut_in(&self, type_id: u32) -> Option<CutInDefinition> {
@@ -1747,7 +1793,8 @@ fn client_definition(
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
-        | CatalogKind::CutInInformation => return Ok(None),
+        | CatalogKind::CutInInformation
+        | CatalogKind::CharacterMastery => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1860,6 +1907,7 @@ impl CatalogKind {
                 | Self::ClubWorkshopLevelProb
                 | Self::ClubWorkshopRankExp
                 | Self::CutInInformation
+                | Self::CharacterMastery
         )
     }
 
@@ -1888,7 +1936,8 @@ impl CatalogKind {
             | Self::ClubWorkshopLevelLimit
             | Self::ClubWorkshopLevelProb
             | Self::ClubWorkshopRankExp
-            | Self::CutInInformation => None,
+            | Self::CutInInformation
+            | Self::CharacterMastery => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -1944,7 +1993,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
-        | CatalogKind::CutInInformation => &[],
+        | CatalogKind::CutInInformation
+        | CatalogKind::CharacterMastery => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2098,7 +2148,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
-        | CatalogKind::CutInInformation => return Err(CatalogError::Manifest),
+        | CatalogKind::CutInInformation
+        | CatalogKind::CharacterMastery => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2170,7 +2221,8 @@ fn parse_v2_definition(
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
-        | CatalogKind::CutInInformation => return Err(CatalogError::Manifest),
+        | CatalogKind::CutInInformation
+        | CatalogKind::CharacterMastery => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -2391,6 +2443,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::ClubWorkshopLevelProb => 22,
         CatalogKind::ClubWorkshopRankExp => 23,
         CatalogKind::CutInInformation => 24,
+        CatalogKind::CharacterMastery => 25,
     }
 }
 
