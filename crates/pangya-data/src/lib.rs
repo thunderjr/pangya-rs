@@ -309,6 +309,42 @@ pub const CLIENT_PAK_SET_ITEM_CONTENTS_OFFSET: usize = 0xac;
 /// Content slots in a set.
 pub const SET_ITEM_CONTENT_SLOTS: usize = 10;
 
+/// Record width of the PAK `ClubSet.iff`: SuperSS-Dev's `IFF::ClubSet` after a 168-byte base —
+/// `club[4]`, `c[5]`, `slot[5]`, then `WorkShop { tipo, rank_s_stat, total_recovery, rate,
+/// tipo_rank_s, flag_transformar }`, `ulUnknown` and `text_pangya`
+/// (`Projeto IOCP/TYPE/data_iff.h`, `struct ClubSet`).
+pub const CLIENT_PAK_CLUB_SET_RECORD_BYTES: usize = 236;
+/// PAK `ClubSet.iff`: base stats `c[5]`, followed by the stat ceilings `slot[5]`.
+pub const CLIENT_PAK_CLUB_SET_STATS_OFFSET: usize = 0xb8;
+/// PAK `ClubSet.iff`: the `WorkShop` block.
+pub const CLIENT_PAK_CLUB_SET_WORKSHOP_OFFSET: usize = 0xcc;
+
+/// One club set's stats and workshop settings from `ClubSet.iff`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClubSetDefinition {
+    /// Club set catalog id.
+    pub type_id: ItemTypeId,
+    /// Stats the set comes with, in wire stat order.
+    pub base: [u16; CHARACTER_STAT_COUNT],
+    /// Highest each stat can reach by upgrading.
+    pub slots: [u16; CHARACTER_STAT_COUNT],
+    /// Workshop type: `-1` takes neither level-ups nor rank-ups.
+    pub workshop_type: i32,
+    /// Recovery points a new set starts with.
+    pub recovery_points: u32,
+    /// Mastery earned per hole played.
+    pub mastery_rate: f32,
+}
+
+impl ClubSetDefinition {
+    /// Upgrades a stat can take on top of the base, before workshop gains
+    /// (`slot[stat] - c[stat]`, `channel.cpp:8441`).
+    #[must_use]
+    pub fn upgrade_room(&self, stat: usize) -> u16 {
+        self.slots[stat].saturating_sub(self.base[stat])
+    }
+}
+
 /// One achievement definition read from `Achievement.iff`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AchievementDefinition {
@@ -954,6 +990,39 @@ impl Catalog {
         let start = CLIENT_ENCHANT_PANG_OFFSET.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
         let bytes: [u8; 8] = record.opaque.get(start..start + 8)?.try_into().ok()?;
         Some(u64::from_le_bytes(bytes))
+    }
+
+    /// Reads one club set's stats and workshop settings from the PAK `ClubSet.iff`. `None` for a
+    /// row that is absent or of another width.
+    #[must_use]
+    pub fn club_set(&self, type_id: ItemTypeId) -> Option<ClubSetDefinition> {
+        let record = self.record(CatalogKind::ClubSet, type_id)?;
+        if record_width(record) != CLIENT_PAK_CLUB_SET_RECORD_BYTES {
+            return None;
+        }
+        let start = CLIENT_TYPE_ID_OFFSET + 4;
+        let half = |offset: usize| -> Option<u16> {
+            let at = offset.checked_sub(start)?;
+            Some(u16::from_le_bytes(
+                record.opaque.get(at..at + 2)?.try_into().ok()?,
+            ))
+        };
+        let mut base = [0; CHARACTER_STAT_COUNT];
+        let mut slots = [0; CHARACTER_STAT_COUNT];
+        for stat in 0..CHARACTER_STAT_COUNT {
+            base[stat] = half(CLIENT_PAK_CLUB_SET_STATS_OFFSET + 2 * stat)?;
+            slots[stat] =
+                half(CLIENT_PAK_CLUB_SET_STATS_OFFSET + 2 * (CHARACTER_STAT_COUNT + stat))?;
+        }
+        let workshop = CLIENT_PAK_CLUB_SET_WORKSHOP_OFFSET;
+        Some(ClubSetDefinition {
+            type_id,
+            base,
+            slots,
+            workshop_type: i32::from_le_bytes(record_word(record, workshop)?.to_le_bytes()),
+            recovery_points: record_word(record, workshop + 8)?,
+            mastery_rate: f32::from_bits(record_word(record, workshop + 12)?),
+        })
     }
 
     /// Reads one quest definition from `QuestItem.iff`, in whichever layout the loaded table has.
