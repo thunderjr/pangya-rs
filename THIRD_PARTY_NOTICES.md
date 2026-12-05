@@ -121,3 +121,12 @@ here.
 `base64` encodes the translation catalog body the client expects. Its license
 text and resolved version are recorded in `Cargo.lock` and covered by
 `deny.toml`.
+
+## Operator-supplied draw tables
+
+The prize tables for box opening (`data.box_table`) and Scratchy (`data.scratchy_table`) are
+not part of this repository. The only published U.S. tables sit in K4T's `Py_Source_US`
+(GPL-3.0) and the unlicensed SuperSS-Dev-Docker seed, neither of which may be copied into this
+MIT/Apache-2.0 tree. `scripts/gen-box-table.py` and `scripts/gen-scratchy-table.py` let an
+operator generate them from local clones; the generated files are operator data, shipped beside
+the client tables and never committed.

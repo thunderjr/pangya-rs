@@ -37,6 +37,7 @@ pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
     RoomDisconnect, RoomEvent, RoomHandle, RoomIdentity, spawn_room,
 };
+pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
     MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome,
     StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
@@ -1468,6 +1469,8 @@ where
     shop_overlay: watch::Receiver<ShopOverlay>,
     /// Box prize tables (`data.box_table`); empty unless the operator supplies one.
     box_tables: Arc<BoxTables>,
+    /// Scratchy cards and prizes (`data.scratchy_table`); empty unless the operator supplies one.
+    scratchy_table: Arc<ScratchyTable>,
     config: GameRuntimeConfig,
     clock: Arc<dyn GameClock>,
     message_server: pangya_protocol::MessageServerEntry,
@@ -1522,6 +1525,13 @@ where
     #[must_use]
     pub fn with_box_tables(mut self, tables: BoxTables) -> Self {
         self.box_tables = Arc::new(tables);
+        self
+    }
+    /// Installs the Scratchy cards and prizes client `0x0070` draws from. Without them every
+    /// play is refused.
+    #[must_use]
+    pub fn with_scratchy_table(mut self, table: ScratchyTable) -> Self {
+        self.scratchy_table = Arc::new(table);
         self
     }
     /// Injects the wall clock used by login-bonus server-day calculations and timestamps.
@@ -1752,6 +1762,7 @@ where
             // admin surface is enabled.
             shop_overlay: watch::channel(ShopOverlay::default()).1,
             box_tables: Arc::new(BoxTables::default()),
+            scratchy_table: Arc::new(ScratchyTable::default()),
             connection_ids: AtomicU64::new(1),
             global_connections: Arc::new(Semaphore::new(limits.global_connections)),
             source_connections: KeyedCapacityRegistry::new(
@@ -11253,6 +11264,10 @@ where
         operation_id: EconomyOperationId,
     ) -> Result<(), GameRuntimeError> {
         let refuse = |status| RetailScratchyPlayed::Failed(status);
+        // Without an operator table there is nothing to spend or draw: K4T's failed-grant code.
+        let Some(cards) = self.scratchy_table.cards() else {
+            return self.send(framed, &refuse(SCRATCHY_FAILED)).await;
+        };
         let owned: std::collections::BTreeSet<u32> =
             match self.repository.load_player_snapshot(account_id).await {
                 Ok(snapshot) => snapshot
@@ -11264,6 +11279,7 @@ where
             };
         let Some(prize) = scratchy::draw(
             &self.catalog,
+            &self.scratchy_table,
             |type_id| owned.contains(&type_id.get()),
             &mut OsRng,
         ) else {
@@ -11274,9 +11290,7 @@ where
             .play_papel(PapelPlay {
                 account_id,
                 operation_id,
-                payment: PapelPayment::Item {
-                    items: scratchy::SCRATCHY_CARDS.map(ItemTypeId::new),
-                },
+                payment: PapelPayment::Item { items: cards },
                 prizes: vec![PapelPrize {
                     definition: prize.definition,
                     quantity: prize.quantity,

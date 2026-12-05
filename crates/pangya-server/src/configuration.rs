@@ -301,6 +301,7 @@ section_default!(DataSection {
     catalog_required_m3: bool = false,
     price_override_pang: Option<u64> = None,
     box_table: Option<PathBuf> = None,
+    scratchy_table: Option<PathBuf> = None,
     load_timeout: String = "5s".to_owned()
 });
 
@@ -453,6 +454,8 @@ pub struct AppConfig {
     pub data_price_override_pang: Option<u64>,
     /// Box prize table path relative to the IFF directory; boxes are refused without one.
     pub data_box_table: Option<PathBuf>,
+    /// Scratchy table path relative to the IFF directory; Scratchy is refused without one.
+    pub data_scratchy_table: Option<PathBuf>,
 }
 
 /// Validated local-only synthetic solo-practice policy.
@@ -1788,6 +1791,7 @@ fn validate(
         data_manifest: raw.data.manifest,
         data_price_override_pang: raw.data.price_override_pang,
         data_box_table: raw.data.box_table,
+        data_scratchy_table: raw.data.scratchy_table,
         data_load_timeout: required(data_load_timeout)?,
     })
 }
