@@ -13221,3 +13221,203 @@ async fn game_retail_shop_sells_characters_and_sets(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// A client-schema catalog whose Papel prizes are Spin Mastery and the Papel coupon, both
+/// consumables, plus the other two coupons.
+fn papel_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-papel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &stat_client_table(&base, filename, kind, 16, &[record(type_id, 16)]);
+    }
+    let consumables = [0x1800_0000_u32, 0x1a00_0028, 0x1a00_0029, 0x1a00_002a].map(|type_id| {
+        let mut consumable = record(type_id, 208);
+        consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        consumable
+    });
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("papel catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Decodes a `0x021B`/`0x026C` draw into (coupon id, balls as (type, inventory id, quantity),
+/// Pang).
+fn papel_draw(body: &[u8]) -> (u32, Vec<(u32, u32, u32)>, u64) {
+    let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("u32"));
+    assert_eq!(word(0), 0, "draw status");
+    let count = word(8) as usize;
+    assert_eq!(body.len(), 12 + count * 20 + 16);
+    let balls = (0..count)
+        .map(|index| {
+            let at = 12 + index * 20;
+            assert!(word(at) <= 2, "ball colour");
+            (word(at + 4), word(at + 8), word(at + 12))
+        })
+        .collect();
+    let pang_at = 12 + count * 20;
+    let pang = u64::from_le_bytes(body[pang_at..pang_at + 8].try_into().expect("pang"));
+    (word(4), balls, pang)
+}
+
+/// Issue #13: Papel Shuffle charges 900 Pang (or uses a coupon when one is owned), draws one to
+/// five balls, grants them and answers `0x0216`, `0x00FB`, `0x021B`; a replay grants nothing
+/// twice; too little Pang is refused with `0x0102`; Big Papel charges 10,000 for ten balls and
+/// answers `0x00C8`, `0x0216`, `0x00FB`, `0x026C`. Nothing disconnects.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_papel_shuffle_and_big_papel_pay_draw_and_grant_once(pool: PgPool) {
+    let owner = create_account(&pool, "PapelPlayer", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    sqlx::query("UPDATE profiles SET pang = 2000 WHERE account_id = $1")
+        .bind(account.get())
+        .execute(&pool)
+        .await
+        .expect("pang");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            papel_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("papel service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account, "PapelPlayer").await;
+    let owned = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(sum(quantity), 0)::bigint FROM inventory_items \
+             WHERE account_id = $1 AND item_type_id IN (402653184, 436207657)",
+        )
+        .bind(account.get())
+        .fetch_one(&pool)
+        .await
+        .expect("prizes")
+    };
+
+    // Pang pays the first play.
+    send_packet(&mut stream, key, 3, 0x014b, &[]).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    let (opcode, remaining) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, remaining),
+        (0x00fb, vec![0xff, 0xff, 0xff, 0xff, 0xfd, 0xff, 0xff, 0xff])
+    );
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x021b);
+    let (coupon, balls, pang) = papel_draw(&result);
+    assert_eq!((coupon, pang), (0, 1_100), "900 Pang, no coupon");
+    assert!((1..=5).contains(&balls.len()));
+    let won: u32 = balls.iter().map(|(_, _, quantity)| quantity).sum();
+    assert!(balls.iter().all(|(type_id, id, quantity)| {
+        [0x1800_0000, 0x1a00_0029].contains(type_id) && *id > 0 && (1..=3).contains(quantity)
+    }));
+    assert_eq!(
+        u32::from_le_bytes(update[4..8].try_into().expect("count")) as usize,
+        balls.len()
+    );
+    assert_eq!(owned(pool.clone()).await, i64::from(won));
+
+    // The same frame again: the same balls, nothing paid or granted twice.
+    send_packet(&mut stream, key, 3, 0x014b, &[]).await;
+    let _ = receive_packet(&mut stream, key).await;
+    let _ = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x021b, result.clone())
+    );
+    assert_eq!(owned(pool.clone()).await, i64::from(won));
+
+    // A coupon pays when one is owned: its id is reported and the Pang stays.
+    let coupon_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207656, 'e2e.papel.coupon', 1, 'consumable') RETURNING id",
+    )
+    .bind(account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("coupon");
+    send_packet(&mut stream, key, 4, 0x014b, &[]).await;
+    let _ = receive_packet(&mut stream, key).await;
+    let _ = receive_packet(&mut stream, key).await;
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x021b);
+    let (coupon, _, pang) = papel_draw(&result);
+    assert_eq!((i64::from(coupon), pang), (coupon_id, 1_100));
+
+    // Too little Pang and no coupon: refused with SuperSS's 0x0102, nothing changes.
+    sqlx::query("DELETE FROM inventory_items WHERE account_id = $1 AND item_type_id IN (436207656, 436207657, 436207658)")
+        .bind(account.get())
+        .execute(&pool)
+        .await
+        .expect("drop coupons");
+    sqlx::query("UPDATE profiles SET pang = 500 WHERE account_id = $1")
+        .bind(account.get())
+        .execute(&pool)
+        .await
+        .expect("pang");
+    send_packet(&mut stream, key, 5, 0x014b, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x021b, 0x0102_u32.to_le_bytes().to_vec())
+    );
+
+    // Big Papel: 10,000 Pang for ten balls.
+    sqlx::query("UPDATE profiles SET pang = 10000 WHERE account_id = $1")
+        .bind(account.get())
+        .execute(&pool)
+        .await
+        .expect("pang");
+    send_packet(&mut stream, key, 6, 0x0186, &[]).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(&spent[0..8], &0_u64.to_le_bytes());
+    assert_eq!(&spent[8..16], &10_000_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00fb);
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x026c);
+    let (coupon, balls, pang) = papel_draw(&result);
+    assert_eq!((coupon, balls.len(), pang), (0, 10, 0));
+    // Without the Pang the next Big Papel is refused.
+    send_packet(&mut stream, key, 7, 0x0186, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x026c, 0x0102_u32.to_le_bytes().to_vec())
+    );
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
