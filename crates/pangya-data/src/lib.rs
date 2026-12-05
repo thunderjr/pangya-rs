@@ -746,9 +746,18 @@ pub struct CatalogRecord {
     character_part_slot: Option<u8>,
     name: Option<Box<str>>,
     icon: Option<Box<str>>,
+    /// The client lets this item go by mail and into a sale shop.
+    mailable: bool,
 }
 
 impl CatalogRecord {
+    /// Whether the client lets this item go by mail or into a sale shop; always `false` for
+    /// the synthetic schemas, which carry no shop flag.
+    #[must_use]
+    pub const fn mailable(&self) -> bool {
+        self.mailable
+    }
+
     /// Returns the explicit local par only for a generated Course record.
     #[must_use]
     pub const fn local_course_par(&self) -> Option<u8> {
@@ -1160,6 +1169,17 @@ impl Catalog {
             .records
             .values()
             .find_map(|records| records.get(&type_id.get())?.definition())
+    }
+
+    /// Whether the client lets this item go by mail or into a sale shop (shop-flag bit 1,
+    /// not withdrawn by bit 4).
+    #[must_use]
+    pub fn is_mailable(&self, type_id: ItemTypeId) -> bool {
+        self.0
+            .records
+            .values()
+            .find_map(|records| records.get(&type_id.get()))
+            .is_some_and(CatalogRecord::mailable)
     }
 
     /// Returns the stat upgrade slots one worn part opens, in wire stat order.
@@ -2047,6 +2067,7 @@ pub fn parse_iff_bytes(
             // The synthetic schemas carry no name or icon field.
             name: None,
             icon: None,
+            mailable: false,
         };
         if records.insert(type_id, value).is_some() {
             return Err(CatalogError::DuplicateTypeId);
@@ -2138,6 +2159,19 @@ fn client_definition(
         durability: ItemDurability::Nondurable,
         compatibility: ItemCompatibility::Any,
     }))
+}
+
+/// Bit 1 of the shop flag: the item may be mailed or sold in a sale shop (SuperSS
+/// `can_send_mail_and_personal_shop`, `Projeto IOCP/TYPE/data_iff.h:68-75`). Bit 4
+/// (`block_mail_and_personal_shop`) withdraws it.
+pub const CLIENT_SHOP_MAILABLE_BIT: u8 = 0x02;
+/// Bit 4 of the shop flag: mail and sale shops refused.
+pub const CLIENT_SHOP_MAIL_BLOCKED_BIT: u8 = 0x10;
+
+fn client_mailable(record: &[u8]) -> bool {
+    record.get(CLIENT_SHOP_FLAG_OFFSET).is_some_and(|flag| {
+        flag & CLIENT_SHOP_MAILABLE_BIT != 0 && flag & CLIENT_SHOP_MAIL_BLOCKED_BIT == 0
+    })
 }
 
 /// Reads a real client record's fixed-width display name.
@@ -2376,6 +2410,7 @@ pub fn parse_client_iff_bytes(
                     character_part_slot: None,
                     name: None,
                     icon: None,
+                    mailable: false,
                 },
             );
         }
@@ -2405,6 +2440,7 @@ pub fn parse_client_iff_bytes(
             character_part_slot: None,
             name: client_name(record),
             icon: client_icon(record),
+            mailable: client_mailable(record),
         };
         if records.insert(type_id, value).is_some() {
             return Err(CatalogError::DuplicateTypeId);
@@ -2498,6 +2534,7 @@ fn parse_iff_bytes_for_schema(
             // The synthetic v2 schemas carry neither field.
             name: None,
             icon: None,
+            mailable: false,
         };
         parsed.insert(record.type_id.get(), record);
     }
@@ -3107,6 +3144,7 @@ mod tests {
             character_part_slot: None,
             name: None,
             icon: None,
+            mailable: false,
         };
         let part = CatalogRecord {
             type_id: ItemTypeId::new(20),
@@ -3123,6 +3161,7 @@ mod tests {
             character_part_slot: Some(0),
             name: None,
             icon: None,
+            mailable: false,
         };
         let records = BTreeMap::from([
             (CatalogKind::Character, BTreeMap::from([(10, character)])),
@@ -3278,6 +3317,20 @@ mod name_tests {
             .copy_from_slice(&1234_u32.to_le_bytes());
         record[CLIENT_SHOP_FLAG_OFFSET] = 0x22;
         record
+    }
+
+    /// Issue #69: bit 1 marks an item mailable and bit 4 withdraws it, whatever bit 5 says.
+    #[test]
+    fn mailable_needs_bit_one_without_bit_four() {
+        let flagged = |flag: u8| {
+            let mut record = priced_record(b"Item");
+            record[CLIENT_SHOP_FLAG_OFFSET] = flag;
+            client_mailable(&record)
+        };
+        assert_eq!(
+            [flagged(0x22), flagged(0x02), flagged(0x20), flagged(0x32)],
+            [true, true, false, false]
+        );
     }
 
     #[test]
