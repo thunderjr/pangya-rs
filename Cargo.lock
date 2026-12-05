@@ -1449,6 +1449,7 @@ name = "pangya-data"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "flate2",
  "pangya-domain",
  "proptest",
  "serde",
