@@ -8989,6 +8989,140 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
     }
 }
 
+/// Issue #24: lifetime statistics. A finisher's end-of-match `0x0006` is recorded once,
+/// bounded by the settlement, and answered with the updated `0x0045`; a quitter, who never sends
+/// one, is recorded at settlement as played and disconnected.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_match_statistics_record_once_and_answer_0045(pool: PgPool) {
+    fn report(putts: u32, best_drive: f32) -> Vec<u8> {
+        // PacketDoc `common/user_course_result_data.ksy`: 239 bytes, named fields first.
+        let mut writer = pangya_protocol::PacketWriter::default();
+        for value in [0_u32, putts, 95, 40] {
+            writer.u32_le(value);
+        }
+        writer.f32_le(best_drive);
+        for value in [1_u32, 0, 0, 230, 1, 1, 0] {
+            writer.u32_le(value);
+        }
+        writer.u16_le(0);
+        for value in [1_u32, 0, 1, 0] {
+            writer.u32_le(value);
+        }
+        writer.f32_le(0.0);
+        writer.f32_le(0.0);
+        writer.u32_le(u32::MAX);
+        writer.bytes(&[0; 161]);
+        writer.into_inner()
+    }
+    async fn totals(pool: &PgPool, account: i64) -> Option<(i64, i64, i64, i64, i64, f32)> {
+        sqlx::query_as(
+            "SELECT strokes, putts, holes, games_played, disconnects, best_drive \
+             FROM player_statistics WHERE account_id = $1",
+        )
+        .bind(account)
+        .fetch_optional(pool)
+        .await
+        .expect("statistics row")
+    }
+
+    // Both play the hole out: one shot each, then both hole out.
+    let mut pair = retail_two_player_match(&pool, "Stat", true).await;
+    let mut shot = vec![0, 0];
+    shot.extend_from_slice(&[0xab; 62]);
+    for (stream, key) in [
+        (&mut pair.host, pair.host_key),
+        (&mut pair.guest, pair.guest_key),
+    ] {
+        send_packet(stream, key, 6, 0x0012, &shot).await;
+        send_packet(stream, key, 7, 0x001c, &[]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    send_packet(&mut pair.host, pair.host_key, 8, 0x0031, &[]).await;
+    send_packet(&mut pair.guest, pair.guest_key, 8, 0x0031, &[]).await;
+    for (stream, key) in [
+        (&mut pair.host, pair.host_key),
+        (&mut pair.guest, pair.guest_key),
+    ] {
+        let frames = drain_frames_until(stream, key, 0x0066, Duration::from_secs(15)).await;
+        assert!(
+            frames.iter().any(|(opcode, _)| *opcode == 0x0066),
+            "settled: {frames:04x?}"
+        );
+    }
+    let host_account: i64 = sqlx::query_scalar(
+        "SELECT mp.account_id FROM match_players mp WHERE mp.participant_order = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("host account");
+    assert_eq!(
+        totals(&pool, host_account).await,
+        None,
+        "nothing before the report"
+    );
+
+    // The client claims two putts on a one-stroke card: the settlement caps it at one.
+    send_packet(&mut pair.host, pair.host_key, 9, 0x0006, &report(2, 230.5)).await;
+    let frames = drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(1500)).await;
+    let (_, record) = frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0045)
+        .unwrap_or_else(|| panic!("0x0045 answers the report: {frames:04x?}"));
+    let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().expect("u32"));
+    assert_eq!(
+        (word(0), word(4)),
+        (0, 1),
+        "shots exclude the one bounded putt"
+    );
+    assert_eq!(f32::from_bits(word(16)), 230.5, "longest drive");
+    assert_eq!(word(36), 1, "holes");
+    assert_eq!(
+        totals(&pool, host_account).await,
+        Some((0, 1, 1, 1, 0, 230.5)),
+        "recorded from the settlement and the bounded report"
+    );
+    send_packet(&mut pair.host, pair.host_key, 10, 0x0006, &report(0, 300.0)).await;
+    assert!(
+        !drain_available(&mut pair.host, pair.host_key, Duration::from_millis(800))
+            .await
+            .contains(&0x0045),
+        "a repeated report records nothing"
+    );
+    assert_eq!(
+        totals(&pool, host_account).await,
+        Some((0, 1, 1, 1, 0, 230.5))
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
+
+    // A quitter never reports; it is recorded at settlement as played and disconnected.
+    let mut pair = retail_two_player_match(&pool, "StatQuit", true).await;
+    send_packet(&mut pair.guest, pair.guest_key, 9, 0x000f, &[]).await;
+    let _ = drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(1000)).await;
+    let frames = drain_frames_until(
+        &mut pair.host,
+        pair.host_key,
+        0x0066,
+        Duration::from_secs(15),
+    )
+    .await;
+    assert!(
+        frames.iter().any(|(opcode, _)| *opcode == 0x0066),
+        "settled: {frames:04x?}"
+    );
+    assert_eq!(
+        totals(&pool, pair.guest_account.get()).await,
+        Some((0, 0, 0, 1, 1, 0.0)),
+        "the quitter's match counts as played and disconnected"
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
+}
+
 /// Issue #24: a stroke match seats up to four. Four encrypted clients start one hole, the
 /// second seat quits on its own turn, and the other three are told who left, are handed the turn
 /// in roster order, play on, and settle with standings for all four seats, the quitter last.
