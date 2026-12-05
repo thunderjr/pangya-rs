@@ -9102,6 +9102,23 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
             .expect("settlement");
     assert_eq!(strokes, 3, "one stroke on each of the three holes");
 
+    // The results screen closes with the client's 0x0006: answered with its statistics
+    // (0x0045), as SuperSS's Practice does, and only once.
+    let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
+    send_packet(&mut stream, key, salt, 0x0006, &[0; 239]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0045,
+        "statistics"
+    );
+    send_packet(&mut stream, key, salt.wrapping_add(1), 0x0006, &[0; 239]).await;
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(600))
+            .await
+            .is_empty(),
+        "a second report is not answered"
+    );
+
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
