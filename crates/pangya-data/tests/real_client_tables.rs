@@ -1,0 +1,160 @@
+//! Loads the real client tables a shop publish ships, so a layout or tag assumption that only
+//! synthetic fixtures satisfy fails here instead of on the server.
+//!
+//! The tables are extracted at test time from the authored client archive (a ZIP of `.iff`
+//! tables) named by `PANGYA_CLIENT_IFF_ARCHIVE`, or `local-data/custom-shop/console/pangya_gb.iff`
+//! below the workspace. Client data is never committed: when the archive is absent the test
+//! reports that and passes.
+
+use std::{
+    fs,
+    io::Read as _,
+    path::{Path, PathBuf},
+};
+
+use pangya_data::Catalog;
+use sha2::{Digest as _, Sha256};
+
+/// The tables `scripts/author-client-iff.py` ships, with their manifest kinds.
+const SHIPPED_TABLES: &[(&str, &str)] = &[
+    ("Character.iff", "character"),
+    ("ClubSet.iff", "club_set"),
+    ("Ball.iff", "ball"),
+    ("Item.iff", "consumable"),
+    ("Part.iff", "character_part"),
+    ("Course.iff", "course"),
+    ("Caddie.iff", "caddie"),
+    ("CaddieItem.iff", "caddie_item"),
+    ("Mascot.iff", "mascot"),
+    ("Card.iff", "card"),
+    ("Furniture.iff", "furniture"),
+    ("Skin.iff", "skin"),
+    ("HairStyle.iff", "hair_style"),
+    ("SetItem.iff", "set_item"),
+    ("Enchant.iff", "enchant"),
+    ("QuestItem.iff", "quest_item"),
+    ("QuestStuff.iff", "quest_stuff"),
+    ("Achievement.iff", "achievement"),
+    ("CadieMagicBox.iff", "caddie_magic_box"),
+    ("CadieMagicBoxRandom.iff", "caddie_magic_box_random"),
+];
+
+fn archive_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PANGYA_CLIENT_IFF_ARCHIVE") {
+        return Some(PathBuf::from(path));
+    }
+    let default = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../local-data/custom-shop/console/pangya_gb.iff");
+    default.is_file().then_some(default)
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> usize {
+    usize::try_from(u32::from_le_bytes(
+        bytes[at..at + 4].try_into().expect("four bytes"),
+    ))
+    .expect("fits")
+}
+
+/// Reads one member of a ZIP archive (stored or deflated) by name.
+fn zip_member(archive: &[u8], name: &str) -> Option<Vec<u8>> {
+    let end = (0..archive.len().saturating_sub(21))
+        .rev()
+        .find(|&at| archive[at..at + 4] == [0x50, 0x4b, 0x05, 0x06])?;
+    let entries = u16_at(archive, end + 10);
+    let mut at = u32_at(archive, end + 16);
+    for _ in 0..entries {
+        assert_eq!(
+            archive[at..at + 4],
+            [0x50, 0x4b, 0x01, 0x02],
+            "central directory"
+        );
+        let method = u16_at(archive, at + 10);
+        let compressed = u32_at(archive, at + 20);
+        let name_len = u16_at(archive, at + 28);
+        let extra_len = u16_at(archive, at + 30);
+        let comment_len = u16_at(archive, at + 32);
+        let local = u32_at(archive, at + 42);
+        let member = &archive[at + 46..at + 46 + name_len];
+        at += 46 + name_len + extra_len + comment_len;
+        if member != name.as_bytes() {
+            continue;
+        }
+        let data = local + 30 + u16_at(archive, local + 26) + u16_at(archive, local + 28);
+        let raw = &archive[data..data + compressed];
+        return Some(match method {
+            0 => raw.to_vec(),
+            8 => {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(raw)
+                    .read_to_end(&mut out)
+                    .expect("inflate");
+                out
+            }
+            other => panic!("unsupported zip method {other}"),
+        });
+    }
+    None
+}
+
+#[test]
+fn the_shipped_client_tables_load() {
+    let Some(archive_path) = archive_path() else {
+        eprintln!("no client archive; set PANGYA_CLIENT_IFF_ARCHIVE to run this check");
+        return;
+    };
+    let archive = fs::read(&archive_path).expect("archive");
+    let base = std::env::temp_dir().join(format!("pangya-real-tables-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind) in SHIPPED_TABLES {
+        let bytes = zip_member(&archive, filename).unwrap_or_else(|| panic!("{filename} missing"));
+        let count = u16_at(&bytes, 0);
+        let binding = u16_at(&bytes, 2);
+        let version = u32_at(&bytes, 4);
+        let record_size = (bytes.len() - 8) / count;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::write(base.join(filename), &bytes).expect("table");
+        manifest += &format!(
+            "[[files]]\nfilename = \"{filename}\"\nsha256 = \"{digest}\"\nkind = \"{kind}\"\n\
+             count = {count}\nbinding = {binding}\nversion = {version}\n\
+             record_size = {record_size}\n\n"
+        );
+    }
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let failures: Vec<_> = Catalog::check_files(&base, Path::new("manifest.toml"))
+        .expect("manifest")
+        .into_iter()
+        .filter_map(|(file, kind, result)| result.err().map(|error| (file, kind, error)))
+        .collect();
+    assert!(failures.is_empty(), "tables that fail: {failures:?}");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("the shipped set loads");
+    // The PAK holds 200 achievements tracking 1,532 objectives.
+    let achievements = catalog.achievements();
+    assert_eq!(achievements.len(), 200);
+    assert_eq!(
+        achievements
+            .iter()
+            .map(|achievement| achievement.objectives.len())
+            .sum::<usize>(),
+        1532
+    );
+    assert!(!catalog.daily_quests().is_empty());
+    // 1,248 Magic Box recipes numbered 1..=1248, and the random ones draw from their box.
+    let last = catalog.magic_box_recipe(1247).expect("last recipe");
+    assert_eq!(last.sequence, 1248);
+    assert_eq!(catalog.magic_box_recipe(1248), None);
+    let random = (0..1248)
+        .filter_map(|index| catalog.magic_box_recipe(index))
+        .find(|recipe| recipe.random_box != 0)
+        .expect("a random recipe");
+    assert!(!catalog.magic_box_draws(random.random_box).is_empty());
+    fs::remove_dir_all(base).expect("cleanup");
+}

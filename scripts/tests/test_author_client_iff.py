@@ -140,6 +140,9 @@ class AuthorClientIffTests(unittest.TestCase):
                 "QuestStuff.iff": 192,
                 # The PAK table's real 1,512-byte records (issue #9).
                 "Achievement.iff": 1512,
+                # The PAK's real Magic Box widths (issue #19).
+                "CadieMagicBox.iff": 140,
+                "CadieMagicBoxRandom.iff": 16,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":
@@ -169,6 +172,14 @@ class AuthorClientIffTests(unittest.TestCase):
             self.assertIn('filename = "Achievement.iff"', (server_dir / "manifest.toml").read_text())
             self.assertIn('kind = "achievement"', (server_dir / "manifest.toml").read_text())
             self.assertIn("record_size = 1512", (server_dir / "manifest.toml").read_text())
+            # Magic Box tables ship with every publish (issue #19).
+            for filename, kind in (
+                ("CadieMagicBox.iff", "caddie_magic_box"),
+                ("CadieMagicBoxRandom.iff", "caddie_magic_box_random"),
+            ):
+                self.assertIn(f'filename = "{filename}"', (server_dir / "manifest.toml").read_text())
+                self.assertIn(f'kind = "{kind}"', (server_dir / "manifest.toml").read_text())
+            self.assertIn("record_size = 140", (server_dir / "manifest.toml").read_text())
             self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 24)
 
             retail_pak = author.build_retail_pak(

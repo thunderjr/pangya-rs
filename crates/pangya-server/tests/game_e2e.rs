@@ -8993,6 +8993,140 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
     }
 }
 
+/// Issue #24: lifetime statistics. A finisher's end-of-match `0x0006` is recorded once,
+/// bounded by the settlement, and answered with the updated `0x0045`; a quitter, who never sends
+/// one, is recorded at settlement as played and disconnected.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_match_statistics_record_once_and_answer_0045(pool: PgPool) {
+    fn report(putts: u32, best_drive: f32) -> Vec<u8> {
+        // PacketDoc `common/user_course_result_data.ksy`: 239 bytes, named fields first.
+        let mut writer = pangya_protocol::PacketWriter::default();
+        for value in [0_u32, putts, 95, 40] {
+            writer.u32_le(value);
+        }
+        writer.f32_le(best_drive);
+        for value in [1_u32, 0, 0, 230, 1, 1, 0] {
+            writer.u32_le(value);
+        }
+        writer.u16_le(0);
+        for value in [1_u32, 0, 1, 0] {
+            writer.u32_le(value);
+        }
+        writer.f32_le(0.0);
+        writer.f32_le(0.0);
+        writer.u32_le(u32::MAX);
+        writer.bytes(&[0; 161]);
+        writer.into_inner()
+    }
+    async fn totals(pool: &PgPool, account: i64) -> Option<(i64, i64, i64, i64, i64, f32)> {
+        sqlx::query_as(
+            "SELECT strokes, putts, holes, games_played, disconnects, best_drive \
+             FROM player_statistics WHERE account_id = $1",
+        )
+        .bind(account)
+        .fetch_optional(pool)
+        .await
+        .expect("statistics row")
+    }
+
+    // Both play the hole out: one shot each, then both hole out.
+    let mut pair = retail_two_player_match(&pool, "Stat", true).await;
+    let mut shot = vec![0, 0];
+    shot.extend_from_slice(&[0xab; 62]);
+    for (stream, key) in [
+        (&mut pair.host, pair.host_key),
+        (&mut pair.guest, pair.guest_key),
+    ] {
+        send_packet(stream, key, 6, 0x0012, &shot).await;
+        send_packet(stream, key, 7, 0x001c, &[]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    send_packet(&mut pair.host, pair.host_key, 8, 0x0031, &[]).await;
+    send_packet(&mut pair.guest, pair.guest_key, 8, 0x0031, &[]).await;
+    for (stream, key) in [
+        (&mut pair.host, pair.host_key),
+        (&mut pair.guest, pair.guest_key),
+    ] {
+        let frames = drain_frames_until(stream, key, 0x0066, Duration::from_secs(15)).await;
+        assert!(
+            frames.iter().any(|(opcode, _)| *opcode == 0x0066),
+            "settled: {frames:04x?}"
+        );
+    }
+    let host_account: i64 = sqlx::query_scalar(
+        "SELECT mp.account_id FROM match_players mp WHERE mp.participant_order = 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("host account");
+    assert_eq!(
+        totals(&pool, host_account).await,
+        None,
+        "nothing before the report"
+    );
+
+    // The client claims two putts on a one-stroke card: the settlement caps it at one.
+    send_packet(&mut pair.host, pair.host_key, 9, 0x0006, &report(2, 230.5)).await;
+    let frames = drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(1500)).await;
+    let (_, record) = frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0045)
+        .unwrap_or_else(|| panic!("0x0045 answers the report: {frames:04x?}"));
+    let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().expect("u32"));
+    assert_eq!(
+        (word(0), word(4)),
+        (0, 1),
+        "shots exclude the one bounded putt"
+    );
+    assert_eq!(f32::from_bits(word(16)), 230.5, "longest drive");
+    assert_eq!(word(36), 1, "holes");
+    assert_eq!(
+        totals(&pool, host_account).await,
+        Some((0, 1, 1, 1, 0, 230.5)),
+        "recorded from the settlement and the bounded report"
+    );
+    send_packet(&mut pair.host, pair.host_key, 10, 0x0006, &report(0, 300.0)).await;
+    assert!(
+        !drain_available(&mut pair.host, pair.host_key, Duration::from_millis(800))
+            .await
+            .contains(&0x0045),
+        "a repeated report records nothing"
+    );
+    assert_eq!(
+        totals(&pool, host_account).await,
+        Some((0, 1, 1, 1, 0, 230.5))
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
+
+    // A quitter never reports; it is recorded at settlement as played and disconnected.
+    let mut pair = retail_two_player_match(&pool, "StatQuit", true).await;
+    send_packet(&mut pair.guest, pair.guest_key, 9, 0x000f, &[]).await;
+    let _ = drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(1000)).await;
+    let frames = drain_frames_until(
+        &mut pair.host,
+        pair.host_key,
+        0x0066,
+        Duration::from_secs(15),
+    )
+    .await;
+    assert!(
+        frames.iter().any(|(opcode, _)| *opcode == 0x0066),
+        "settled: {frames:04x?}"
+    );
+    assert_eq!(
+        totals(&pool, pair.guest_account.get()).await,
+        Some((0, 0, 0, 1, 1, 0.0)),
+        "the quitter's match counts as played and disconnected"
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
+}
+
 /// Issue #24: a stroke match seats up to four. Four encrypted clients start one hole, the
 /// second seat quits on its own turn, and the other three are told who left, are handed the turn
 /// in roster order, play on, and settle with standings for all four seats, the quitter last.
@@ -11484,6 +11618,278 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
     send_packet(&mut stream, key, 11, 0x0151, &[]).await;
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0225);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// A client-schema catalog whose only caddie, Pippin (`0x1c000010`), is employed by the month at
+/// 30,000 pang, at the PAK's real 224-byte `Caddie.iff` width.
+fn caddie_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-caddies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &stat_client_table(&base, filename, kind, 16, &[record(type_id, 16)]);
+    }
+    let consumables = [0x1a00_0001_u32, 0x1a00_0002].map(|type_id| {
+        let mut consumable = record(type_id, 208);
+        consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        consumable
+    });
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
+    // Magic Box recipe 1: two 0x1a000001 make one 0x1a000002, at the real 140-byte width.
+    let mut recipe = vec![0_u8; pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES];
+    for (offset, value) in [
+        (0, 1_u32),
+        (4, 1),
+        (24, 0x1a00_0002),
+        (28, 1),
+        (32, 0x1a00_0001),
+        (48, 2),
+    ] {
+        recipe[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "magic_box.bin",
+        "caddie_magic_box",
+        pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES,
+        &[recipe],
+    );
+    let mut pippin = record(0x1c00_0010, pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES);
+    let at = pangya_data::CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET;
+    pippin[at..at + 4].copy_from_slice(&30_000_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "caddie.bin",
+        "caddie",
+        pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES,
+        &[pippin],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("caddie catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Issue #19 over the real encrypted transport: the roster carries an owned monthly caddie whose
+/// month ran out, the fee is refused without the pang and paid with it, the notice flag is saved
+/// silently, a Magic Box recipe runs and refuses, and nothing closes the session.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
+    let account = create_account(&pool, "RetailCaddie", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let caddie_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class, created_at) \
+         VALUES ($1, 469762064, 'e2e.caddie', 1, 'caddie', now() - interval '31 days') \
+         RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("caddie");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            caddie_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: None,
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("caddie service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(&pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RetailCaddie".to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut roster = None;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0071 {
+            roster = Some(body);
+        }
+    }
+    let roster = roster.expect("caddie roster");
+    let wire_id = u32::try_from(caddie_id).expect("caddie id");
+    let mut expected = vec![1, 0, 1, 0];
+    expected.extend_from_slice(&wire_id.to_le_bytes());
+    expected.extend_from_slice(&0x1c00_0010_u32.to_le_bytes());
+    expected.extend_from_slice(&[0; 4]); // no part
+    expected.push(0); // level
+    expected.extend_from_slice(&[0; 4]); // experience
+    expected.push(2); // monthly
+    expected.extend_from_slice(&[0, 0]); // on holiday: no days left
+    expected.extend_from_slice(&[0, 0]);
+    expected.push(1); // purchased
+    expected.extend_from_slice(&[0, 0]); // no notice yet
+    assert_eq!(roster, expected);
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    // Without the pang the fee is refused; a stranger's id and a short body are too.
+    send_packet(&mut stream, key, 3, 0x0039, &wire_id.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0093, vec![1]));
+    send_packet(&mut stream, key, 4, 0x0039, &999_999_u32.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0093, vec![1]));
+    send_packet(&mut stream, key, 5, 0x0039, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0093, vec![1]));
+
+    sqlx::query("UPDATE profiles SET pang = 31000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    send_packet(&mut stream, key, 6, 0x0039, &wire_id.to_le_bytes()).await;
+    let mut paid = vec![2];
+    paid.extend_from_slice(&wire_id.to_le_bytes());
+    paid.extend_from_slice(&1000_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0093, paid));
+    let (pang, days): (i64, f64) = sqlx::query_as(
+        "SELECT (SELECT pang FROM profiles WHERE account_id = $1), \
+                (SELECT EXTRACT(EPOCH FROM employed_until - now())::float8 / 86400 \
+                 FROM caddie_employment WHERE inventory_item_id = $2)",
+    )
+    .bind(account_id.get())
+    .bind(caddie_id)
+    .fetch_one(&pool)
+    .await
+    .expect("employment");
+    assert_eq!(pang, 1000);
+    assert!(
+        (29.9..=30.0).contains(&days),
+        "employed thirty days from now: {days}"
+    );
+
+    // The notice has no reply; the next request is answered on the same connection.
+    let mut notice = wire_id.to_le_bytes().to_vec();
+    notice.push(1);
+    send_packet(&mut stream, key, 7, 0x006b, &notice).await;
+    send_packet(&mut stream, key, 8, 0x0039, &wire_id.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0093, vec![1]));
+    let notice: bool = sqlx::query_scalar(
+        "SELECT holiday_notice FROM caddie_employment WHERE inventory_item_id = $1",
+    )
+    .bind(caddie_id)
+    .fetch_one(&pool)
+    .await
+    .expect("notice");
+    assert!(notice);
+
+    // Cadie's Magic Box: two 0x1a000001 become one 0x1a000002, item deltas then 0x022F; an
+    // unknown recipe or a short stack is 0x022F with the reference's error code alone.
+    let stack: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207617, 'e2e.magic.stack', 3, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("stack");
+    let stack_id = u32::try_from(stack).expect("stack id");
+    let magic = |recipe: u16| {
+        let mut body = recipe.to_le_bytes().to_vec();
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        body.push(1);
+        body.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
+        body.extend_from_slice(&stack_id.to_le_bytes());
+        body
+    };
+    let failed = 5_200_450_u32.to_le_bytes().to_vec();
+    send_packet(&mut stream, key, 9, 0x0158, &magic(5)).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022f, failed.clone())
+    );
+    send_packet(&mut stream, key, 10, 0x0158, &magic(0)).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(le_u32_at(&update, 4), 2, "the ingredient and the grant");
+    assert_eq!(
+        (
+            le_u32_at(&update, 9),
+            le_u32_at(&update, 21),
+            le_u32_at(&update, 25)
+        ),
+        (0x1a00_0001, 3, 1)
+    );
+    assert_eq!(
+        (
+            le_u32_at(&update, 59),
+            le_u32_at(&update, 71),
+            le_u32_at(&update, 75)
+        ),
+        (0x1a00_0002, 0, 1)
+    );
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x022f);
+    assert_eq!(
+        (
+            le_u32_at(&result, 0),
+            le_u32_at(&result, 4),
+            le_u32_at(&result, 8)
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (
+            le_u32_at(&result, 12),
+            le_u32_at(&result, 20),
+            le_u32_at(&result, 24)
+        ),
+        (0x1a00_0002, 1, 1)
+    );
+    // One left: the next exchange is short and changes nothing.
+    send_packet(&mut stream, key, 11, 0x0158, &magic(0)).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x022f, failed));
+    let left: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(stack)
+        .fetch_one(&pool)
+        .await
+        .expect("left");
+    assert_eq!(left, 1);
 
     drop(stream);
     shutdown.cancel();
