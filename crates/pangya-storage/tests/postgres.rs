@@ -7012,6 +7012,26 @@ async fn shop_bundles_dye_hair_stack_cards_and_grant_free_rows(pool: PgPool) {
         .await
         .expect("colour");
     assert_eq!(colour, 3);
+    // #97: the dyed character is not the selected one, and the bootstrap snapshot still carries
+    // its own hair colour for the roster.
+    let snapshot = repository
+        .load_player_snapshot(account_id)
+        .await
+        .expect("snapshot");
+    let hair_of = |id: i64| {
+        snapshot
+            .characters
+            .iter()
+            .find(|character| character.id.get() == id)
+            .map(|character| character.progress.hair_color)
+    };
+    assert_ne!(
+        player.character.id.get(),
+        max,
+        "the dyed character is unselected"
+    );
+    assert_eq!(hair_of(max), Some(3));
+    assert_eq!(hair_of(player.character.id.get()), Some(0));
     assert_eq!(
         repository
             .purchase_shop_bundle(buy(hair, 10, 1, Some(dye(0x0400_0009))))

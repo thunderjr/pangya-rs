@@ -375,7 +375,7 @@ impl PgRepository {
 
         let characters = sqlx::query!(
             "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, \
-                    stat_control, stat_accuracy, stat_spin, stat_curve FROM characters \
+                    stat_control, stat_accuracy, stat_spin, stat_curve, hair_color FROM characters \
              WHERE account_id = $1 ORDER BY id",
             account_id.get()
         )
@@ -442,6 +442,7 @@ impl PgRepository {
                                 row.stat_spin,
                                 row.stat_curve,
                             ],
+                            row.hair_color,
                         )?,
                     })
                 })
