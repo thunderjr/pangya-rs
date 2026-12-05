@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod cards;
 pub mod lobby;
 mod mail;
 pub mod match_state;
@@ -47,19 +48,20 @@ use pangya_data::Catalog;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
-    BeginStrokeMatchOutcome, CatalogFingerprint, CharacterId, CharacterStat, CharacterStatChange,
-    CharacterStatChangeResult, CharacterStatDirection, ConsumeHandover, ConsumeItem, CourseId,
-    EconomyCommit, EconomyError, EconomyItemSelector, EconomyOperationId, EconomyRepository,
-    EquipmentChange, HandoverRepository, InventoryClass, InventoryItemId, ItemDefinition,
-    ItemDurability, ItemKind, ItemStacking, ItemTypeId, LoginBonusReward, MarkSoloInGame,
-    MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate,
-    MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchResultKey, MatchSeed, MemberCard,
-    MemberSnapshot, Nickname, OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId,
-    PlayerRepository, PlayerSnapshot, PurchaseRequest, RecentPlayer, RepairItem, RepositoryError,
-    RetailEquipmentChange, RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword,
-    RoomProfile, RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind,
-    ShopOverlay, SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
-    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
+    BeginStrokeMatchOutcome, CardPackOpen, CardStack, CatalogFingerprint, CharacterId,
+    CharacterStat, CharacterStatChange, CharacterStatChangeResult, CharacterStatDirection,
+    ConsumeHandover, ConsumeItem, CourseId, EconomyCommit, EconomyError, EconomyItemSelector,
+    EconomyOperationId, EconomyRepository, EquipmentChange, HandoverRepository, InventoryClass,
+    InventoryItemId, ItemDefinition, ItemDurability, ItemKind, ItemStacking, ItemTypeId,
+    LoginBonusReward, MarkSoloInGame, MarkSoloInGameOutcome, MarkStrokeInGame,
+    MarkStrokeInGameOutcome, MascotMessageUpdate, MatchAbortReason, MatchId, MatchPlan,
+    MatchRepository, MatchResultKey, MatchSeed, MemberCard, MemberSnapshot, Nickname,
+    OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId, PlayerRepository, PlayerSnapshot,
+    PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
+    RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword, RoomProfile, RoomSettings,
+    RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind, ShopOverlay, SoloMatchResult,
+    SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult,
+    StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
@@ -82,23 +84,24 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailCaddie, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter,
-    RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCaddie, RetailCard, RetailCardInventory, RetailCardMarker, RetailCardPackOpen,
+    RetailCardPackOpened, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
+    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
     RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
     RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
     RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
     RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCookieBalanceRequest,
     RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
-    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailFinishHole,
-    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
-    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
-    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
-    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant,
-    RetailLoginBonusRequest, RetailLoginBonusStatus, RetailMascotMessageResult,
-    RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo,
-    RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
+    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCards,
+    RetailFinishHole, RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest,
+    RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression, RetailHoleWeather,
+    RetailHoleWind, RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign,
+    RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress, RetailLobbyEquipmentUpdate,
+    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
+    RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
+    RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
+    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
     RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
     RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
     RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
@@ -2710,6 +2713,7 @@ where
                                         | <RetailRentalExtend as DecodePacket>::OPCODE
                                         | <RetailRentalDelete as DecodePacket>::OPCODE
                                         | <RetailCometRefill as DecodePacket>::OPCODE
+                                        | <RetailCardPackOpen as DecodePacket>::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -9422,6 +9426,61 @@ where
         }
     }
 
+    /// Opens one card pack (client `0x00CA`): the server draws the cards (`cards::draw_pack`),
+    /// the repository consumes the pack and grants them once per frame, and the reply is
+    /// `0x0154`. Anything refused answers `0x0154` with SuperSS's single failure code.
+    async fn open_retail_card_pack(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        request: RetailCardPackOpen,
+    ) -> RetailCardPackOpened {
+        let pack_type = ItemTypeId::new(request.pack_type_id);
+        let Ok(pack_inventory_id) = InventoryItemId::new(i64::from(request.pack_inventory_id))
+        else {
+            return RetailCardPackOpened::Failed;
+        };
+        let Some(drawn) = cards::draw_pack(&self.catalog, pack_type, &mut OsRng) else {
+            tracing::debug!(pack = request.pack_type_id, "card pack has no draw rule");
+            return RetailCardPackOpened::Failed;
+        };
+        let opened = match self
+            .repository
+            .open_card_pack(CardPackOpen {
+                account_id,
+                operation_id,
+                pack_inventory_id,
+                pack_type_id: pack_type,
+                cards: drawn,
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(opened) | EconomyCommit::Replayed(opened)) => opened,
+            Err(error) => {
+                tracing::debug!(?error, "card pack open refused");
+                return RetailCardPackOpened::Failed;
+            }
+        };
+        let wire = |stack: CardStack| {
+            Some(RetailCard {
+                inventory_id: u32::try_from(stack.inventory_id.get()).ok()?,
+                card_type_id: stack.item_type_id.get(),
+                quantity: stack.quantity,
+            })
+        };
+        let (Some(pack), Some(cards)) = (
+            wire(opened.pack),
+            opened
+                .cards
+                .into_iter()
+                .map(wire)
+                .collect::<Option<Vec<_>>>(),
+        ) else {
+            return RetailCardPackOpened::Failed;
+        };
+        RetailCardPackOpened::Opened { pack, cards }
+    }
+
     /// Answers one inventory-lifecycle request: discard (`0x0064`), item buff (`0x00D8`), rental
     /// extend (`0x00E6`) and delete (`0x00E7`), and comet refill (`0x00EC`).
     ///
@@ -9439,6 +9498,20 @@ where
         let operation_id =
             inventory_removal_operation_id(account_id, opcode, payload, scope, sequence);
         match opcode {
+            <RetailCardPackOpen as DecodePacket>::OPCODE => {
+                let reply = match decode_packet_payload::<RetailCardPackOpen>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.open_retail_card_pack(account_id, operation_id, request)
+                            .await
+                    }
+                    Err(_) => RetailCardPackOpened::Failed,
+                };
+                self.send(framed, &reply).await
+            }
             <RetailItemDiscard as DecodePacket>::OPCODE => {
                 let result = match decode_packet_payload::<RetailItemDiscard>(
                     payload,
@@ -10852,6 +10925,10 @@ where
                 Some(ItemKind::ClubSet | ItemKind::Ball) => RetailInventoryClass::Equipment,
                 Some(ItemKind::Consumable) => RetailInventoryClass::Consumable,
                 Some(ItemKind::CharacterPart) => RetailInventoryClass::Miscellaneous,
+                // Cards live in their own Card Holic inventory (`0x0138`, below), as they do in
+                // every reference: SuperSS keeps them out of the warehouse list entirely
+                // (`GAME/login_task.cpp:164-171`, `pacote138`).
+                Some(ItemKind::Card) => continue,
                 // Everything the widened catalog added is Miscellaneous on the wire: the retail
                 // class byte only separates equipment from consumables from the rest, and none
                 // of these are equipment or consumables as the client counts them.
@@ -10859,7 +10936,6 @@ where
                     ItemKind::Caddie
                     | ItemKind::CaddieItem
                     | ItemKind::Mascot
-                    | ItemKind::Card
                     | ItemKind::Furniture
                     | ItemKind::Skin
                     | ItemKind::HairStyle
@@ -10903,6 +10979,29 @@ where
         // the balances (`Game Server/GAME/login_task.cpp:143-180`).
         self.send_retail_achievements(framed, snapshot.account.id)
             .await?;
+
+        // Card Holic: the owned cards, the empty marker, then the equipped cards, in the order
+        // both references send them after the lobby list (SuperSS `GAME/login_task.cpp:164-171`,
+        // K4T `Functions/LoginCoreSystem.cs:183-189`).
+        let cards = snapshot
+            .inventory
+            .iter()
+            .filter(|item| {
+                self.catalog
+                    .item_definition(item.item_type_id)
+                    .is_some_and(|definition| definition.kind == ItemKind::Card)
+            })
+            .map(|item| {
+                Ok(RetailCard {
+                    inventory_id: narrow(item.id.get())?,
+                    card_type_id: item.item_type_id.get(),
+                    quantity: item.quantity,
+                })
+            })
+            .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        self.send(framed, &RetailCardInventory { cards }).await?;
+        self.send(framed, &RetailCardMarker).await?;
+        self.send(framed, &RetailEquippedCards).await?;
 
         // The lobby header reads its balances from these, not from the statistics block, so
         // without them a funded account still shows zero pang and zero cookies.

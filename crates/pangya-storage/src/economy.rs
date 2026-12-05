@@ -965,6 +965,14 @@ impl PgRepository {
 }
 
 impl EconomyRepository for PgRepository {
+    fn open_card_pack(
+        &self,
+        request: pangya_domain::CardPackOpen,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::CardPackOpened>, EconomyError>>
+    {
+        Box::pin(self.observed(self.open_card_pack_economy(request)))
+    }
+
     fn remove_inventory(
         &self,
         request: InventoryRemoval,
@@ -1023,7 +1031,7 @@ impl EconomyRepository for PgRepository {
     }
 }
 
-async fn lock_operation(
+pub(crate) async fn lock_operation(
     transaction: &mut Transaction<'_, Postgres>,
     operation_id: EconomyOperationId,
 ) -> Result<(), EconomyError> {
@@ -1056,7 +1064,7 @@ async fn load_operation(
     .map_err(economy_db_error)
 }
 
-async fn lock_economy_account(
+pub(crate) async fn lock_economy_account(
     transaction: &mut Transaction<'_, Postgres>,
     account_id: AccountId,
 ) -> Result<(), EconomyError> {
@@ -1085,7 +1093,7 @@ async fn lock_profile_pang(
     .ok_or(EconomyError::CorruptData)
 }
 
-fn validate_operation_id(operation_id: EconomyOperationId) -> Result<(), EconomyError> {
+pub(crate) fn validate_operation_id(operation_id: EconomyOperationId) -> Result<(), EconomyError> {
     if operation_id.get().is_nil() {
         Err(EconomyError::Invalid)
     } else {
@@ -1170,7 +1178,7 @@ fn validate_owned_item(
     }
 }
 
-fn economy_db_error(error: sqlx::Error) -> EconomyError {
+pub(crate) fn economy_db_error(error: sqlx::Error) -> EconomyError {
     EconomyError::Storage(super::storage_fault(&error))
 }
 
