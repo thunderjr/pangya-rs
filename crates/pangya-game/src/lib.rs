@@ -16,6 +16,7 @@ mod mail;
 pub mod match_state;
 mod papel;
 pub mod room;
+mod sale_shop;
 mod scratchy;
 mod statistics;
 pub mod stroke_state;
@@ -54,6 +55,7 @@ use std::{
 use chrono::{Datelike as _, Timelike as _};
 use futures_util::{SinkExt as _, StreamExt as _};
 use pangya_data::{Catalog, GrandPrixEvent};
+use pangya_domain::SaleShopPurchase;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
@@ -211,6 +213,16 @@ use pangya_protocol::{
 use pangya_protocol::{
     RetailClubSetState, RetailClubStatRequest, RetailClubStatResult, RetailWorkshopLevelUp,
     RetailWorkshopRankUp,
+};
+use pangya_protocol::{
+    RetailSaleShopBuy, RetailSaleShopCancelEdit, RetailSaleShopClose, RetailSaleShopClosed,
+    RetailSaleShopContents, RetailSaleShopEarnings, RetailSaleShopEarningsRequest,
+    RetailSaleShopEditCancelled, RetailSaleShopEditOpened, RetailSaleShopItem, RetailSaleShopLeave,
+    RetailSaleShopLeft, RetailSaleShopName, RetailSaleShopOpenEdit, RetailSaleShopOwner,
+    RetailSaleShopRename, RetailSaleShopRenamed, RetailSaleShopSold, RetailSaleShopStock,
+    RetailSaleShopStockList, RetailSaleShopStocked, RetailSaleShopTransfer,
+    RetailSaleShopTransferBody, RetailSaleShopView, RetailSaleShopViewed, RetailSaleShopVisits,
+    RetailSaleShopVisitsRequest,
 };
 
 /// Client `0x0168`: turn the set into the special set the rank-up offered (empty body;
@@ -3311,6 +3323,70 @@ where
                             } else if self.config.retail_bootstrap
                                 && matches!(
                                     frame.opcode,
+                                    <RetailSaleShopCancelEdit as DecodePacket>::OPCODE
+                                        | <RetailSaleShopClose as DecodePacket>::OPCODE
+                                        | <RetailSaleShopOpenEdit as DecodePacket>::OPCODE
+                                        | <RetailSaleShopView as DecodePacket>::OPCODE
+                                        | <RetailSaleShopLeave as DecodePacket>::OPCODE
+                                        | <RetailSaleShopRename as DecodePacket>::OPCODE
+                                        | <RetailSaleShopVisitsRequest as DecodePacket>::OPCODE
+                                        | <RetailSaleShopEarningsRequest as DecodePacket>::OPCODE
+                                        | <RetailSaleShopStock as DecodePacket>::OPCODE
+                                        | <RetailSaleShopBuy as DecodePacket>::OPCODE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if !commands.admit_count(self.config.limits.room_commands_per_window) {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let handled = if frame.opcode == <RetailSaleShopBuy as DecodePacket>::OPCODE {
+                                    if let Some(economy) = self.config.economy
+                                        && !economy_commands.admit_count(economy.commands_per_window)
+                                    {
+                                        break Err(GameRuntimeError::Limited);
+                                    }
+                                    let Ok(request) = decode_packet_payload::<RetailSaleShopBuy>(
+                                        &frame.payload,
+                                        &CompatibilityProfile::US_852,
+                                        ServiceKind::Game,
+                                    ) else {
+                                        break Err(GameRuntimeError::Protocol);
+                                    };
+                                    let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                    let sequence = inventory_replays
+                                        .sequence(frame.metadata.salt, payload_digest);
+                                    self.buy_from_retail_sale_shop(
+                                        &mut framed,
+                                        established.account_id,
+                                        established.connection_id,
+                                        request,
+                                        inventory_removal_operation_id(
+                                            established.account_id,
+                                            frame.opcode,
+                                            &frame.payload,
+                                            inventory_scope,
+                                            sequence,
+                                        ),
+                                    )
+                                    .await
+                                } else {
+                                    self.handle_retail_sale_shop(
+                                        &mut framed,
+                                        established.account_id,
+                                        established.connection_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                    )
+                                    .await
+                                };
+                                if let Err(error) = handled {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
                                     RetailShopJoin::OPCODE
                                         | RetailMyRoomEnter::OPCODE
                                         | RetailMyRoomInventoryRequest::OPCODE
@@ -4471,7 +4547,9 @@ where
                             .await
                         {
                             Ok(LobbyRouteResult::Snapshot(snapshot)) => Ok(snapshot),
-                            Ok(LobbyRouteResult::ChatAccepted) => Err(RoomError::Closed),
+                            Ok(LobbyRouteResult::ChatAccepted | LobbyRouteResult::SaleShop(_)) => {
+                                Err(RoomError::Closed)
+                            }
                             Err(error) => Err(error),
                         };
                         match initial {
@@ -4605,7 +4683,9 @@ where
                         self.send_result(framed, RoomCommand::Chat, Ok(())).await?;
                         self.observer.chat(GameChatObservation::Accepted);
                     }
-                    Ok(LobbyRouteResult::Snapshot(_)) => return Err(GameRuntimeError::Protocol),
+                    Ok(LobbyRouteResult::Snapshot(_) | LobbyRouteResult::SaleShop(_)) => {
+                        return Err(GameRuntimeError::Protocol);
+                    }
                     Err(error) => {
                         self.send_result(framed, RoomCommand::Chat, Err(error))
                             .await?
@@ -4640,7 +4720,9 @@ where
                             .await?;
                         self.observer.room(GameRoomObservation::StateSent);
                     }
-                    Ok(LobbyRouteResult::ChatAccepted) => return Err(GameRuntimeError::Protocol),
+                    Ok(LobbyRouteResult::ChatAccepted | LobbyRouteResult::SaleShop(_)) => {
+                        return Err(GameRuntimeError::Protocol);
+                    }
                     Err(error) => {
                         self.send_result(framed, RoomCommand::State, Err(error))
                             .await?
@@ -5604,7 +5686,9 @@ where
                     .await?;
                 self.observer.room(observation);
             }
-            Ok(LobbyRouteResult::ChatAccepted) => return Err(GameRuntimeError::Protocol),
+            Ok(LobbyRouteResult::ChatAccepted | LobbyRouteResult::SaleShop(_)) => {
+                return Err(GameRuntimeError::Protocol);
+            }
             Err(error) => self.send_result(framed, command, Err(error)).await?,
         }
         Ok(())
@@ -6087,6 +6171,15 @@ where
                 // is what SuperSS does to a stalled versus player
                 // (`Game Server/GAME/versus_base.cpp:907-973`).
                 RoomEvent::TurnTimedOut => return Err(GameRuntimeError::Timeout),
+                RoomEvent::SaleShop(announcement) => {
+                    self.send_sale_shop_announcement(framed, announcement)
+                        .await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
+                RoomEvent::SaleShopNotice(notice) => {
+                    self.send_sale_shop_notice(framed, notice).await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::StrokeContinueOffer => {
                     self.send(framed, &RetailContinueAloneOffer).await?;
                     return Ok(RoomEventEffect::Remain);
@@ -6587,6 +6680,8 @@ where
                 Ok(RoomEventEffect::Remain)
             }
             RoomEvent::TurnTimedOut => Err(GameRuntimeError::Timeout),
+            // The synthetic protocol has no sale shops.
+            RoomEvent::SaleShop(_) | RoomEvent::SaleShopNotice(_) => Ok(RoomEventEffect::Remain),
             // The synthetic protocol has no continue-alone frame.
             RoomEvent::StrokeContinueOffer => Ok(RoomEventEffect::Remain),
             RoomEvent::Kicked { by } => {
@@ -9605,6 +9700,7 @@ where
                             level: 1,
                             user_id: u32::try_from(target.get()).unwrap_or(0),
                             character,
+                            sale_shop: None,
                         },
                     },
                 )
@@ -12188,6 +12284,448 @@ where
         self.push_retail_unread_mail(framed, account_id).await
     }
 
+    /// Answers one sale shop request (issue #14, client `0x0074`–`0x007C`).
+    ///
+    /// Stock is checked against the seller's inventory here, before the room hears of it: each
+    /// item must be an owned consumable or character part with that many units, priced 1 to
+    /// 9,999,999 Pang. SuperSS checks only the catalog flag and price at this point and the
+    /// ownership at purchase time (`Game Server/GAME/personal_shop.cpp:147-215`); this
+    /// server's catalog has no personal-shop flag, so ownership and kind stand in for it. A
+    /// player outside any room gets no reply, as in SuperSS (`GAME/channel.cpp:15367-15373`).
+    async fn handle_retail_sale_shop(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        connection_id: PlayerConnectionId,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        use sale_shop::{SaleShopCommand, SaleShopReply, codes};
+        fn decode<T: DecodePacket>(payload: &[u8]) -> Result<T, GameRuntimeError> {
+            decode_packet_payload::<T>(payload, &CompatibilityProfile::US_852, ServiceKind::Game)
+                .map_err(|_| GameRuntimeError::Protocol)
+        }
+        let command = match opcode {
+            <RetailSaleShopCancelEdit as DecodePacket>::OPCODE => {
+                decode::<RetailSaleShopCancelEdit>(payload)?;
+                SaleShopCommand::CancelEdit
+            }
+            <RetailSaleShopClose as DecodePacket>::OPCODE => {
+                decode::<RetailSaleShopClose>(payload)?;
+                SaleShopCommand::Close
+            }
+            <RetailSaleShopOpenEdit as DecodePacket>::OPCODE => {
+                decode::<RetailSaleShopOpenEdit>(payload)?;
+                SaleShopCommand::OpenEdit
+            }
+            <RetailSaleShopView as DecodePacket>::OPCODE => {
+                SaleShopCommand::View(decode::<RetailSaleShopView>(payload)?.owner_uid)
+            }
+            <RetailSaleShopLeave as DecodePacket>::OPCODE => {
+                SaleShopCommand::Leave(decode::<RetailSaleShopLeave>(payload)?.owner_uid)
+            }
+            <RetailSaleShopRename as DecodePacket>::OPCODE => {
+                SaleShopCommand::Rename(decode::<RetailSaleShopRename>(payload)?.name)
+            }
+            <RetailSaleShopVisitsRequest as DecodePacket>::OPCODE => {
+                decode::<RetailSaleShopVisitsRequest>(payload)?;
+                SaleShopCommand::Visits
+            }
+            <RetailSaleShopEarningsRequest as DecodePacket>::OPCODE => {
+                decode::<RetailSaleShopEarningsRequest>(payload)?;
+                SaleShopCommand::Earnings
+            }
+            <RetailSaleShopStock as DecodePacket>::OPCODE => {
+                let request = decode::<RetailSaleShopStock>(payload)?;
+                match self.checked_sale_stock(account_id, &request.items).await {
+                    Some(items) => SaleShopCommand::Stock(items),
+                    None => {
+                        return self
+                            .send(framed, &RetailSaleShopStocked::Failed(codes::STOCK_FAILED))
+                            .await;
+                    }
+                }
+            }
+            _ => return Err(GameRuntimeError::Protocol),
+        };
+        let stock_command = matches!(command, SaleShopCommand::Stock(_));
+        let reply = match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::SaleShop(command))
+            .await
+        {
+            Ok(LobbyRouteResult::SaleShop(reply)) => reply,
+            Ok(_) => return Err(GameRuntimeError::Protocol),
+            Err(error) => {
+                tracing::debug!(?error, opcode, "sale shop request outside a room");
+                return Ok(());
+            }
+        };
+        let nickname = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()
+            .and_then(|snapshot| snapshot.profile.nickname)
+            .map(String::into_bytes)
+            .unwrap_or_default();
+        let owner_uid = u32::try_from(account_id.get()).unwrap_or(0);
+        let wire_items = |items: &[sale_shop::SaleShopItem]| -> Vec<RetailSaleShopItem> {
+            items
+                .iter()
+                .map(|item| RetailSaleShopItem {
+                    slot: item.slot,
+                    item_type_id: item.item_type_id,
+                    inventory_id: item.inventory_id,
+                    quantity: item.quantity,
+                    price: item.price,
+                })
+                .collect()
+        };
+        match (opcode, reply) {
+            (_, SaleShopReply::Announced) => Ok(()),
+            (<RetailSaleShopCancelEdit as DecodePacket>::OPCODE, SaleShopReply::Refused(code)) => {
+                self.send(framed, &RetailSaleShopEditCancelled::Failed(code))
+                    .await
+            }
+            (<RetailSaleShopClose as DecodePacket>::OPCODE, SaleShopReply::Refused(code)) => {
+                self.send(framed, &RetailSaleShopClosed::Failed(code)).await
+            }
+            (<RetailSaleShopOpenEdit as DecodePacket>::OPCODE, SaleShopReply::Refused(code)) => {
+                self.send(framed, &RetailSaleShopEditOpened::Failed(code))
+                    .await
+            }
+            (<RetailSaleShopView as DecodePacket>::OPCODE, SaleShopReply::Refused(code)) => {
+                self.send(framed, &RetailSaleShopViewed::Failed(code)).await
+            }
+            (<RetailSaleShopLeave as DecodePacket>::OPCODE, SaleShopReply::Refused(code)) => {
+                self.send(framed, &RetailSaleShopLeft::Failed(code)).await
+            }
+            (<RetailSaleShopRename as DecodePacket>::OPCODE, SaleShopReply::Refused(code)) => {
+                self.send(framed, &RetailSaleShopRenamed::Failed(code))
+                    .await
+            }
+            (
+                <RetailSaleShopVisitsRequest as DecodePacket>::OPCODE,
+                SaleShopReply::Refused(code),
+            ) => self.send(framed, &RetailSaleShopVisits::Failed(code)).await,
+            (
+                <RetailSaleShopEarningsRequest as DecodePacket>::OPCODE,
+                SaleShopReply::Refused(code),
+            ) => {
+                self.send(framed, &RetailSaleShopEarnings::Failed(code))
+                    .await
+            }
+            (_, SaleShopReply::Refused(code)) if stock_command => {
+                self.send(framed, &RetailSaleShopStocked::Failed(code))
+                    .await
+            }
+            (
+                _,
+                SaleShopReply::Viewed {
+                    owner_nickname,
+                    owner_uid,
+                    name,
+                    items,
+                },
+            ) => {
+                self.send(
+                    framed,
+                    &RetailSaleShopViewed::Done(RetailSaleShopContents {
+                        owner_nickname: owner_nickname.into_bytes(),
+                        name,
+                        owner_uid,
+                        items: wire_items(&items),
+                    }),
+                )
+                .await
+            }
+            (_, SaleShopReply::Left) => self.send(framed, &RetailSaleShopLeft::Done(())).await,
+            (_, SaleShopReply::Visits(count)) => {
+                self.send(framed, &RetailSaleShopVisits::Done(count)).await
+            }
+            (_, SaleShopReply::Earnings(pang)) => {
+                self.send(framed, &RetailSaleShopEarnings::Done(pang)).await
+            }
+            (_, SaleShopReply::Stocked(items)) => {
+                self.send(
+                    framed,
+                    &RetailSaleShopStocked::Done(RetailSaleShopStockList {
+                        owner_nickname: nickname,
+                        owner_uid,
+                        items: wire_items(&items),
+                    }),
+                )
+                .await
+            }
+            (
+                _,
+                SaleShopReply::Refused(_) | SaleShopReply::Reserved { .. } | SaleShopReply::Applied,
+            ) => Err(GameRuntimeError::Protocol),
+        }
+    }
+
+    /// Buys from a sale shop for client `0x007D`: the room holds the units, the repository
+    /// moves Pang and the item between the two accounts, then the room credits the shop and
+    /// tells its owner and visitors (`0x00EC` to the seller, `0x00ED` to the shop) while the
+    /// buyer gets its own `0x00EC` (SuperSS `Game Server/GAME/personal_shop.cpp:395-644`). A
+    /// sale that fails to commit puts the units back.
+    async fn buy_from_retail_sale_shop(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        connection_id: PlayerConnectionId,
+        request: RetailSaleShopBuy,
+        operation_id: EconomyOperationId,
+    ) -> Result<(), GameRuntimeError> {
+        use sale_shop::{SaleShopCommand, SaleShopItem, SaleShopReply, codes};
+        let refuse = |code| RetailSaleShopTransfer::Failed(code);
+        let wanted = SaleShopItem {
+            slot: request.item.slot,
+            item_type_id: request.item.item_type_id,
+            inventory_id: request.item.inventory_id,
+            quantity: request.item.quantity,
+            price: request.item.price,
+        };
+        let route = |command| {
+            self.lobby
+                .route(connection_id, LobbyRoomCommand::SaleShop(command))
+        };
+        let (owner_uid, held) = match route(SaleShopCommand::Reserve {
+            owner_uid: request.owner_uid,
+            item: wanted,
+        })
+        .await
+        {
+            Ok(LobbyRouteResult::SaleShop(SaleShopReply::Reserved { owner_uid, item })) => {
+                (owner_uid, item)
+            }
+            Ok(LobbyRouteResult::SaleShop(SaleShopReply::Refused(code))) => {
+                return self.send(framed, &refuse(code)).await;
+            }
+            Ok(_) => return Err(GameRuntimeError::Protocol),
+            Err(error) => {
+                tracing::debug!(?error, "sale shop purchase outside a room");
+                return Ok(());
+            }
+        };
+        let definition = self
+            .catalog
+            .item_definition(ItemTypeId::new(held.item_type_id))
+            .copied();
+        let seller = AccountId::new(i64::from(owner_uid)).ok();
+        let seller_row = InventoryItemId::new(i64::from(held.inventory_id)).ok();
+        let committed = match (definition, seller, seller_row) {
+            (Some(item), Some(seller), Some(seller_inventory_id)) => self
+                .repository
+                .buy_from_sale_shop(SaleShopPurchase {
+                    operation_id,
+                    buyer: account_id,
+                    seller,
+                    seller_inventory_id,
+                    item,
+                    quantity: held.quantity,
+                    unit_price: held.price,
+                })
+                .await
+                .ok()
+                .map(|commit| match commit {
+                    EconomyCommit::Committed(sale) => (sale, item.kind, false),
+                    EconomyCommit::Replayed(sale) => (sale, item.kind, true),
+                }),
+            _ => None,
+        };
+        let Some((sale, kind, replayed)) = committed else {
+            let _released = route(SaleShopCommand::Release {
+                owner_uid,
+                item: held,
+            })
+            .await;
+            return self.send(framed, &refuse(codes::BUY_FAILED)).await;
+        };
+        let kind = if kind == ItemKind::Consumable { 1 } else { 3 };
+        // A replayed frame was already sold and announced: give back what this call held and
+        // answer the buyer again.
+        let _routed = if replayed {
+            route(SaleShopCommand::Release {
+                owner_uid,
+                item: held,
+            })
+            .await
+        } else {
+            route(SaleShopCommand::Settle {
+                owner_uid,
+                item: held,
+                credit: sale.seller_credit,
+                kind,
+            })
+            .await
+        };
+        let bought = sale.buyer_item;
+        let buyer_id = u32::try_from(bought.inventory_id.get()).unwrap_or(0);
+        self.send(
+            framed,
+            &RetailSaleShopTransfer::Done(RetailSaleShopTransferBody {
+                removed: false,
+                pang: sale.buyer_pang,
+                item: RetailSaleShopItem {
+                    inventory_id: buyer_id,
+                    ..request.item
+                },
+                kind,
+                row: RetailInventoryItem {
+                    item_id: buyer_id,
+                    item_type_id: held.item_type_id,
+                    quantity: held.quantity,
+                    class: sale_shop_row_class(kind),
+                    club: None,
+                },
+            }),
+        )
+        .await
+    }
+
+    /// Checks a stock request against the seller's inventory; `None` refuses it.
+    async fn checked_sale_stock(
+        &self,
+        account_id: AccountId,
+        items: &[RetailSaleShopItem],
+    ) -> Option<Vec<sale_shop::SaleShopItem>> {
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let mut checked = Vec::with_capacity(items.len());
+        for (slot, item) in items.iter().enumerate() {
+            let owned = snapshot
+                .inventory
+                .iter()
+                .find(|row| row.id.get() == i64::from(item.inventory_id))?;
+            let kind = self.catalog.item_definition(owned.item_type_id)?.kind;
+            let quantity = item.quantity.max(1);
+            let listed_twice = items[..slot]
+                .iter()
+                .any(|earlier| earlier.inventory_id == item.inventory_id);
+            if owned.item_type_id.get() != item.item_type_id
+                || owned.quantity < quantity
+                || !matches!(kind, ItemKind::Consumable | ItemKind::CharacterPart)
+                || !(1..=sale_shop::MAX_UNIT_PRICE).contains(&item.price)
+                || listed_twice
+            {
+                return None;
+            }
+            checked.push(sale_shop::SaleShopItem {
+                slot: u32::try_from(slot).ok()?,
+                item_type_id: item.item_type_id,
+                inventory_id: item.inventory_id,
+                quantity,
+                price: item.price,
+            });
+        }
+        Some(checked)
+    }
+
+    async fn send_sale_shop_notice(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        notice: &sale_shop::SaleShopNotice,
+    ) -> Result<(), GameRuntimeError> {
+        use sale_shop::SaleShopNotice;
+        let wire = |item: &sale_shop::SaleShopItem| RetailSaleShopItem {
+            slot: item.slot,
+            item_type_id: item.item_type_id,
+            inventory_id: item.inventory_id,
+            quantity: item.quantity,
+            price: item.price,
+        };
+        match notice {
+            SaleShopNotice::Sold {
+                owner_nickname,
+                owner_uid,
+                item,
+                sold_out,
+            } => {
+                self.send(
+                    framed,
+                    &RetailSaleShopSold {
+                        owner_nickname: owner_nickname.as_bytes().to_vec(),
+                        owner_uid: *owner_uid,
+                        item: wire(item),
+                        sold_out: *sold_out,
+                    },
+                )
+                .await
+            }
+            SaleShopNotice::Paid { item, credit, kind } => {
+                self.send(
+                    framed,
+                    &RetailSaleShopTransfer::Done(RetailSaleShopTransferBody {
+                        removed: true,
+                        pang: *credit,
+                        item: wire(item),
+                        kind: *kind,
+                        row: RetailInventoryItem {
+                            item_id: item.inventory_id,
+                            item_type_id: item.item_type_id,
+                            quantity: item.quantity,
+                            class: sale_shop_row_class(*kind),
+                            club: None,
+                        },
+                    }),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn send_sale_shop_announcement(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        announcement: &sale_shop::SaleShopAnnouncement,
+    ) -> Result<(), GameRuntimeError> {
+        use sale_shop::SaleShopAnnouncement as Announced;
+        let owner = |nickname: &str, uid: u32| RetailSaleShopOwner {
+            nickname: nickname.as_bytes().to_vec(),
+            uid,
+        };
+        match announcement {
+            Announced::EditOpened { nickname, uid } => {
+                self.send(
+                    framed,
+                    &RetailSaleShopEditOpened::Done(owner(nickname, *uid)),
+                )
+                .await
+            }
+            Announced::EditCancelled { nickname } => {
+                self.send(
+                    framed,
+                    &RetailSaleShopEditCancelled::Done(nickname.as_bytes().to_vec()),
+                )
+                .await
+            }
+            Announced::Closed { nickname, uid } => {
+                self.send(framed, &RetailSaleShopClosed::Done(owner(nickname, *uid)))
+                    .await
+            }
+            Announced::Renamed {
+                name,
+                uid,
+                nickname,
+            } => {
+                self.send(
+                    framed,
+                    &RetailSaleShopRenamed::Done(RetailSaleShopName {
+                        name: name.clone(),
+                        owner_uid: *uid,
+                        owner_nickname: nickname.as_bytes().to_vec(),
+                    }),
+                )
+                .await
+            }
+        }
+    }
+
     async fn send_papel(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -14670,6 +15208,7 @@ fn retail_room_player(slot: usize, member: &MemberSnapshot) -> RetailRoomPlayer 
             mastery: member.card().character_progress.mastery,
             cards: member.card().character_progress.cards,
         },
+        sale_shop: member.sale_shop().map(<[u8]>::to_vec),
     }
 }
 
@@ -14974,6 +15513,16 @@ const LOCKER_DEPOSIT_NOT_OWNED: u32 = 5_100_403 & 0xffff;
 const LOCKER_DEPOSIT_FAILED: u32 = 5_100_400;
 const LOCKER_WITHDRAW_NOT_STORED: u32 = 5_100_451 & 0xffff;
 const LOCKER_WITHDRAW_FAILED: u32 = 5_100_450;
+/// The inventory row class a sale shop transfer shows: consumables as consumables, the rest
+/// (parts) as miscellaneous.
+const fn sale_shop_row_class(kind: u8) -> RetailInventoryClass {
+    if kind == 1 {
+        RetailInventoryClass::Consumable
+    } else {
+        RetailInventoryClass::Miscellaneous
+    }
+}
+
 /// Items per locker page (SuperSS `DL_LIMIT_ITEM_PER_PAGE`, `GAME/channel.cpp:14445`).
 const LOCKER_PAGE_ITEMS: usize = 20;
 

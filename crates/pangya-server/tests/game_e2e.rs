@@ -62,6 +62,8 @@ use uuid::Uuid;
 
 #[path = "game_e2e/locker.rs"]
 mod locker;
+#[path = "game_e2e/sale_shop.rs"]
+mod sale_shop;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short

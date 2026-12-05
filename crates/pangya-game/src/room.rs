@@ -33,6 +33,10 @@ use crate::{
     match_state::{
         RelayDisposition, SoloMatchError, SoloMatchPhase, SoloMatchState, SoloStartPlan,
     },
+    sale_shop::{
+        self, SaleShopAnnouncement, SaleShopCommand, SaleShopReply, SaleShops, ShopActor,
+        ShopMember,
+    },
     stroke_state::{
         StrokeDeadline, StrokeDeadlineOutcome, StrokeHoleOutOutcome, StrokeLoadingOutcome,
         StrokeMatchError, StrokeMatchPhase, StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan,
@@ -229,6 +233,10 @@ pub enum RoomEvent {
     /// This connection let its turn run out and was forfeited; it is dropped, as SuperSS drops a
     /// stalled versus player's socket (`Game Server/GAME/versus_base.cpp:907-973`).
     TurnTimedOut,
+    /// A sale shop opened, closed, finished editing or was renamed (issue #14).
+    SaleShop(SaleShopAnnouncement),
+    /// A sale, as one member hears it (issue #14).
+    SaleShopNotice(crate::sale_shop::SaleShopNotice),
     /// The owner removed this connection.
     Kicked {
         /// Authoritative owner projection.
@@ -909,6 +917,8 @@ struct RoomState {
     /// wire event for members that already received it.
     stroke_terminal: Option<StrokeTerminal>,
     deadlines: DeadlineScheduler,
+    /// Player sale shops (issue #14), kept in memory as SuperSS does.
+    sale_shops: SaleShops,
 }
 
 #[derive(Clone, Copy)]
@@ -955,6 +965,7 @@ impl RoomState {
             stroke_persistence_control_delivered: false,
             stroke_terminal: None,
             deadlines: DeadlineScheduler::default(),
+            sale_shops: SaleShops::default(),
         }
     }
 
@@ -1020,8 +1031,60 @@ impl RoomState {
     fn snapshot(&self) -> RoomSnapshot {
         RoomSnapshot::new(
             self.summary(),
-            self.members.iter().map(Member::snapshot).collect(),
+            self.members
+                .iter()
+                .map(|member| {
+                    member
+                        .snapshot()
+                        .with_sale_shop(self.sale_shops.sign(member.identity.connection_id))
+                })
+                .collect(),
         )
+    }
+
+    /// Applies one sale shop request (issue #14) and tells the whole room what changed.
+    fn sale_shop(
+        &mut self,
+        caller: PlayerConnectionId,
+        command: SaleShopCommand,
+    ) -> Result<SaleShopReply, RoomError> {
+        let index = self.member_index(caller).ok_or(RoomError::NotMember)?;
+        let uid = |member: &Member| u32::try_from(member.identity.account_id.get()).unwrap_or(0);
+        let actor = ShopActor {
+            connection_id: caller,
+            uid: uid(&self.members[index]),
+            nickname: self.members[index].identity.nickname.display().to_owned(),
+        };
+        let members: Vec<ShopMember<'_>> = self
+            .members
+            .iter()
+            .map(|member| ShopMember {
+                connection_id: member.identity.connection_id,
+                uid: uid(member),
+                nickname: member.identity.nickname.display(),
+            })
+            .collect();
+        let lounge = self.settings.profile().mode == sale_shop::LOUNGE_MODE;
+        let capacity = self.settings.max_members();
+        let mut shops = std::mem::take(&mut self.sale_shops);
+        let (reply, announcement, notices) =
+            shops.apply_with_notices(&actor, command, lounge, capacity, &members);
+        drop(members);
+        self.sale_shops = shops;
+        if let Some(announcement) = announcement {
+            for member in &self.members {
+                let _delivered = self.deliver(member, RoomEvent::SaleShop(announcement.clone()));
+            }
+        }
+        for (to, notice) in notices {
+            if let Some(member) = self
+                .member_index(to)
+                .and_then(|index| self.members.get(index))
+            {
+                let _delivered = self.deliver(member, RoomEvent::SaleShopNotice(notice));
+            }
+        }
+        Ok(reply)
     }
 
     #[cfg(test)]
@@ -1090,6 +1153,7 @@ impl RoomState {
             .ok_or(RoomError::NotMember)?;
         let removed_owner = self.members[index].owner;
         self.members.remove(index);
+        self.sale_shops.remove_member(connection_id);
         if self.members.is_empty() {
             return Ok(None);
         }
@@ -1227,6 +1291,7 @@ impl RoomState {
         let target_index = self.member_index(target).ok_or(RoomError::MemberNotFound)?;
         let owner = self.members[caller_index].snapshot();
         let target = self.members.remove(target_index);
+        self.sale_shops.remove_member(target.identity.connection_id);
         let _delivered = self.deliver(&target, RoomEvent::Kicked { by: owner });
         Ok(self.snapshot())
     }
@@ -2381,6 +2446,11 @@ enum RoomCommand {
         text: ChatText,
         reply: oneshot::Sender<Result<(), RoomError>>,
     },
+    SaleShop {
+        caller: PlayerConnectionId,
+        command: SaleShopCommand,
+        reply: oneshot::Sender<Result<SaleShopReply, RoomError>>,
+    },
     EquipmentAnnounce {
         announce: pangya_protocol::RetailEquipmentAnnounce,
         reply: oneshot::Sender<Result<(), RoomError>>,
@@ -2821,6 +2891,21 @@ impl RoomHandle {
             card,
             character_id,
             character_iff_id,
+            reply,
+        })?;
+        receive.await.map_err(|_| RoomError::Closed)?
+    }
+
+    /// Applies one sale shop request (issue #14).
+    pub async fn sale_shop(
+        &self,
+        caller: PlayerConnectionId,
+        command: SaleShopCommand,
+    ) -> Result<SaleShopReply, RoomError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_normal(RoomCommand::SaleShop {
+            caller,
+            command,
             reply,
         })?;
         receive.await.map_err(|_| RoomError::Closed)?
@@ -3593,6 +3678,15 @@ async fn handle_normal(
             reply,
         } => {
             let _ignored = reply.send(state.chat(caller, text));
+            true
+        }
+        RoomCommand::SaleShop {
+            caller,
+            command,
+            reply,
+        } => {
+            let result = state.sale_shop(caller, command);
+            let _ignored = reply.send(result);
             true
         }
         RoomCommand::EquipmentAnnounce { announce, reply } => {

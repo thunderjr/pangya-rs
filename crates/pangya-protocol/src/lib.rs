@@ -36,6 +36,7 @@ mod us852_match_statistics;
 mod us852_papel;
 mod us852_quest;
 mod us852_room;
+mod us852_sale_shop;
 mod us852_scratchy;
 mod us852_tiki;
 mod writer;
@@ -272,6 +273,16 @@ pub use us852_room::{
     RetailRoomType, RetailShopJoin, RetailShopJoined, RetailSlotAssignItem, RetailTeam,
     RetailTeamChange, RetailTeamChangeAnnounce, RetailUccUploadKeyRefusal, RoomCensusKind,
     RoomJoinRejection, RoomListKind, RoomPlayerFlags,
+};
+pub use us852_sale_shop::{
+    RetailSaleShopBuy, RetailSaleShopCancelEdit, RetailSaleShopClose, RetailSaleShopClosed,
+    RetailSaleShopContents, RetailSaleShopEarnings, RetailSaleShopEarningsRequest,
+    RetailSaleShopEditCancelled, RetailSaleShopEditOpened, RetailSaleShopItem, RetailSaleShopLeave,
+    RetailSaleShopLeft, RetailSaleShopName, RetailSaleShopOpenEdit, RetailSaleShopOwner,
+    RetailSaleShopRename, RetailSaleShopRenamed, RetailSaleShopSold, RetailSaleShopStock,
+    RetailSaleShopStockList, RetailSaleShopStocked, RetailSaleShopTransfer,
+    RetailSaleShopTransferBody, RetailSaleShopView, RetailSaleShopViewed, RetailSaleShopVisits,
+    RetailSaleShopVisitsRequest, SALE_SHOP_ITEM_BYTES, SALE_SHOP_MAX_ITEMS, SALE_SHOP_NAME_MAX,
 };
 pub use us852_scratchy::{
     RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,

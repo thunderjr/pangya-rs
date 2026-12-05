@@ -1317,6 +1317,42 @@ pub struct LockerPangMoved {
     pub locker_pang: u64,
 }
 
+/// Buy from a player sale shop (issue #14, client `0x007D`): the buyer pays, the seller is
+/// credited less the fee, and the units move from the seller's row to the buyer, once per
+/// operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaleShopPurchase {
+    /// Durable operation key derived from the buyer's authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// Paying account.
+    pub buyer: AccountId,
+    /// Selling account.
+    pub seller: AccountId,
+    /// The seller's row the units come from.
+    pub seller_inventory_id: InventoryItemId,
+    /// The item's catalog definition.
+    pub item: ItemDefinition,
+    /// Units bought.
+    pub quantity: u32,
+    /// Pang per unit.
+    pub unit_price: u64,
+}
+
+/// Durable result of one sale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaleShopPurchased {
+    /// The seller's row, with its units before and after.
+    pub seller_item: MailClaimedItem,
+    /// The buyer's row, with its units before and after.
+    pub buyer_item: MailClaimedItem,
+    /// Pang the buyer paid.
+    pub total: u64,
+    /// Pang the seller received.
+    pub seller_credit: u64,
+    /// Buyer's Pang afterwards.
+    pub buyer_pang: u64,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4715,6 +4751,18 @@ pub trait EconomyRepository: Send + Sync {
         ))))
     }
 
+    /// Buys from a player sale shop, or exactly replays the committed sale. Too little Pang is
+    /// `InsufficientPang`; a seller row that is gone or short is `NotOwned`; a worn part is
+    /// `VersionConflict`; a unique item the buyer already owns is `Incompatible`.
+    fn buy_from_sale_shop(
+        &self,
+        _request: SaleShopPurchase,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<SaleShopPurchased>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
     /// Opens one box, or exactly replays the committed result. Repositories without durable
     /// box support reject it.
     fn open_box(
@@ -6867,6 +6915,7 @@ pub struct MemberSnapshot {
     character_iff_id: Option<u32>,
     team: u8,
     card: MemberCard,
+    sale_shop: Option<Vec<u8>>,
 }
 
 impl MemberSnapshot {
@@ -6891,7 +6940,21 @@ impl MemberSnapshot {
             character_iff_id,
             team: 0,
             card: MemberCard::default(),
+            sale_shop: None,
         }
+    }
+
+    /// Attaches the name of this member's open sale shop, shown over them in the lounge.
+    #[must_use]
+    pub fn with_sale_shop(mut self, name: Option<Vec<u8>>) -> Self {
+        self.sale_shop = name;
+        self
+    }
+
+    /// Name of this member's open sale shop, if any.
+    #[must_use]
+    pub fn sale_shop(&self) -> Option<&[u8]> {
+        self.sale_shop.as_deref()
     }
 
     /// Attaches the room team projection.

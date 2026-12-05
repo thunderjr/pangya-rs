@@ -61,6 +61,7 @@ mod mail;
 mod mastery;
 mod papel;
 mod quests;
+mod sale_shop;
 mod shop_bundles;
 mod statistics;
 mod tiki;

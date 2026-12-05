@@ -972,6 +972,14 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.play_papel_economy(request)))
     }
 
+    fn buy_from_sale_shop(
+        &self,
+        request: pangya_domain::SaleShopPurchase,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::SaleShopPurchased>, EconomyError>>
+    {
+        Box::pin(self.observed(self.buy_from_sale_shop_inner(request)))
+    }
+
     fn locker_state(
         &self,
         account_id: AccountId,
