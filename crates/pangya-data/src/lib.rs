@@ -466,6 +466,17 @@ impl GrandPrixEvent {
     }
 }
 
+/// What one finishing rank of a Grand Prix earns (`GrandPrixRankReward.iff`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrandPrixRankReward {
+    /// The rank, 1 for first.
+    pub rank: u32,
+    /// Items and quantities.
+    pub items: Vec<(u32, u32)>,
+    /// Trophy item.
+    pub trophy: u32,
+}
+
 /// One legacy Tiki shop offer from `PointShop.iff`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PointShopOffer {
@@ -1424,6 +1435,49 @@ impl Catalog {
         .filter(|row| le_u32(row, 0).ok() != Some(0) && le_u32(row, 4).ok() == Some(link))
         .filter_map(|row| le_u32(row, 8).ok())
         .collect()
+    }
+
+    /// Every active AI golfer as `(id, class)`, in table order
+    /// (`GrandPrixAIOptionalData.sff`; SuperSS `IFF::GrandPrixAIOptionalData`,
+    /// `data_iff.h:1029-1051`).
+    #[must_use]
+    pub fn grand_prix_golfers(&self) -> Vec<(u32, u32)> {
+        self.positional_rows(
+            CatalogKind::GrandPrixAiOptionalData,
+            CLIENT_GRAND_PRIX_AI_RECORD_BYTES,
+        )
+        .filter(|row| le_u32(row, 0).ok() != Some(0))
+        .filter_map(|row| Some((le_u32(row, 4).ok()?, le_u32(row, 52).ok()?)))
+        .collect()
+    }
+
+    /// The rank rewards of the Grand Prix linked as `link`, best rank first
+    /// (`GrandPrixRankReward.iff`; SuperSS sorts them by rank and indexes them by finishing
+    /// position, `grand_prix.cpp:55-61`).
+    #[must_use]
+    pub fn grand_prix_rank_rewards(&self, link: u32) -> Vec<GrandPrixRankReward> {
+        let mut rewards: Vec<GrandPrixRankReward> = self
+            .positional_rows(
+                CatalogKind::GrandPrixRankReward,
+                CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES,
+            )
+            .filter(|row| le_u32(row, 0).ok() != Some(0) && le_u32(row, 4).ok() == Some(link))
+            .filter_map(|row| {
+                let items = (0..5)
+                    .filter_map(|index| {
+                        let type_id = le_u32(row, 12 + 4 * index).ok()?;
+                        (type_id != 0).then_some((type_id, le_u32(row, 32 + 4 * index).ok()?))
+                    })
+                    .collect();
+                Some(GrandPrixRankReward {
+                    rank: le_u32(row, 8).ok()?,
+                    items,
+                    trophy: le_u32(row, 72).ok()?,
+                })
+            })
+            .collect();
+        rewards.sort_by_key(|reward| reward.rank);
+        rewards
     }
 
     /// The legacy Tiki shop offer for `type_id`, if `PointShop.iff` lists one.

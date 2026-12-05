@@ -334,6 +334,17 @@ fn the_shipped_client_tables_load() {
     assert_eq!(scheduled.tab(), 1);
     assert!(!scheduled.is_rookie_instance());
     assert_eq!(scheduled.start.minute, 10);
+    // Its field: 990 AI golfers in nine classes, and three rank rewards on a Beginner event.
+    let golfers = catalog.grand_prix_golfers();
+    assert_eq!(golfers.len(), 990);
+    assert_eq!(golfers.iter().filter(|(_, class)| *class == 1).count(), 110);
+    let ranks = catalog.grand_prix_rank_rewards(0x0008_0100);
+    assert_eq!(
+        ranks.iter().map(|reward| reward.rank).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(ranks[0].items, [(0x1a00_0010, 400), (0x1a00_0273, 1)]);
+    assert_eq!(ranks[0].trophy, 0x2f01_0101);
     let power_ring = catalog
         .item_definition(pangya_domain::ItemTypeId::new(0x7000_0000))
         .expect("Power Ring is cataloged");

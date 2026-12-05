@@ -3160,6 +3160,89 @@ impl PlayerRepository for PgRepository {
         }))
     }
 
+    fn record_grand_prix_finish(
+        &self,
+        finish: pangya_domain::GrandPrixFinish,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::GrandPrixFinishRecorded, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            let position =
+                i32::try_from(finish.position).map_err(|_| RepositoryError::CorruptData)?;
+            let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+            let first = sqlx::query(
+                "INSERT INTO grand_prix_finishes (match_id, account_id, event_link, position) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(finish.match_id.get())
+            .bind(finish.account_id.get())
+            .bind(i64::from(finish.event_link))
+            .bind(position)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?
+            .rows_affected()
+                == 1;
+            if !first {
+                transaction.commit().await.map_err(repository_db_error)?;
+                return Ok(pangya_domain::GrandPrixFinishRecorded::default());
+            }
+            let mut granted = Vec::with_capacity(finish.rewards.len());
+            for (index, (definition, quantity)) in finish.rewards.iter().enumerate() {
+                if *quantity == 0 {
+                    continue;
+                }
+                if matches!(definition.stacking, ItemStacking::Unique) {
+                    let owned: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM inventory_items \
+                         WHERE account_id = $1 AND item_type_id = $2)",
+                    )
+                    .bind(finish.account_id.get())
+                    .bind(i64::from(definition.type_id.get()))
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                    if owned {
+                        continue;
+                    }
+                }
+                let quantity = if matches!(definition.stacking, ItemStacking::Unique) {
+                    1
+                } else {
+                    *quantity
+                };
+                granted.push(
+                    crate::mail::grant_claimed_item(
+                        &mut transaction,
+                        finish.account_id,
+                        *definition,
+                        quantity,
+                        &format!("gp.{}.{index}", finish.match_id.get()),
+                    )
+                    .await?,
+                );
+            }
+            let clear_improved = sqlx::query(
+                "INSERT INTO grand_prix_clears (account_id, event_link, best_position) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (account_id, event_link) DO UPDATE \
+                 SET best_position = EXCLUDED.best_position, updated_at = now() \
+                 WHERE grand_prix_clears.best_position > EXCLUDED.best_position",
+            )
+            .bind(finish.account_id.get())
+            .bind(i64::from(finish.event_link))
+            .bind(position)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?
+            .rows_affected()
+                == 1;
+            transaction.commit().await.map_err(repository_db_error)?;
+            Ok(pangya_domain::GrandPrixFinishRecorded {
+                clear_improved,
+                granted,
+            })
+        }))
+    }
+
     fn record_grand_prix_clear(
         &self,
         account_id: AccountId,

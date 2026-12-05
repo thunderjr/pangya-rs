@@ -366,9 +366,15 @@ card, rule and wind, and `RoomGrandPrixInfo` in the room record). Its start spen
 (`0x0216`) and opens with `0x0253 {0}`, and `0x0256` follows the roster. The card plays on the
 solo engine, and a finish records the clear (`0x025A`). `0x017A` leaves with `0x0254`.
 
+The AI field is drawn at start (`GrandPrix::init_bots`, `crates/pangya-game/src/grand_prix.rs`)
+and sent in `0x0256`. At the finish the player is ranked among it, shown on the podium
+(`0x0258`) when in the top three, and paid the event's rewards plus the rank's (`0x0216`), once
+per match (`grand_prix_finishes`, migration 0068).
+
 Still to do:
-- The AI field (`init_bots`), so `0x0256` is empty and a Rookie finish is always first.
-- Rank rewards and trophies (`0x0258`, `0x025C`).
+- Trophies (`0x025C`): their `0x2f` items are not cataloged.
+- The holes' own score ranges and wind in the AI simulation (both fixed; see the module notes).
+- Lifetime statistics for a Grand Prix card, which settles like Practice and records none.
 - Per-hole time limits and short game.
 - The scheduled Beginner, Junior and Senior rooms. These are shared and start on a clock;
   they are refused for now with `0x0670000C`.
