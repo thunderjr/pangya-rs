@@ -98,6 +98,8 @@ pub enum RetailMatchRelay {
     Pause(bool),
     /// A validated equipment effect activation (issue #25), named by the player's account uid.
     Effect(RetailEquipmentEffect),
+    /// Validated comet relief position (`0x0019` → `0x0060`), as `f32` bits.
+    CometRelief([u32; 3]),
 }
 
 /// One equipment effect activation, announced to every participant (SuperSS-Dev
@@ -153,7 +155,8 @@ impl RetailMatchRelay {
             | Self::Club(_)
             | Self::ItemUse { .. }
             | Self::Pause(_)
-            | Self::Effect(_) => &[],
+            | Self::Effect(_)
+            | Self::CometRelief(_) => &[],
         }
     }
 
@@ -200,6 +203,9 @@ pub enum RoomEvent {
         /// Validated text.
         text: ChatText,
     },
+    /// This connection let its turn run out and was forfeited; it is dropped, as SuperSS drops a
+    /// stalled versus player's socket (`Game Server/GAME/versus_base.cpp:907-973`).
+    TurnTimedOut,
     /// The owner removed this connection.
     Kicked {
         /// Authoritative owner projection.
@@ -2141,11 +2147,12 @@ impl RoomState {
                 // frames from its disconnect path (`GAME/versus.cpp:140-156`); send those same
                 // frames to everyone else here.
                 if let Some(timed_out) = active_before
-                    && let Some(nickname) = self
+                    && let Some(member) = self
                         .member_index(timed_out)
                         .and_then(|index| self.members.get(index))
-                        .map(|member| member.identity.nickname.display().to_owned())
                 {
+                    let nickname = member.identity.nickname.display().to_owned();
+                    let _delivered = self.deliver(member, RoomEvent::TurnTimedOut);
                     self.broadcast_match_except(
                         timed_out,
                         RoomEvent::MatchParticipantLeft {
@@ -4134,7 +4141,7 @@ mod tests {
     }
 
     #[test]
-    fn a_three_way_turn_timeout_tells_the_others_who_left_and_passes_the_turn() {
+    fn a_three_way_turn_timeout_drops_the_stalled_player_tells_the_others_and_passes_the_turn() {
         let members = [identity(1), identity(2), identity(3)];
         let (mut state, mut first_events) = state(3, None);
         let (second_tx, mut second_events) = mpsc::channel(64);
@@ -4223,6 +4230,10 @@ mod tests {
         assert!(
             !first.iter().any(left),
             "the stalled player is not told it left"
+        );
+        assert!(
+            first.contains(&RoomEvent::TurnTimedOut),
+            "the stalled player is dropped: {first:?}"
         );
         for (who, events) in [
             (
