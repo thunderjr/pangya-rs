@@ -99,7 +99,7 @@ filename = "Character.iff"
 sha256 = "<digest>"
 kind = "character"      # character | club_set | ball | consumable | character_part | course |
                         # caddie | caddie_item | mascot | card | furniture | skin | hair_style |
-                        # set_item | enchant | quest_item | quest_stuff
+                        # set_item | enchant | quest_item | quest_stuff | achievement
 count = 10
 binding = 0
 version = 13
@@ -109,13 +109,15 @@ record_size = 380
 `Item.iff` maps to `kind = "consumable"`, `Part.iff` to `kind = "character_part"`,
 `Enchant.iff` to `kind = "enchant"`, `QuestItem.iff` to `kind = "quest_item"` and
 `QuestStuff.iff` to `kind = "quest_stuff"` (the daily quest lineup, issue #8; without them
-the lineup is empty). `character`, `club_set`, and `ball` are required; the rest
+the lineup is empty) and `Achievement.iff` to `kind = "achievement"` (issue #9; without it the
+achievement window is empty). `character`, `club_set`, and `ball` are required; the rest
 are optional.
 
 `scripts/author-client-iff.py` (run by `scripts/publish-shop.sh` → `sync-client-shop.sh`)
-writes all seventeen of these tables, the server-only `Enchant.iff`, `QuestItem.iff` and
-`QuestStuff.iff` included, from the authored `pangya_gb.iff`, so a shop publish ships upgrade
-prices and the daily quest tables without a hand-edited manifest.
+writes all eighteen of these tables, the server-only `Enchant.iff`, `QuestItem.iff`,
+`QuestStuff.iff` and `Achievement.iff` included, from the authored `pangya_gb.iff`, so a shop
+publish ships upgrade prices, the daily quest tables and the achievements without a
+hand-edited manifest.
 
 `Enchant.iff` prices character stat upgrades (client `0x0188`, issue #17). Without it every
 upgrade is refused with SuperSS-Dev's "no enchant" status `0x05200504` — the client stays

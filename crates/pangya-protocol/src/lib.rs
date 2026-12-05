@@ -18,6 +18,7 @@ mod profile;
 mod reader;
 mod registry;
 mod social;
+mod us852_achievement;
 mod us852_bootstrap;
 mod us852_character;
 mod us852_inventory;
@@ -121,6 +122,14 @@ pub use social::{
     UserInfoRequest, UserInfoResponse, UserNameInfoResponse, UserRelatedInfoResponse,
     UserSpecialTrophiesInfoResponse, UserStatisticsInfoResponse, UserStatusRequest,
     UserStatusResponse, UserTrophiesInfoResponse, Whisper, WhisperRefusalResponse, WhisperResponse,
+};
+pub use us852_achievement::{
+    RETAIL_ACHIEVEMENT_GROUPS_PER_PACKET, RETAIL_ACHIEVEMENT_PROGRESS_PER_PACKET,
+    RETAIL_COUNTERS_PER_PACKET, RetailAchievementGroup, RetailAchievementList,
+    RetailAchievementProgress, RetailAchievementProgressList, RetailAchievementStatus,
+    RetailAchievementStatusRequest, RetailAchievementStatusResult, RetailAchievementUpdate,
+    RetailClearedObjective, RetailCounter, RetailCounterList, RetailObjectiveProgress,
+    RetailObjectivesCleared,
 };
 pub use us852_bootstrap::{
     CHANNEL_NAME_BYTES, CHARACTER_AUX_PARTS, CHARACTER_BLOCK_BYTES, CHARACTER_CARDS,

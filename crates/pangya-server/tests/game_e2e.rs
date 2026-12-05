@@ -63,7 +63,7 @@ const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short
 /// product deadlines, so a missing expected packet fails deterministically instead of hanging.
 /// Frames the retail bootstrap emits before the client is in the lobby.
-const RETAIL_BOOTSTRAP_FRAMES: usize = 11;
+const RETAIL_BOOTSTRAP_FRAMES: usize = 13;
 
 const E2E_RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -6482,8 +6482,8 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     .await;
 
     // Three progress ticks, the full reply, then roster/caddie/equipment/inventory, the
-    // channel list, and finally the two balances the lobby header reads. Order is what keeps
-    // the client off its loading screen.
+    // channel list, the counter and achievement lists, and finally the two balances the lobby
+    // header reads. Order is what keeps the client off its loading screen.
     let mut seen = Vec::new();
     for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
         let (opcode, body) = receive_packet(&mut stream, key).await;
@@ -6493,9 +6493,14 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(
         opcodes,
         vec![
-            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x0095, 0x0096
+            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x021d, 0x021e,
+            0x0095, 0x0096
         ]
     );
+    // This catalog ships no Achievement.iff and the player has no quests yet: each list is one
+    // packet with nothing pending (PacketDoc `server/021d.ksy`, `021e.ksy`).
+    assert_eq!(seen[9].1, vec![0; 12]);
+    assert_eq!(seen[10].1, vec![0; 12]);
 
     // The three control frames are progress ticks 0..2.
     for (index, expected) in [0_u8, 1, 2].into_iter().enumerate() {
@@ -6602,6 +6607,18 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(&state[0..4], &[0; 4]);
     assert_ne!(&state[4..8], &[0; 4]);
     assert_eq!(&state[8..], &[0; 12]);
+
+    // Issue #9: the achievement window (`0x0157`) is answered with `0x022D` pages, none for a
+    // player without achievements, then `0x022C {0}`; a malformed request is `0x022C {1}` and
+    // neither closes the session.
+    let own = u32::try_from(account.account.id.get()).expect("user id");
+    send_packet(&mut stream, key, 7, 0x0157, &own.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x022c, vec![0; 4]));
+    send_packet(&mut stream, key, 8, 0x0157, &[1, 2]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022c, vec![1, 0, 0, 0])
+    );
 
     let rendered = metrics.render();
     for action in ["disconnected", "ignored", "captured", "strike_limit"] {
@@ -11220,6 +11237,31 @@ fn daily_quest_catalog() -> Catalog {
             stuff(0x7480_0003, 0x6c40_000a, 3),
         ],
     );
+    // One achievement at the PAK's real 1,512-byte width (issue #9), tracking the second
+    // objective with the first as its accumulating base.
+    let mut achievement = record(0x4c00_0001, pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES);
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_BASE_OBJECTIVE_OFFSET,
+        0x7480_0001,
+    );
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET,
+        0x7480_0002,
+    );
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET + 4,
+        0x7480_0001,
+    );
+    manifest += &stat_client_table(
+        &base,
+        "achievement.bin",
+        "achievement",
+        pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES,
+        &[achievement],
+    );
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("quest catalog");
@@ -11276,6 +11318,37 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
     let (mut stream, key, _) =
         connect_retail_with_roster(&pool, address, account_id, "RetailQuest").await;
 
+    // Issue #9: login created the catalog's one achievement, and the window lists it with both
+    // objectives at zero, in catalog order, then opens with `0x022C {0}`.
+    let achievements: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_quests WHERE account_id = $1 AND kind = 'achievement'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("achievements");
+    assert_eq!(achievements, 1);
+    let own = u32::try_from(account_id.get()).expect("user id");
+    send_packet(&mut stream, key, 2, 0x0157, &own.to_le_bytes()).await;
+    let (opcode, page) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x022d);
+    assert_eq!(page.len(), 12 + 12 + 2 * 12);
+    assert_eq!(
+        (
+            le_u32_at(&page, 0),
+            le_u32_at(&page, 4),
+            le_u32_at(&page, 8)
+        ),
+        (0, 1, 1)
+    );
+    assert_eq!(le_u32_at(&page, 12), 0x4c00_0001);
+    assert_eq!(le_u32_at(&page, 20), 2);
+    assert_eq!(
+        (le_u32_at(&page, 24), le_u32_at(&page, 36)),
+        (0x7480_0002, 0x7480_0001)
+    );
+    assert_eq!(receive_packet(&mut stream, key).await, (0x022c, vec![0; 4]));
+
     // Status: three one-step quest announcements, then the lineup.
     send_packet(&mut stream, key, 3, 0x0151, &[]).await;
     let (opcode, update) = receive_packet(&mut stream, key).await;
@@ -11299,12 +11372,13 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
         0,
         "nothing removed on the first lineup"
     );
-    let stored: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
-            .bind(account_id.get())
-            .fetch_one(&pool)
-            .await
-            .expect("stored quests");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_quests WHERE account_id = $1 AND kind = 'daily'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("stored quests");
     assert_eq!(stored, 3);
 
     // Opening the panel again the same day announces nothing new.
@@ -11337,12 +11411,17 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
         (0x0227, 500_050, 0)
     );
 
-    // Complete it (progress hooks are not wired yet), then claim: reward then 0x0227.
-    sqlx::query("UPDATE player_quest_counters SET value = target WHERE account_id = $1")
-        .bind(account_id.get())
-        .execute(&pool)
-        .await
-        .expect("complete");
+    // Complete it directly (the match hooks are exercised by the evaluator's unit tests), then
+    // claim: reward then 0x0227.
+    sqlx::query(
+        "UPDATE player_quest_counters c SET value = target FROM player_quests q \
+         WHERE c.account_id = $1 AND q.account_id = c.account_id AND q.id = c.quest_id \
+           AND q.kind = 'daily'",
+    )
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("complete");
     send_packet(&mut stream, key, 7, 0x0153, &quest_ids_body(&ids[..1])).await;
     let (opcode, update) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0216);
@@ -11388,12 +11467,13 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
         receive_packet(&mut stream, key).await,
         (0x0228, vec![1, 0, 0, 0, 0, 0, 0, 0])
     );
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
-            .bind(account_id.get())
-            .fetch_one(&pool)
-            .await
-            .expect("remaining quests");
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_quests WHERE account_id = $1 AND kind = 'daily'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("remaining quests");
     assert_eq!(remaining, 0);
 
     // The connection still serves the panel.
