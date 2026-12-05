@@ -804,6 +804,9 @@ struct ConnectionMatchContext {
     stroke: Option<ConnectionStrokeContext>,
     /// One-based hole currently loading/playing in a retail card.
     solo_hole: u8,
+    /// A practice card moved to its next hole and the client is loading it: the hole's
+    /// introduction waits for that load's `0x0011`.
+    solo_intro_pending: bool,
     /// Weather and wind for the hole being loaded, withheld until the room actor hands out
     /// the first turn.
     ///
@@ -7351,6 +7354,25 @@ where
                 .await?;
                 Ok(GameState::InRoom)
             }
+            // The next hole of a practice card has loaded: introduce it exactly as the first
+            // hole is introduced — weather and wind, `0x0053`, then the rate tables. A `0x0011`
+            // with no hole waiting (a repeat) changes nothing.
+            (GameState::InMatch, RETAIL_C2S_HOLE_LOAD_FINISHED) => {
+                if std::mem::take(&mut match_context.solo_intro_pending) {
+                    if let Some(atmosphere) = match_context.atmosphere {
+                        self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                    }
+                    self.send(
+                        framed,
+                        &RetailPlayerStartHole {
+                            connection_id: u32::try_from(identity.connection_id.get()).unwrap_or(0),
+                        },
+                    )
+                    .await?;
+                    self.send_retail_hole_rate_tables(framed).await?;
+                }
+                Ok(state)
+            }
             (GameState::InMatchLoading, RETAIL_C2S_HOLE_LOAD_FINISHED) => {
                 let mark = match self
                     .lobby
@@ -7461,26 +7483,21 @@ where
                 let commit = match prepared {
                     Ok(LobbySoloRouteResult::Commit(commit)) => commit,
                     Ok(LobbySoloRouteResult::Applied) => {
-                        // The actor has advanced to the next hole. The wire has no new
-                        // MatchInfo frame here: 0x0053 starts the next card entry and the
-                        // atmosphere/rate frames follow it, exactly as on the first hole.
+                        // The actor has advanced to the next hole. `0x0065` is the whole answer
+                        // to the finish: the client now loads the next hole and reports it with
+                        // `0x0011`, and only then is the hole introduced. pangbox's `endHole`
+                        // sends `ServerRoomFinishHole` alone and `startHole` runs from
+                        // `ClientReadyStartHole` (`game/room/room.go:767-777`, `:558-565`;
+                        // `game/server/conn.go:291-294`); SuperSS answers each hole's `0x0011`
+                        // with its `0x0053` (`GAME/tourney_base.cpp:242-276`). Introducing the
+                        // hole here instead left the real client acknowledging a hole it had not
+                        // loaded and never asking for its first shot.
                         match_context.solo_hole = match_context.solo_hole.saturating_add(1);
                         match_context.tally.finish_hole(*strokes);
                         // The actor's per-hole sequence restarts at one; this counter mirrors
                         // that sequence for the retail practice adapter, not the card total.
                         *strokes = 0;
-                        let connection = u32::try_from(identity.connection_id.get()).unwrap_or(0);
-                        if let Some(atmosphere) = match_context.atmosphere {
-                            self.send_retail_hole_atmosphere(framed, atmosphere).await?;
-                        }
-                        self.send(
-                            framed,
-                            &RetailPlayerStartHole {
-                                connection_id: connection,
-                            },
-                        )
-                        .await?;
-                        self.send_retail_hole_rate_tables(framed).await?;
+                        match_context.solo_intro_pending = true;
                         return Ok(state);
                     }
                     Ok(_) => return Err(GameRuntimeError::Protocol),
