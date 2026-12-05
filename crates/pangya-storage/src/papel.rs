@@ -1,4 +1,4 @@
-//! Papel Shuffle and Big Papel plays (issue #13).
+//! Papel Shuffle, Big Papel and Scratchy plays (issue #13).
 
 use pangya_domain::{
     EconomyCommit, EconomyError, MailClaimedItem, PapelPayment, PapelPlay, PapelPlayed,
@@ -119,9 +119,11 @@ impl PgRepository {
         }
         lock_economy_account(&mut transaction, request.account_id).await?;
         let pang = lock_profile_pang(&mut transaction, request.account_id).await?;
+        // A price of zero means a play item is required.
         let (coupons, price) = match request.payment {
             PapelPayment::Pang(price) => (Vec::new(), price),
             PapelPayment::CouponOrPang { coupons, pang } => (coupons.to_vec(), pang),
+            PapelPayment::Item { items } => (items.to_vec(), 0),
         };
         let mut coupon = None;
         for coupon_type in coupons {
@@ -162,6 +164,8 @@ impl PgRepository {
                 .map_err(economy_db_error)?;
             }
             (0_i64, pang, Some(claimed(id, type_id, quantity, after)?))
+        } else if price == 0 {
+            return Err(EconomyError::NotOwned);
         } else {
             let cost = i64::try_from(price).map_err(|_| EconomyError::Invalid)?;
             if cost <= 0 {

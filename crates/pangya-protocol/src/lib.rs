@@ -31,6 +31,7 @@ mod us852_match_statistics;
 mod us852_papel;
 mod us852_quest;
 mod us852_room;
+mod us852_scratchy;
 mod writer;
 
 pub use codec::{CodecLimits, FrameCodec, FrameMetadata, InboundFrame, OutboundFrame};
@@ -228,6 +229,11 @@ pub use us852_room::{
     RetailRoomState, RetailRoomStatus, RetailRoomType, RetailShopJoin, RetailShopJoined,
     RetailSlotAssignItem, RetailTeam, RetailTeamChange, RetailTeamChangeAnnounce,
     RetailUccUploadKeyRefusal, RoomCensusKind, RoomJoinRejection, RoomListKind, RoomPlayerFlags,
+};
+pub use us852_scratchy::{
+    RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,
+    RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused,
+    SCRATCHY_SERIAL_REFUSED,
 };
 pub use writer::PacketWriter;
 
