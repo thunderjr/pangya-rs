@@ -14701,3 +14701,127 @@ async fn game_retail_club_workshop_tools(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #25: equipment effect activations in a two-player match. A worn, owned wing (`0x0138`)
+/// and earcuff (`0x0171`) and the paws (`0x015C`) are announced to both players by account uid
+/// (`0x0203`, `0x024C`, `0x0236`); an unworn wing is dropped in silence; an unworn glove
+/// (`0x0180`) and any ring (`0x015D`) are refused to the sender alone; and a cut-in (`0x00E5`)
+/// or Japan-only ring (`0x0196`) leaves the session alive.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
+    const WING: u32 = 0x0800_7001;
+    const EARCUFF: u32 = 0x0800_7002;
+    let mut pair = retail_two_player_match(&pool, "Fx", true).await;
+    let (host_account, character): (i64, i64) = sqlx::query_as(
+        "SELECT a.id, p.selected_character_id FROM accounts a \
+         JOIN profiles p ON p.account_id = a.id WHERE a.username_display = 'FxHost'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("host");
+    for (slot, type_id) in [(5_i16, WING), (6, EARCUFF)] {
+        let item: i64 = sqlx::query_scalar(
+            "INSERT INTO inventory_items \
+             (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, 1, 'character_part') RETURNING id",
+        )
+        .bind(host_account)
+        .bind(i64::from(type_id))
+        .bind(format!("fx.part.{slot}"))
+        .fetch_one(&pool)
+        .await
+        .expect("part");
+        sqlx::query(
+            "INSERT INTO character_part_slots \
+             (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(host_account)
+        .bind(character)
+        .bind(slot)
+        .bind(item)
+        .bind(i64::from(type_id))
+        .execute(&pool)
+        .await
+        .expect("worn");
+    }
+    let uid = u32::try_from(host_account).expect("uid");
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        6,
+        0x0138,
+        &WING.to_le_bytes(),
+    )
+    .await;
+    send_packet(&mut pair.host, pair.host_key, 7, 0x015c, &[]).await;
+    let mut earcuff = EARCUFF.to_le_bytes().to_vec();
+    earcuff.push(1);
+    earcuff.extend_from_slice(&0.75_f32.to_le_bytes());
+    send_packet(&mut pair.host, pair.host_key, 8, 0x0171, &earcuff).await;
+    let mut announced = words(&[0, EARCUFF, uid]);
+    announced.push(1);
+    announced.extend_from_slice(&0.75_f32.to_le_bytes());
+    let expected = vec![
+        (0x0203, words(&[uid, WING])),
+        (0x0236, words(&[uid])),
+        (0x024c, announced),
+    ];
+    for (stream, key, who) in [
+        (&mut pair.host, pair.host_key, "host"),
+        (&mut pair.guest, pair.guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(frames, expected, "{who} sees each worn effect once");
+    }
+
+    // An unworn wing is dropped; an unworn glove and a ring are refused to the host alone.
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        9,
+        0x0138,
+        &0x0800_7003_u32.to_le_bytes(),
+    )
+    .await;
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        10,
+        0x0180,
+        &0x0800_7004_u32.to_le_bytes(),
+    )
+    .await;
+    let mut ring = 0x7000_0001_u32.to_le_bytes().to_vec();
+    ring.extend_from_slice(&5_u32.to_le_bytes());
+    ring.push(1);
+    send_packet(&mut pair.host, pair.host_key, 11, 0x015d, &ring).await;
+    // Neither a cut-in nor a Japan-only ring is answered, and neither ends the session.
+    send_packet(&mut pair.host, pair.host_key, 12, 0x00e5, &[0; 15]).await;
+    send_packet(&mut pair.host, pair.host_key, 13, 0x0196, &[0; 4]).await;
+    send_packet(&mut pair.host, pair.host_key, 14, 0x015c, &[]).await;
+    assert_eq!(
+        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        vec![
+            (0x0265, words(&[0x0037_0000])),
+            (0x0237, words(&[0x0033_0000])),
+            (0x0236, words(&[uid])),
+        ]
+    );
+    assert_eq!(
+        drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(900)).await,
+        vec![(0x0236, words(&[uid]))],
+        "the guest sees only the paws"
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
+}

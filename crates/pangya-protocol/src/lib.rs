@@ -25,6 +25,7 @@ mod us852_caddie;
 mod us852_card;
 mod us852_character;
 mod us852_club;
+mod us852_effects;
 mod us852_inventory;
 mod us852_mail;
 mod us852_match;
@@ -180,6 +181,12 @@ pub use us852_club::{
     RetailWorkshopLevelUndone, RetailWorkshopLevelUp, RetailWorkshopRankUp, RetailWorkshopRanked,
     RetailWorkshopTransfer, RetailWorkshopTransformDeclined, RetailWorkshopTransformOffer,
     RetailWorkshopTransformed, rank_refusal, tool_refusal, workshop_refusal,
+};
+pub use us852_effects::{
+    RETAIL_CUT_IN_ACTIVATE, RETAIL_JP_RING_ACTIVATIONS, RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE,
+    RETAIL_RING_SET_ACTIVATE, RetailEarcuffActivate, RetailEarcuffActivated, RetailGloveActivate,
+    RetailGloveActivated, RetailPawsActivated, RetailRingRefused, RetailRingSetRefused,
+    RetailWingActivate, RetailWingActivated, effect_refusal,
 };
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,

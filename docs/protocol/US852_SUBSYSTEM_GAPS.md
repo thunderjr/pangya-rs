@@ -192,9 +192,18 @@ card opcode is ever sent.
 | `0x015d` | ring proc / ring effects request | AP:90 (`PLAYER_RING_PROC`); PY:624 (`PLAYER_REQUEST_RING_EFFECTS`) — **absent from PacketDoc client space**, where `0x015d` is a *server* guild response |
 | `0x015c` | "animalhand effect" request | PY only — same collision shape |
 
-Two 852-targeting sources agree on `0x015d`; no permissive source documents the
-body. **Layout unknown.** The rare shop that dispenses rings is `0x0098` (§2.4);
-the ring *inventory* rides the normal `0x0073` container.
+Two 852-targeting sources agree on `0x015d`. SuperSS-Dev documents the body as
+`typeid:u32, effect_value:u32, effect:u8` and the reply `0x0237`
+(`Game Server/GAME/versus_base.cpp:2323-2393`). Issue #25 handles the activation range
+(`crates/pangya-protocol/src/us852_effects.rs`):
+
+- A wing, glove or earcuff is relayed when it is worn and owned.
+- The paws effect is always relayed.
+- A ring is refused, because rings are aux parts and this server neither catalogs nor equips
+  them yet.
+
+The rare shop that dispenses rings is `0x0098` (§2.4); the ring *inventory* rides the normal
+`0x0073` container.
 
 ### 2.7 Caddies and mascots
 
@@ -468,7 +477,7 @@ transaction, idempotency-keyed, checked integers, never packet-provided).
 | **Scratchy** `0x012a`,`0x0070`,`0x0071` | out `0x01eb`; `0x0216`+`0x00dd` | card consumption + audit | same as Papel | **yes** | `ScratchRewardSetting` exists but is **header-only, `count = 0`** in the real client — rewards are server-defined | M | Med |
 | **Memorial / lootbox** `0x017f`,`0x00ef` | out `0x0216`,`0x0264` / `0x00a7`,`0x00aa`,`0x019d` | coin/box consumption | same as Papel | **yes** | `SpecialPrizeItem` (unparsed) | M | Med |
 | **Cards + mastery** `0x00ca`,`0x0155`,`0x0187`–`0x018a` | out `0x0154`,`0x0229`/`0x022a`,`0x026e`/`0x026f`/`0x0271`, all with `0x0216` | card inventory, per-character 12 card slots, per-character mastery counters | mastery deltas and card consumption server-side; Pang cost from catalog | **yes** | **yes** — `Card.iff` unparsed | L | Med |
-| **Rings** `0x015d` | unknown | unknown | — | ? | ? | **?** | **High — layout unknown** |
+| **Rings** `0x015d`, `0x0181` | out `0x0237`, `0x0266` | equipped aux parts | owned and worn | small | **yes** — `AuxPart.iff` unparsed | M | Med — layout from SuperSS-Dev; refused until aux parts exist (issue #25) |
 | **Caddies** | fill `0x0071`; `0x0020` slot 1 already works | `inventory_items` suffices for ownership; caddie experience/level needs a column | equip must be owned | small | **yes** — `Caddie.iff`, `CaddieItem.iff` unparsed | S | Low |
 | **Mascots** `0x00e1`,`0x0073`, `0x0020` slot 8 | out `0x00e1` roster at login; `0x006b` slot 8 ack | equipped mascot + text | owned check; text length limit | small | **yes** — `Mascot.iff` unparsed | S | Low |
 | **Quests** `0x0151`–`0x0154` | out `0x0216`,`0x0225`–`0x0228` | per-account quest slots, offered lineup, expiry | progress counters server-derived from match results, never packet-claimed; rewards per §14.3 | **yes** | **yes** — `QuestStuff.iff`/`QuestItem.iff` unparsed (note: PacketDoc says `Quest.iff`, which the U.S. client does **not** ship) | L | Med |
@@ -665,7 +674,7 @@ retrofit later.
 | 14 | **Cards + character mastery** | Needs item 5, `Card.iff`, and per-character mastery columns. The bootstrap container `0x0138` and the 12 card slots per character mean partial implementations are visible at login | yes | yes |
 | 15 | **Events / Grand Prix (`0x0176`,`0x0177`,`0x0179`,`0x017a`)** | Needs a second room registry and the sticky mode flag; only worth doing once item 2's match lifecycle generalizes beyond one hole | yes | yes (`Match.iff`) |
 | 16 | **Personal shop, club workshop, rentals, guilds, MyRoom furniture/UCC** | Deferred on evidence, not on effort. Club workshop numbering conflicts between the two 852 sources (trap 5.3); rentals have a single GPL source; furniture placement opcodes are undocumented; UCC needs an HTTP upload surface; SPEC §22.6 defers guilds explicitly | yes | yes |
-| — | **Rings (`0x015d`)** | Unplaceable. Two 852 sources agree the opcode exists; none documents the body. Needs client observation before it can be scoped | ? | ? |
+| — | **Rings (`0x015d`, `0x0181`)** | The body comes from SuperSS-Dev (`versus_base.cpp:2323-2549`). Refused until `AuxPart.iff` is cataloged and characters can wear aux parts (issue #25) | yes | yes (`AuxPart.iff`) |
 
 ### Two changes worth making regardless of order
 
