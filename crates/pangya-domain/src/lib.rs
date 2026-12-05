@@ -1269,6 +1269,41 @@ pub struct LockerPangMove {
     pub amount: u64,
 }
 
+/// One item stored in the locker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockerItem {
+    /// The locker row, as the client addresses it.
+    pub index: i64,
+    /// The inventory row it came from and returns to.
+    pub inventory_id: InventoryItemId,
+    /// Catalog id.
+    pub item_type_id: ItemTypeId,
+    /// Units.
+    pub quantity: u32,
+}
+
+/// Move items into or out of the locker, all or none, once per operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockerItemMove {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// What moves.
+    pub direction: LockerItemDirection,
+}
+
+/// Which way items move.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LockerItemDirection {
+    /// These inventory rows go into the locker. Each must be an owned character part that is
+    /// not worn: `NotOwned` otherwise, `Incompatible` for another kind, `VersionConflict` when
+    /// worn.
+    Deposit(Vec<InventoryItemId>),
+    /// These locker rows go back to the inventory; `NotOwned` when one is not in the locker.
+    Withdraw(Vec<i64>),
+}
+
 /// Balances after a locker Pang move.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LockerPangMoved {
@@ -4726,6 +4761,27 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: LockerPangMove,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<LockerPangMoved>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// The account's stored items, newest first.
+    fn locker_items(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<LockerItem>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Moves items into or out of the locker, or exactly replays the committed move. Returns
+    /// the moved items in request order.
+    fn move_locker_items(
+        &self,
+        _request: LockerItemMove,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<Vec<LockerItem>>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))

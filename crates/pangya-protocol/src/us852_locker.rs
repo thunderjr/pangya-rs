@@ -266,12 +266,91 @@ impl DecodePacket for RetailLockerPageRequest {
     }
 }
 
-/// A page of stored items, server opcode `0x016D`: `u16` total pages, `u16` current page (`0`
-/// when the locker is empty), `u8` count, then the 176-byte items (SuperSS
-/// `channel.cpp:14472-14491`; PacketDoc `server/016d.ksy`). Only the empty page is built here;
-/// item storage is the second half of issue #6.
+/// Width of SuperSS's `TradeItem` (`TYPE/pangya_game_st.h:1316-1341`, packed).
+pub const LOCKER_TRADE_ITEM_BYTES: usize = 168;
+/// Width of SuperSS's `DolfiniLockerItem`: a `u64` locker index then a `TradeItem`
+/// (`pangya_game_st.h:1344-1348`; PacketDoc `server/016d.ksy`, 176 bytes).
+pub const LOCKER_ITEM_BYTES: usize = 8 + LOCKER_TRADE_ITEM_BYTES;
+/// Most items one deposit or withdrawal request may carry.
+pub const LOCKER_MAX_ITEMS_PER_MOVE: usize = 64;
+
+/// The part of a `TradeItem` this server fills: catalog id, inventory id and quantity, then
+/// 156 zero bytes (upgrade cost, stats, design and card fields, which locker parts never carry
+/// here).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RetailLockerPage;
+pub struct RetailLockerTradeItem {
+    /// Catalog id.
+    pub item_type_id: u32,
+    /// Inventory id.
+    pub inventory_id: u32,
+    /// Units.
+    pub quantity: u32,
+}
+
+impl RetailLockerTradeItem {
+    fn encode_body(self, writer: &mut PacketWriter) {
+        writer.u32_le(self.item_type_id);
+        writer.u32_le(self.inventory_id);
+        writer.u32_le(self.quantity);
+        writer.bytes(&[0; LOCKER_TRADE_ITEM_BYTES - 12]);
+    }
+
+    fn decode_body(reader: &mut PacketReader<'_>) -> Result<Self, PacketDecodeError> {
+        let item = Self {
+            item_type_id: reader.u32_le()?,
+            inventory_id: reader.u32_le()?,
+            quantity: reader.u32_le()?,
+        };
+        reader.array::<{ LOCKER_TRADE_ITEM_BYTES - 12 }>()?;
+        Ok(item)
+    }
+}
+
+/// One stored item as the client sees it: the locker index then the trade item.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailLockerItem {
+    /// Locker row.
+    pub index: u64,
+    /// The item.
+    pub item: RetailLockerTradeItem,
+}
+
+impl RetailLockerItem {
+    fn encode_body(self, writer: &mut PacketWriter) {
+        writer.u64_le(self.index);
+        self.item.encode_body(writer);
+    }
+
+    fn decode_list(reader: &mut PacketReader<'_>) -> Result<Vec<Self>, PacketDecodeError> {
+        let count = usize::from(reader.u8()?);
+        if count == 0 || count > LOCKER_MAX_ITEMS_PER_MOVE {
+            return Err(reader.invalid("locker item count out of range"));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let index = reader.u64_le()?;
+            items.push(Self {
+                index,
+                item: RetailLockerTradeItem::decode_body(reader)?,
+            });
+        }
+        finish(reader)?;
+        Ok(items)
+    }
+}
+
+/// A page of stored items, server opcode `0x016D`: `u16` total pages, `u16` current page (`0`
+/// when the locker is empty), `u8` count, then the items (SuperSS `channel.cpp:14472-14491`;
+/// PacketDoc `server/016d.ksy`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailLockerPage {
+    /// Pages the locker holds.
+    pub total_pages: u16,
+    /// This page, one-based; `0` when the locker is empty.
+    pub page: u16,
+    /// Up to twenty items.
+    pub items: Vec<RetailLockerItem>,
+}
 
 impl EncodePacket for RetailLockerPage {
     const OPCODE: u16 = 0x016d;
@@ -282,9 +361,200 @@ impl EncodePacket for RetailLockerPage {
         profile: &CompatibilityProfile,
     ) -> Result<(), PacketEncodeError> {
         check_encode_profile(profile)?;
+        let count = u8::try_from(self.items.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "locker page items",
+            actual: self.items.len(),
+            maximum: u8::MAX as usize,
+        })?;
+        writer.u16_le(self.total_pages);
+        writer.u16_le(self.page);
+        writer.u8(count);
+        for item in &self.items {
+            item.encode_body(writer);
+        }
+        Ok(())
+    }
+}
+
+/// Store items, client opcode `0x00CE`: `u8` count then that many 176-byte items (SuperSS
+/// `channel.cpp:14612-14615`; PacketDoc `client/00ce.ksy:23-36`). The server reads the inventory
+/// id of each.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailLockerDeposit {
+    /// Items to store.
+    pub items: Vec<RetailLockerItem>,
+}
+
+impl DecodePacket for RetailLockerDeposit {
+    const OPCODE: u16 = 0x00ce;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        Ok(Self {
+            items: RetailLockerItem::decode_list(reader)?,
+        })
+    }
+}
+
+/// Take items out, client opcode `0x00CF`, laid out as `0x00CE` (SuperSS `channel.cpp:14784-14788`;
+/// PacketDoc `client/00cf.ksy:22-39`). The server reads the locker index of each.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailLockerWithdraw {
+    /// Items to take out.
+    pub items: Vec<RetailLockerItem>,
+}
+
+impl DecodePacket for RetailLockerWithdraw {
+    const OPCODE: u16 = 0x00cf;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        Ok(Self {
+            items: RetailLockerItem::decode_list(reader)?,
+        })
+    }
+}
+
+/// Deposit accepted, server opcode `0x0139`: `u16 0` (SuperSS `channel.cpp:14719-14723`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailLockerDepositAccepted;
+
+impl EncodePacket for RetailLockerDepositAccepted {
+    const OPCODE: u16 = 0x0139;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
         writer.u16_le(0);
-        writer.u16_le(0);
-        writer.u8(0);
+        Ok(())
+    }
+}
+
+/// Inventory change after a locker move, server opcode `0x00EC` (PacketDoc `server/00ec.ksy`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RetailLockerInventoryChange {
+    /// Items left the inventory: `u32 count, u8 1, u64 0, u32 0`, then each trade item (SuperSS
+    /// `channel.cpp:14725-14738`).
+    Stored(Vec<RetailLockerTradeItem>),
+    /// Items came back: `u32 count, u8 0, u64 wallet Pang, u32 0`, then each trade item, `u8 3`
+    /// and its 196-byte inventory row (SuperSS `channel.cpp:14844-14863`).
+    Returned {
+        /// Wallet Pang.
+        pang: u64,
+        /// Each item and its encoded `0x0073` inventory row.
+        items: Vec<(RetailLockerTradeItem, crate::RetailInventoryItem)>,
+    },
+}
+
+impl EncodePacket for RetailLockerInventoryChange {
+    const OPCODE: u16 = 0x00ec;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = match self {
+            Self::Stored(items) => items.len(),
+            Self::Returned { items, .. } => items.len(),
+        };
+        let count = u32::try_from(count).map_err(|_| PacketEncodeError::Limit {
+            field: "locker moved items",
+            actual: count,
+            maximum: u32::MAX as usize,
+        })?;
+        writer.u32_le(count);
+        match self {
+            Self::Stored(items) => {
+                writer.u8(1);
+                writer.u64_le(0);
+                writer.u32_le(0);
+                for item in items {
+                    item.encode_body(writer);
+                }
+            }
+            Self::Returned { pang, items } => {
+                writer.u8(0);
+                writer.u64_le(*pang);
+                writer.u32_le(0);
+                for (item, row) in items {
+                    item.encode_body(writer);
+                    writer.u8(3);
+                    row.encode_body(writer);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One item stored, server opcode `0x016E`: `u32 0, u64 0` (SuperSS deliberately sends no index)
+/// then the trade item; or a refusal code alone (SuperSS `channel.cpp:14740-14763`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailLockerDeposited {
+    /// Stored.
+    Stored(RetailLockerTradeItem),
+    /// Refused.
+    Failed(u32),
+}
+
+impl EncodePacket for RetailLockerDeposited {
+    const OPCODE: u16 = 0x016e;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        match *self {
+            Self::Stored(item) => {
+                writer.u32_le(0);
+                writer.u64_le(0);
+                item.encode_body(writer);
+            }
+            Self::Failed(status) => writer.u32_le(status),
+        }
+        Ok(())
+    }
+}
+
+/// One item taken out, server opcode `0x016F`: `u32 0` then the stored item; or a refusal code
+/// alone (SuperSS `channel.cpp:14865-14889`; PacketDoc `server/016f.ksy`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailLockerWithdrawn {
+    /// Taken out.
+    Taken(RetailLockerItem),
+    /// Refused.
+    Failed(u32),
+}
+
+impl EncodePacket for RetailLockerWithdrawn {
+    const OPCODE: u16 = 0x016f;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        match *self {
+            Self::Taken(item) => {
+                writer.u32_le(0);
+                item.encode_body(writer);
+            }
+            Self::Failed(status) => writer.u32_le(status),
+        }
         Ok(())
     }
 }
@@ -412,12 +682,59 @@ mod tests {
             encode(&RetailLockerPangMoved { status: 0xd340 }),
             [0x40, 0xd3, 0, 0]
         );
-        assert_eq!(encode(&RetailLockerPage), [0; 5]);
+        assert_eq!(encode(&RetailLockerPage::default()), [0; 5]);
         let mut page = 0_u32.to_le_bytes().to_vec();
         page.extend_from_slice(&1_u16.to_le_bytes());
         assert_eq!(
             decode::<RetailLockerPageRequest>(&page).expect("page").page,
             1
         );
+    }
+
+    #[test]
+    fn locker_items_are_176_bytes_and_moves_carry_a_count() {
+        let item = RetailLockerItem {
+            index: 7,
+            item: RetailLockerTradeItem {
+                item_type_id: 0x0800_0001,
+                inventory_id: 42,
+                quantity: 1,
+            },
+        };
+        let page = encode(&RetailLockerPage {
+            total_pages: 1,
+            page: 1,
+            items: vec![item],
+        });
+        assert_eq!(page.len(), 5 + LOCKER_ITEM_BYTES);
+        assert_eq!(&page[5..13], &7_u64.to_le_bytes());
+        assert_eq!(&page[17..21], &42_u32.to_le_bytes());
+        let mut body = vec![1_u8];
+        body.extend_from_slice(&page[5..]);
+        assert_eq!(
+            decode::<RetailLockerDeposit>(&body).expect("deposit").items,
+            vec![item]
+        );
+        assert_eq!(
+            decode::<RetailLockerWithdraw>(&body)
+                .expect("withdraw")
+                .items,
+            vec![item]
+        );
+        assert!(decode::<RetailLockerDeposit>(&[0]).is_err(), "no items");
+        assert!(
+            decode::<RetailLockerDeposit>(&body[..100]).is_err(),
+            "truncated"
+        );
+        let stored = encode(&RetailLockerInventoryChange::Stored(vec![item.item]));
+        assert_eq!(stored.len(), 17 + LOCKER_TRADE_ITEM_BYTES);
+        assert_eq!(stored[4], 1);
+        let deposited = encode(&RetailLockerDeposited::Stored(item.item));
+        assert_eq!(deposited.len(), 12 + LOCKER_TRADE_ITEM_BYTES);
+        assert_eq!(
+            encode(&RetailLockerWithdrawn::Taken(item)).len(),
+            4 + LOCKER_ITEM_BYTES
+        );
+        assert_eq!(encode(&RetailLockerDepositAccepted), [0, 0]);
     }
 }

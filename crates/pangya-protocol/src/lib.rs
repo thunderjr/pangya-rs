@@ -195,12 +195,15 @@ pub use us852_inventory::{
     RetailRentalDelete, RetailRentalExtend, RetailRentalRequest, RetailRentalResult,
 };
 pub use us852_locker::{
-    LOCKER_PASSWORD_MAX, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
-    RetailLockerEntryMode, RetailLockerEntryModeResult, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
-    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    LOCKER_ITEM_BYTES, LOCKER_MAX_ITEMS_PER_MOVE, LOCKER_PASSWORD_MAX, LOCKER_TRADE_ITEM_BYTES,
+    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerDeposit,
+    RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
+    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
+    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
-    RetailLockerPasswordCreated,
+    RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
+    RetailLockerWithdrawn,
 };
 pub use us852_mail::{
     MAX_RETAIL_MAIL_DELETES, MAX_RETAIL_MAIL_MESSAGE_BYTES, MAX_RETAIL_MAIL_SEND_ITEMS,
