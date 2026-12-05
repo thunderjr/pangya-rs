@@ -190,6 +190,8 @@ pub enum LobbyRoomCommand {
     ChangeTeam(u8),
     /// Fetch the caller's current authoritative room state.
     GetState,
+    /// A sale shop request (issue #14).
+    SaleShop(crate::sale_shop::SaleShopCommand),
 }
 
 /// Result of a routed operation. Chat has no state mutation projection.
@@ -199,6 +201,8 @@ pub enum LobbyRouteResult {
     Snapshot(RoomSnapshot),
     /// Chat was accepted for bounded broadcast.
     ChatAccepted,
+    /// What a sale shop request answers its sender.
+    SaleShop(crate::sale_shop::SaleShopReply),
 }
 
 /// Typed solo gameplay operation routed from an authoritative connection mapping.
@@ -1633,6 +1637,10 @@ impl LobbyRegistry {
                 .chat(connection_id, text)
                 .await
                 .map(|()| LobbyRouteResult::ChatAccepted),
+            LobbyRoomCommand::SaleShop(command) => handle
+                .sale_shop(connection_id, command)
+                .await
+                .map(LobbyRouteResult::SaleShop),
             LobbyRoomCommand::EquipmentAnnounce(announce) => handle
                 .announce_equipment(announce)
                 .await

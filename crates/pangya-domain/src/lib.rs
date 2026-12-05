@@ -6813,6 +6813,7 @@ pub struct MemberSnapshot {
     character_iff_id: Option<u32>,
     team: u8,
     card: MemberCard,
+    sale_shop: Option<Vec<u8>>,
 }
 
 impl MemberSnapshot {
@@ -6837,7 +6838,21 @@ impl MemberSnapshot {
             character_iff_id,
             team: 0,
             card: MemberCard::default(),
+            sale_shop: None,
         }
+    }
+
+    /// Attaches the name of this member's open sale shop, shown over them in the lounge.
+    #[must_use]
+    pub fn with_sale_shop(mut self, name: Option<Vec<u8>>) -> Self {
+        self.sale_shop = name;
+        self
+    }
+
+    /// Name of this member's open sale shop, if any.
+    #[must_use]
+    pub fn sale_shop(&self) -> Option<&[u8]> {
+        self.sale_shop.as_deref()
     }
 
     /// Attaches the room team projection.
