@@ -1236,6 +1236,48 @@ pub struct BoxOpened {
     pub points: u64,
 }
 
+/// One account's locker: its password (hashed) and stored Pang.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LockerState {
+    /// Salted SHA-256 of the password, when one is set.
+    pub password: Option<LockerPassword>,
+    /// Whether the locker asks for the password on every opening (client `0x00D2`).
+    pub entry_mode: u8,
+    /// Pang stored.
+    pub pang: u64,
+}
+
+/// A stored locker password: the salt and SHA-256 of salt then password.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockerPassword {
+    /// Random per-password salt.
+    pub salt: [u8; 16],
+    /// SHA-256 of salt then password.
+    pub hash: [u8; 32],
+}
+
+/// Move Pang between the wallet and the locker, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockerPangMove {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// `true` wallet to locker, `false` locker to wallet.
+    pub deposit: bool,
+    /// Pang moved, at least one.
+    pub amount: u64,
+}
+
+/// Balances after a locker Pang move.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LockerPangMoved {
+    /// Wallet Pang afterwards.
+    pub pang: u64,
+    /// Locker Pang afterwards.
+    pub locker_pang: u64,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4640,6 +4682,50 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: BoxOpen,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<BoxOpened>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// The account's locker; an account that never used it has the default (no password, no
+    /// Pang).
+    fn locker_state(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<LockerState, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Sets the locker password, replacing any earlier one.
+    fn set_locker_password(
+        &self,
+        _account_id: AccountId,
+        _password: LockerPassword,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Sets the locker entry mode.
+    fn set_locker_entry_mode(
+        &self,
+        _account_id: AccountId,
+        _mode: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Moves Pang between the wallet and the locker, or exactly replays the committed move.
+    /// Too little Pang on the paying side is `InsufficientPang`.
+    fn move_locker_pang(
+        &self,
+        _request: LockerPangMove,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<LockerPangMoved>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))
