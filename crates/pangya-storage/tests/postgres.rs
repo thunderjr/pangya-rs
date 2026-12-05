@@ -6774,14 +6774,17 @@ async fn shop_bundles_grant_once_and_skip_owned_uniques(pool: PgPool) {
             ShopBundleGrant {
                 definition: part,
                 quantity: 1,
+                hair_dye: None,
             },
             ShopBundleGrant {
                 definition: owned_part,
                 quantity: 1,
+                hair_dye: None,
             },
             ShopBundleGrant {
                 definition: stack,
                 quantity: 5,
+                hair_dye: None,
             },
         ],
     };
@@ -6820,6 +6823,7 @@ async fn shop_bundles_grant_once_and_skip_owned_uniques(pool: PgPool) {
         grants: vec![ShopBundleGrant {
             definition: definition(0x0400_0004, ItemKind::Character, ItemStacking::Unique),
             quantity: 1,
+            hair_dye: None,
         }],
     };
     assert_eq!(
@@ -6938,4 +6942,109 @@ async fn club_set_stat_changes_are_exactly_once_and_priced_from_their_level(pool
         .find(|set| set.inventory_id == club)
         .expect("the bought set");
     assert_eq!(set.stats, [0, 0, 0, 0, 0]);
+}
+
+/// The purchase-kinds fix: a hair dye recolours the buyer's character of its type and fails
+/// without one; cards are one row per unit, so a second purchase still grants; a caddie is
+/// unique; and a free row grants without touching the balance.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn shop_bundles_dye_hair_stack_cards_and_grant_free_rows(pool: PgPool) {
+    use pangya_domain::{
+        HairDye, ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase, ShopBundleRefusal,
+    };
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("KindBuyer", Some("KindBuyer")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    sqlx::query("UPDATE profiles SET pang = 300 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let max: i64 = sqlx::query_scalar(
+        "INSERT INTO characters (account_id, item_type_id, starter_key) \
+         VALUES ($1, 67108868, 'kind.max') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("character");
+    let definition = |type_id: u32, kind: ItemKind, price: u64| ItemDefinition {
+        type_id: ItemTypeId::new(type_id),
+        kind,
+        sale: ItemSale::Pang(price),
+        stacking: ItemStacking::Unique,
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    };
+    let buy = |sold: ItemDefinition, price: u64, quantity: u32, hair_dye: Option<HairDye>| {
+        ShopBundlePurchase {
+            account_id,
+            operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
+            sold: sold.type_id,
+            price,
+            grants: vec![ShopBundleGrant {
+                definition: sold,
+                quantity,
+                hair_dye,
+            }],
+        }
+    };
+    let dye = |character: u32| HairDye {
+        character_type_id: ItemTypeId::new(character),
+        colour: 3,
+    };
+    let hair = definition(0x3e00_001c, ItemKind::HairStyle, 10);
+    let outcome = repository
+        .purchase_shop_bundle(buy(hair, 10, 1, Some(dye(0x0400_0004))))
+        .await
+        .expect("dye");
+    let ShopBundleOutcome::Purchased { granted, .. } = outcome else {
+        panic!("dye refused: {outcome:?}");
+    };
+    assert_eq!(granted[0].id, max, "the dye answers with the character id");
+    let colour: i16 = sqlx::query_scalar("SELECT hair_color FROM characters WHERE id = $1")
+        .bind(max)
+        .fetch_one(&pool)
+        .await
+        .expect("colour");
+    assert_eq!(colour, 3);
+    assert_eq!(
+        repository
+            .purchase_shop_bundle(buy(hair, 10, 1, Some(dye(0x0400_0009))))
+            .await
+            .expect("no such character"),
+        ShopBundleOutcome::Refused(ShopBundleRefusal::CharacterMissing)
+    );
+
+    let card = definition(0x7c80_0001, ItemKind::Card, 20);
+    for _ in 0..2 {
+        let outcome = repository
+            .purchase_shop_bundle(buy(card, 40, 2, None))
+            .await
+            .expect("cards");
+        let ShopBundleOutcome::Purchased { granted, .. } = outcome else {
+            panic!("cards refused: {outcome:?}");
+        };
+        assert_eq!(granted.len(), 2, "one row per card");
+    }
+
+    let caddie = definition(0x1c00_001b, ItemKind::Caddie, 0);
+    let ShopBundleOutcome::Purchased { pang_balance, .. } = repository
+        .purchase_shop_bundle(buy(caddie, 0, 1, None))
+        .await
+        .expect("caddie")
+    else {
+        panic!("free caddie refused");
+    };
+    assert_eq!(pang_balance, 300 - 10 - 80, "the free caddie cost nothing");
+    assert_eq!(
+        repository
+            .purchase_shop_bundle(buy(caddie, 0, 1, None))
+            .await
+            .expect("again"),
+        ShopBundleOutcome::Refused(ShopBundleRefusal::AlreadyOwned)
+    );
 }
