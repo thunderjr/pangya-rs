@@ -1003,6 +1003,13 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.move_locker_pang_inner(request)))
     }
 
+    fn open_box(
+        &self,
+        request: pangya_domain::BoxOpen,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::BoxOpened>, EconomyError>> {
+        Box::pin(self.observed(self.open_box_economy(request)))
+    }
+
     fn exchange_cards(
         &self,
         request: pangya_domain::CardExchange,

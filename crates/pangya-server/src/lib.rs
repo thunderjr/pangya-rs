@@ -29,8 +29,9 @@ use pangya_domain::{
     Username,
 };
 use pangya_game::{
-    EconomyRuntimeConfig, GameObserver, GameRuntimeConfig, GameRuntimeLimits, GameService,
-    LobbyLimits, LoginBonusRuntimeConfig, RoomActorLimits, SoloRuntimeConfig, StrokeRuntimeConfig,
+    BoxTables, EconomyRuntimeConfig, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
+    GameService, LobbyLimits, LoginBonusRuntimeConfig, RoomActorLimits, SoloRuntimeConfig,
+    StrokeRuntimeConfig,
 };
 use pangya_login::{
     AdvertisedGameServer, BoundedCredentialExecutor, CanonicalTransportSecret, CredentialPolicy,
@@ -457,6 +458,24 @@ fn resolve_stroke_runtime_config(
         .transpose()
 }
 
+/// Reads `data.box_table`, relative to the IFF directory, when the operator set one.
+async fn load_box_tables(config: &AppConfig) -> Result<BoxTables, ServerError> {
+    let (Some(directory), Some(file)) = (&config.iff_directory, &config.data_box_table) else {
+        return Ok(BoxTables::default());
+    };
+    let path = directory.join(file);
+    let text = tokio::fs::read_to_string(&path).await.map_err(|error| {
+        tracing::error!(path = %path.display(), %error, "the box table could not be read");
+        ServerError::Data
+    })?;
+    let tables = BoxTables::parse(&text).map_err(|error| {
+        tracing::error!(path = %path.display(), %error, "the box table is malformed");
+        ServerError::Data
+    })?;
+    tracing::info!(boxes = tables.len(), "box table loaded");
+    Ok(tables)
+}
+
 fn compose_game_service<R>(
     repository: Arc<R>,
     catalog: Catalog,
@@ -464,12 +483,17 @@ fn compose_game_service<R>(
     message_server: pangya_protocol::MessageServerEntry,
     observer: Arc<dyn GameObserver>,
     shop_overlay: Option<tokio::sync::watch::Receiver<pangya_domain::ShopOverlay>>,
+    box_tables: BoxTables,
 ) -> Result<Arc<GameService<R>>, ServerError>
 where
     R: HandoverRepository + PlayerRepository + MatchRepository + EconomyRepository + 'static,
 {
     GameService::new(repository, catalog, config, observer)
-        .map(|service| service.with_message_server(message_server))
+        .map(|service| {
+            service
+                .with_message_server(message_server)
+                .with_box_tables(box_tables)
+        })
         .map(|service| match shop_overlay {
             Some(overlay) => service.with_shop_overlay(overlay),
             None => service,
@@ -516,6 +540,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
     } else {
         None
     };
+    let box_tables = load_box_tables(&config).await?;
     let solo_practice = catalog
         .as_ref()
         .map(|catalog| resolve_solo_runtime_config(catalog, config.solo_practice))
@@ -599,6 +624,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                 },
                 metrics.clone(),
                 shop_overlay.as_ref().map(|sender| sender.subscribe()),
+                box_tables,
             )?)
         }
         None => None,
@@ -1704,6 +1730,7 @@ mod tests {
                 },
                 Arc::new(M2Metrics::default()),
                 None,
+                BoxTables::default(),
             ),
             Err(ServerError::Runtime)
         ));

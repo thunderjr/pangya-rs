@@ -228,6 +228,11 @@ load_timeout = "5s"
 # built from a superseded copy loads cleanly and silently lacks every item added since.
 iff_directory = "./local-data/us851-data/pak-iff/iff"
 manifest = "manifest.toml"
+# Box prize tables for client 0x00EF (lucky pouches, Spinning Cube, event boxes), relative to
+# iff_directory. Operator data, not shipped: generate it with
+#   python3 -I scripts/gen-box-table.py > local-data/us851-data/pak-iff/iff/boxes.txt
+# Without it every box is refused as unknown.
+# box_table = "boxes.txt"
 # Operator aid: reprices every item the client sells so the whole shop is reachable without
 # grinding a balance. Warns at startup. Remove for real pricing.
 price_override_pang = 1

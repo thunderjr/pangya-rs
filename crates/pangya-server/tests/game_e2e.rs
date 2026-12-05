@@ -19,7 +19,7 @@ use pangya_domain::{
     StarterItem, StarterKey, Username, Weather,
 };
 use pangya_game::{
-    EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
+    BoxTables, EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
     GameService, GameTermination, LoginBonusRuntimeConfig, SoloRuntimeConfig, StrokeRuntimeConfig,
     UnknownOpcodePolicy, deterministic_conditions,
 };
@@ -13702,6 +13702,359 @@ async fn game_retail_club_set_stats_upgrade_to_the_catalog_ceiling(pool: PgPool)
         &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "one bought power level"
     );
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// The owner's playtest: caddies, mascots and hair dyes failed with "db error". Over the
+/// encrypted wire every kind the shop sells is bought once, each answered like any purchase
+/// (`0x00c8`, `0x0096`, `0x00aa`, `0x0068 {0}`): a monthly caddie arrives with thirty days, a
+/// dye recolours the starter character and names it in `0x00aa`, a free row costs nothing, and
+/// a second caddie is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
+    const CADDIE: u32 = 0x1c00_001b;
+    const DYE: u32 = 0x3c00_0002;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-kinds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let priced = |type_id: u32, size: usize, price: u32| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&price.to_le_bytes());
+        record[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    let mut table = |file: &str, kind: &str, size: usize, records: &[Vec<u8>]| {
+        manifest += &stat_client_table(&base, file, kind, size, records);
+    };
+    table(
+        "character.bin",
+        "character",
+        396,
+        &[priced(0x0400_0000, 396, 10)],
+    );
+    table(
+        "club_set.bin",
+        "club_set",
+        236,
+        &[priced(0x1000_0000, 236, 0), priced(0x1000_0001, 236, 10)],
+    );
+    table(
+        "ball.bin",
+        "ball",
+        208,
+        &[priced(0x1400_0000, 208, 0), priced(0x1400_0001, 208, 10)],
+    );
+    // A free consumable: listed at zero.
+    table(
+        "item.bin",
+        "consumable",
+        208,
+        &[priced(0x1800_0025, 208, 0)],
+    );
+    let mut caddie = priced(CADDIE, pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES, 10);
+    let fee = pangya_data::CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET;
+    caddie[fee..fee + 4].copy_from_slice(&500_u32.to_le_bytes());
+    table(
+        "caddie.bin",
+        "caddie",
+        pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES,
+        &[caddie],
+    );
+    table(
+        "caddie_item.bin",
+        "caddie_item",
+        244,
+        &[priced(0x2000_0001, 244, 10)],
+    );
+    table("mascot.bin", "mascot", 284, &[priced(0x4000_001f, 284, 10)]);
+    table("card.bin", "card", 336, &[priced(0x7c80_0001, 336, 10)]);
+    table(
+        "furniture.bin",
+        "furniture",
+        472,
+        &[priced(0x4800_0001, 472, 10)],
+    );
+    table("skin.bin", "skin", 204, &[priced(0x3800_0001, 204, 10)]);
+    // Raven Black (colour 1) for character 0, the starter.
+    let mut dye = priced(DYE, 172, 10);
+    dye[168] = 1;
+    table("hair_style.bin", "hair_style", 172, &[dye]);
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("every-kind catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let buyer = create_account(&pool, "RKindBuyer", 0, 0x1000_0000).await;
+    let account_id = buyer.account.id;
+    sqlx::query("UPDATE profiles SET pang = 1000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("every-kind service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RKindBuyer").await;
+    let mut sequence = 3_u8;
+    // Buys one line and returns its 0x00aa body, asserting the purchase succeeded.
+    let mut buy = async |stream: &mut TcpStream, type_id: u32| -> Vec<u8> {
+        send_packet(stream, key, sequence, 0x001d, &shop_line(type_id, 0)).await;
+        sequence = sequence.wrapping_add(1);
+        assert_eq!(receive_packet(stream, key).await.0, 0x00c8, "{type_id:#x}");
+        assert_eq!(receive_packet(stream, key).await.0, 0x0096);
+        let (opcode, slots) = receive_packet(stream, key).await;
+        assert_eq!(opcode, 0x00aa, "{type_id:#x} is granted");
+        assert_eq!(le_u32_at(&slots, 2), type_id);
+        let (opcode, result) = receive_packet(stream, key).await;
+        assert_eq!((opcode, le_u32_at(&result, 0)), (0x0068, 0), "{type_id:#x}");
+        slots
+    };
+
+    let slots = buy(&mut stream, CADDIE).await;
+    assert_eq!(
+        (u16::from_le_bytes([slots[10], slots[11]]), slots[12]),
+        (30, 2),
+        "a monthly caddie arrives with thirty days"
+    );
+    let slots = buy(&mut stream, DYE).await;
+    let starter: i64 = sqlx::query_scalar(
+        "SELECT id FROM characters WHERE account_id = $1 AND item_type_id = 67108864",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("starter");
+    assert_eq!(
+        le_u32_at(&slots, 6),
+        u32::try_from(starter).expect("id"),
+        "the dye names the character it recoloured"
+    );
+    for type_id in [
+        0x4000_001f,
+        0x7c80_0001,
+        0x4800_0001,
+        0x3800_0001,
+        0x2000_0001,
+        0x1400_0001,
+        0x1000_0001,
+        0x1800_0025,
+    ] {
+        buy(&mut stream, type_id).await;
+    }
+    // A second caddie is refused unchanged.
+    send_packet(&mut stream, key, sequence, 0x001d, &shop_line(CADDIE, 0)).await;
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_ne!(le_u32_at(&refused, 0), 0);
+    drop(stream);
+
+    let (pang, hair, owned): (i64, i16, i64) = sqlx::query_as(
+        "SELECT (SELECT pang FROM profiles WHERE account_id = $1), \
+                (SELECT hair_color FROM characters WHERE id = $2), \
+                (SELECT count(*) FROM inventory_items WHERE account_id = $1)",
+    )
+    .bind(account_id.get())
+    .bind(starter)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!(pang, 1000 - 9 * 10, "nine priced rows, one free");
+    assert_eq!(hair, 1);
+    assert_eq!(owned, 9, "every kind but the dye is an inventory row");
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// A client-schema catalog with the Spinning Cube, its key, the opened cube and one of the
+/// cube's prizes (a Scratchy card), all consumables.
+fn box_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-box-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &stat_client_table(&base, filename, kind, 16, &[record(type_id, 16)]);
+    }
+    let consumables = [0x1a00_015b_u32, 0x1a00_015c, 0x1a00_0161, 0x1a00_0033].map(|type_id| {
+        let mut consumable = record(type_id, 208);
+        consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        consumable
+    });
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("box catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Issue #13: opening the Spinning Cube needs its key; it spends both, leaves an opened cube,
+/// and mails the prize, answering `0x0216`, `0x00A7`, `0x00AA`, `0x019D` and the unread list
+/// `0x0210`; a replay mails nothing twice; an unknown or unowned box and a missing key are
+/// refused with SuperSS's codes. Nothing disconnects.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_box_open_spends_box_and_key_and_mails_the_prize_once(pool: PgPool) {
+    let owner = create_account(&pool, "BoxPlayer", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            box_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("box service")
+        .with_box_tables(
+            BoxTables::parse(
+                "box 0x1a00015b 0x1a000161 0 Openned Spinning Cube\n\
+                 prize 0x1a000033 800 1 0 0\n\
+                 prize 0x1a000010 800 2000 0 0\n\
+                 box 0x1a000208 0 0 Openned Papel Box\n\
+                 prize 0x1a000033 1 1 0 0\n",
+            )
+            .expect("box table"),
+        ),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account, "BoxPlayer").await;
+    let insert = |pool: PgPool, type_id: i64, quantity: i64, tag: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, $4, 'consumable') RETURNING id",
+        )
+        .bind(account.get())
+        .bind(type_id)
+        .bind(tag)
+        .bind(quantity)
+        .fetch_one(&pool)
+        .await
+        .expect("insert")
+    };
+    let mails = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mails m JOIN mail_attachments a ON a.mail_id = m.id \
+             WHERE m.recipient_account_id = $1 AND m.kind = 'box' AND a.item_type_id = 436207667",
+        )
+        .bind(account.get())
+        .fetch_one(&pool)
+        .await
+        .expect("mails")
+    };
+    let cube = 0x1a00_015b_u32.to_le_bytes();
+    let cube_id = insert(pool.clone(), 436_207_963, 2, "e2e.box.cube").await;
+
+    // No key: SuperSS's 0x0107.
+    send_packet(&mut stream, key, 3, 0x00ef, &cube).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, 0x0107_u32.to_le_bytes().to_vec())
+    );
+
+    let key_id = insert(pool.clone(), 436_207_964, 1, "e2e.box.key").await;
+    send_packet(&mut stream, key, 4, 0x00ef, &cube).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        &update[9..13],
+        &0x1a00_0161_u32.to_le_bytes(),
+        "opened cube"
+    );
+    let mut spent = vec![2_u8];
+    spent.extend_from_slice(&cube);
+    spent.extend_from_slice(&u32::try_from(cube_id).expect("id").to_le_bytes());
+    spent.extend_from_slice(&1_u16.to_le_bytes());
+    spent.extend_from_slice(&0x1a00_015c_u32.to_le_bytes());
+    spent.extend_from_slice(&u32::try_from(key_id).expect("id").to_le_bytes());
+    spent.extend_from_slice(&0_u16.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00a7, spent));
+    let (opcode, balances) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, balances.len(), &balances[..2]),
+        (0x00aa, 18, &[0, 0][..])
+    );
+    let mut result = 0_u32.to_le_bytes().to_vec();
+    result.extend_from_slice(&cube);
+    result.extend_from_slice(&0x1a00_0033_u32.to_le_bytes());
+    result.extend_from_slice(&1_u32.to_le_bytes());
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, result.clone())
+    );
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0210);
+    assert_eq!(mails(pool.clone()).await, 1);
+
+    // The same frame again: the same answer, nothing spent or mailed twice.
+    send_packet(&mut stream, key, 4, 0x00ef, &cube).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00a7);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00aa);
+    assert_eq!(receive_packet(&mut stream, key).await, (0x019d, result));
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0210);
+    assert_eq!(mails(pool.clone()).await, 1);
+
+    // An unknown box, and a known one not owned.
+    send_packet(&mut stream, key, 5, 0x00ef, &0x1234_5678_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, 0x0106_u32.to_le_bytes().to_vec())
+    );
+    send_packet(&mut stream, key, 6, 0x00ef, &0x1a00_0208_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, 0x0102_u32.to_le_bytes().to_vec())
+    );
+
+    drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }

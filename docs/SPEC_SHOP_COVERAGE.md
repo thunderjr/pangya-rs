@@ -67,13 +67,13 @@ The client ships **57** IFF tables. The catalog parses **14**.
 | consumable | `Item.iff` | 388 | ✅ |
 | character part | `Part.iff` | 7,325 | ✅ |
 | course | `Course.iff` | 21 | ✅ parsed, never sellable (not an item) |
-| caddie | `Caddie.iff` | 32 | 🔬 |
-| caddie item | `CaddieItem.iff` | 83 | 🔬 |
-| mascot | `Mascot.iff` | 34 | 🔬 |
-| card | `Card.iff` | 180 | 🔬 |
-| furniture | `Furniture.iff` | 29 | 🔬 |
-| skin | `Skin.iff` | 289 | 🔬 |
-| hair style | `HairStyle.iff` | 110 | 🔬 |
+| caddie | `Caddie.iff` | 32 | ✅ unique; a monthly caddie arrives with 30 days — see SHOP-008 |
+| caddie item | `CaddieItem.iff` | 83 | ✅ unique, permanent — see SHOP-008 |
+| mascot | `Mascot.iff` | 34 | ✅ unique, permanent — see SHOP-008 |
+| card | `Card.iff` | 180 | ✅ one row per card — see SHOP-008 |
+| furniture | `Furniture.iff` | 29 | ✅ unique — see SHOP-008 |
+| skin | `Skin.iff` | 289 | ✅ unique — see SHOP-008 |
+| hair style | `HairStyle.iff` | 110 | ✅ recolours the matching character — see SHOP-008 |
 | set item | `SetItem.iff` | 595 | ✅ sold as its contents (PAK width) |
 
 **9,235** rows are currently authored as sellable. The eight lower families were added because
@@ -104,6 +104,28 @@ selectable.
 
 Blocked on a decision this spec does not make: whether the character purchase reuses
 `purchase_economy` with a branch, or becomes a sibling command with its own ledger authority row.
+
+### SHOP-008 — every listed kind is purchasable ✅ (resolved)
+
+The first real playtest bought a caddie, a mascot and a hair dye and got "db error": the
+single-row purchase (`purchase_economy`) only knows how to grant club sets, balls, parts and
+consumables, and refused everything else as `EconomyError::Invalid`. Every other kind, and every
+row listed at price zero, now goes through `purchase_shop_bundle`:
+
+- caddie, caddie item, mascot, furniture, skin: one unique inventory row, refused when already
+  owned (SuperSS-Dev `item_manager.cpp:2263-2270` for caddies). A caddie with a monthly fee is
+  answered with 30 days and time flag 2 in `0x00AA` (`item_manager.cpp:475-488`); its
+  employment row is created on the next refresh as before (issue #19).
+- card: one row per unit, as card packs and exchanges already store them.
+- hair style: no inventory row. The `HairStyle.iff` row's last four bytes are
+  `cor:u8, character:u8` (`Projeto IOCP/TYPE/data_iff.h:910-915`); the buyer's character of
+  type `0x04000000 | character` takes `hair_color = cor`, and `0x00AA` names the character id
+  (`item_manager.cpp:3373-3398`). No owned character of that type refuses the purchase.
+- free rows: a listed row priced zero is sold for nothing. An admin override still cannot be
+  zero (`ck_shop_override_pang`); that belongs to the custom-shop work.
+
+Mascots are permanent: the U.S. 851 `Mascot.iff` rows carry no time-shop flag, so SuperSS-Dev's
+day-priced branch (`item_manager.cpp:725-760`) never applies.
 
 ### SHOP-002 — `AddonPart.iff` is excluded ⛔ (by decision)
 

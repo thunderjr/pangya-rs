@@ -20,6 +20,7 @@ mod registry;
 mod social;
 mod us852_achievement;
 mod us852_bootstrap;
+mod us852_box;
 mod us852_caddie;
 mod us852_card;
 mod us852_character;
@@ -149,6 +150,9 @@ pub use us852_bootstrap::{
     RetailInventoryItem, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
     RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
+};
+pub use us852_box::{
+    RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,
 };
 pub use us852_caddie::{
     MAX_RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_FAILED, RetailCaddieHolidayNotice,

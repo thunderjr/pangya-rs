@@ -934,6 +934,11 @@ pub struct RetailSlotAssignItem {
     pub inventory_slot: u32,
     /// Owned quantity after the grant (`qntd_dep` upstream).
     pub quantity_after: u16,
+    /// Rental length, zero for a permanent item; thirty days for a monthly caddie
+    /// (`item_manager.cpp:477-488`).
+    pub rental_days: u16,
+    /// Time flag: `2` (days) with a rental length, else zero.
+    pub time_flag: u8,
 }
 
 /// Inventory slot assignment after a shop purchase, server opcode `0x00aa`.
@@ -948,7 +953,8 @@ pub struct RetailSlotAssignItem {
 /// pang and `u64` cookie balances. PacketDoc agrees on every width
 /// (`pangbox--packetdoc/src/packets/gameservice/server/00aa.ksy:15-40`: 38-byte rows, then a
 /// `u4` pang balance and 12 unknown bytes). Shop items sold here are never timed or UCC, so those
-/// fields are zero, which is what SuperSS writes for a non-timed item.
+/// fields are zero, which is what SuperSS writes for a non-timed item, except a monthly caddie's
+/// thirty days.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetailInventorySlotAssign {
     /// Granted items, in commit order.
@@ -979,8 +985,8 @@ impl EncodePacket for RetailInventorySlotAssign {
         for item in &self.items {
             writer.u32_le(item.item_type_id);
             writer.u32_le(item.inventory_slot);
-            writer.u16_le(0); // rental time
-            writer.u8(0); // time flag
+            writer.u16_le(item.rental_days);
+            writer.u8(item.time_flag);
             writer.u16_le(item.quantity_after);
             writer.bytes(&[0; 16]); // SYSTEMTIME end date
             writer.bytes(&[0; 9]); // UCC index

@@ -300,6 +300,7 @@ section_default!(DataSection {
     manifest: Option<PathBuf> = None,
     catalog_required_m3: bool = false,
     price_override_pang: Option<u64> = None,
+    box_table: Option<PathBuf> = None,
     load_timeout: String = "5s".to_owned()
 });
 
@@ -450,6 +451,8 @@ pub struct AppConfig {
     pub data_load_timeout: Duration,
     /// Operator override repricing every item the client sells to this many Pang.
     pub data_price_override_pang: Option<u64>,
+    /// Box prize table path relative to the IFF directory; boxes are refused without one.
+    pub data_box_table: Option<PathBuf>,
 }
 
 /// Validated local-only synthetic solo-practice policy.
@@ -1784,6 +1787,7 @@ fn validate(
         iff_directory: raw.data.iff_directory,
         data_manifest: raw.data.manifest,
         data_price_override_pang: raw.data.price_override_pang,
+        data_box_table: raw.data.box_table,
         data_load_timeout: required(data_load_timeout)?,
     })
 }

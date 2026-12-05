@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod boxes;
 mod caddies;
 mod cards;
 mod club_sets;
@@ -20,6 +21,7 @@ mod statistics;
 pub mod stroke_state;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
+pub use boxes::{BoxDefinition, BoxPrize, BoxTableError, BoxTables};
 pub use lobby::{
     LobbyHandle, LobbyLimits, LobbyRoomCommand, LobbyRouteResult, LobbyShutdownError,
     LobbyShutdownOutcome, LobbySoloCommand, LobbySoloRouteResult, LobbyStrokeCommand,
@@ -71,6 +73,7 @@ use pangya_domain::{
     SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult,
     StrokeParticipant, StrokeRosterOrder,
 };
+use pangya_domain::{BoxOpen, MailAttachment};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
 use pangya_domain::{ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase};
@@ -93,7 +96,8 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailBigPapelPlay, RetailBigPapelPlayed, RetailCaddie, RetailCard, RetailCardExchange,
+    RetailBigPapelPlay, RetailBigPapelPlayed, RetailBoxBalances, RetailBoxOpen, RetailBoxOpened,
+    RetailBoxSpent, RetailBoxSpentItems, RetailCaddie, RetailCard, RetailCardExchange,
     RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
     RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
     RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
@@ -186,6 +190,9 @@ use pangya_protocol::{
 };
 use pangya_protocol::{RetailClubSetState, RetailClubStatRequest, RetailClubStatResult};
 use rand::{RngCore as _, rngs::OsRng};
+
+/// Most cards one purchase line may buy; each is its own row in the `0x00AA` reply.
+const MAX_CARDS_PER_LINE: u32 = 10;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::{
@@ -1416,6 +1423,8 @@ where
     /// republishes a whole snapshot and every connection reads it without touching the
     /// database. Defaults to empty, which resolves to exactly the catalog's own answers.
     shop_overlay: watch::Receiver<ShopOverlay>,
+    /// Box prize tables (`data.box_table`); empty unless the operator supplies one.
+    box_tables: Arc<BoxTables>,
     config: GameRuntimeConfig,
     clock: Arc<dyn GameClock>,
     message_server: pangya_protocol::MessageServerEntry,
@@ -1463,6 +1472,13 @@ where
     #[must_use]
     pub fn with_shop_overlay(mut self, overlay: watch::Receiver<ShopOverlay>) -> Self {
         self.shop_overlay = overlay;
+        self
+    }
+    /// Installs the box prize tables client `0x00EF` draws from. Without them every box is
+    /// refused as unknown.
+    #[must_use]
+    pub fn with_box_tables(mut self, tables: BoxTables) -> Self {
+        self.box_tables = Arc::new(tables);
         self
     }
     /// Injects the wall clock used by login-bonus server-day calculations and timestamps.
@@ -1692,6 +1708,7 @@ where
             // Empty by default; composition swaps in a live receiver when the operator
             // admin surface is enabled.
             shop_overlay: watch::channel(ShopOverlay::default()).1,
+            box_tables: Arc::new(BoxTables::default()),
             connection_ids: AtomicU64::new(1),
             global_connections: Arc::new(Semaphore::new(limits.global_connections)),
             source_connections: KeyedCapacityRegistry::new(
@@ -2818,6 +2835,7 @@ where
                                         | <RetailPapelPlay as DecodePacket>::OPCODE
                                         | <RetailBigPapelPlay as DecodePacket>::OPCODE
                                         | <RetailScratchyPlay as DecodePacket>::OPCODE
+                                        | <RetailBoxOpen as DecodePacket>::OPCODE
                                         | <RetailCardExchange as DecodePacket>::OPCODE
                                 )
                             {
@@ -9321,9 +9339,19 @@ where
                 purchase_sequence,
                 line_index,
             );
-            if matches!(definition.kind, ItemKind::Character | ItemKind::SetItem) {
-                let Some(bundle) = self.retail_shop_bundle(account_id, operation_id, &definition)
-                else {
+            // The single-row inventory purchase covers the four kinds it was built for, at a
+            // price; every other kind, and every free row, is granted through the bundle path.
+            let single_row = matches!(
+                definition.kind,
+                ItemKind::ClubSet | ItemKind::Ball | ItemKind::CharacterPart | ItemKind::Consumable
+            ) && definition.pang_price().is_some_and(|price| price > 0);
+            if !single_row {
+                let Some(bundle) = self.retail_shop_bundle(
+                    account_id,
+                    operation_id,
+                    &definition,
+                    committed_quantity,
+                ) else {
                     tracing::debug!(
                         stage = "bundle_contents",
                         item_type_id = item.item_type_id,
@@ -9331,6 +9359,20 @@ where
                     );
                     return self.refuse_retail_purchase(framed, account_id).await;
                 };
+                // Every granted row is one `0x00AA` entry, and that frame holds at most
+                // `MAX_RETAIL_PURCHASE_ITEMS`; refuse before charging rather than after.
+                let rows: usize = bundle
+                    .grants
+                    .iter()
+                    .map(|grant| match grant.definition.kind {
+                        ItemKind::Card => grant.quantity.max(1) as usize,
+                        _ => 1,
+                    })
+                    .sum();
+                if granted.len() + rows > pangya_protocol::MAX_RETAIL_PURCHASE_ITEMS {
+                    tracing::debug!(stage = "too_many_rows", rows, "retail purchase refused");
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                }
                 let price = bundle.price;
                 match timeout(
                     economy.command_timeout,
@@ -9345,12 +9387,15 @@ where
                         spent = spent.saturating_add(price);
                         pang_balance = Some(balance);
                         for row in rows {
+                            let rental_days = self.monthly_caddie_days(row.type_id);
                             granted.push(RetailSlotAssignItem {
                                 item_type_id: row.type_id,
                                 inventory_slot: u32::try_from(row.id)
                                     .map_err(|_| GameRuntimeError::Snapshot)?,
                                 quantity_after: u16::try_from(row.quantity_after)
                                     .unwrap_or(u16::MAX),
+                                rental_days,
+                                time_flag: if rental_days > 0 { 2 } else { 0 },
                             });
                         }
                         continue;
@@ -9393,6 +9438,8 @@ where
                         inventory_slot: u32::try_from(result.inventory_id.get())
                             .map_err(|_| GameRuntimeError::Snapshot)?,
                         quantity_after: u16::try_from(result.quantity_after).unwrap_or(u16::MAX),
+                        rental_days: 0,
+                        time_flag: 0,
                     });
                 }
                 Ok(Err(error)) => {
@@ -9442,49 +9489,85 @@ where
         .await
     }
 
-    /// What a character or set purchase grants: the character itself, or the set's contents
-    /// from `SetItem.iff` at their catalog definitions (SuperSS-Dev
-    /// `item_manager::getItemOfSetItem`). A ball content is one ball, as a shop ball pack is.
-    /// `None` when the price or any content is unknown, so nothing half-sold is ever offered.
+    /// What a bundle purchase grants: a set's contents from `SetItem.iff` at their catalog
+    /// definitions (SuperSS-Dev `item_manager::getItemOfSetItem`; a ball content is one ball,
+    /// as a shop ball pack is), or the bought row itself: a character, a caddie, a mascot, a
+    /// hair dye with the character and colour its `HairStyle.iff` row names, cards (one row
+    /// each), or a free row. `None` when the price, a content or a dye is unknown, or a unique
+    /// row is asked for more than once, so nothing half-sold is ever offered.
     fn retail_shop_bundle(
         &self,
         account_id: AccountId,
         operation_id: pangya_domain::EconomyOperationId,
         definition: &ItemDefinition,
+        quantity: u32,
     ) -> Option<ShopBundlePurchase> {
-        let price = definition.pang_price().filter(|price| *price > 0)?;
-        let grants = if definition.kind == ItemKind::Character {
-            vec![ShopBundleGrant {
-                definition: *definition,
-                quantity: 1,
-            }]
-        } else {
-            let contents = self.catalog.set_item_contents(definition.type_id)?;
-            if contents.is_empty() {
-                return None;
-            }
-            contents
-                .into_iter()
-                .map(|(type_id, quantity)| {
-                    let content = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
-                    let quantity = match content.stacking {
-                        pangya_domain::ItemStacking::Unique => 1,
-                        pangya_domain::ItemStacking::Stackable { .. } => quantity.max(1),
-                    };
-                    (content.kind != ItemKind::SetItem).then_some(ShopBundleGrant {
-                        definition: content,
-                        quantity,
+        let unit_price = definition.pang_price()?;
+        let grant = |content: ItemDefinition, quantity: u32| {
+            let hair_dye = if content.kind == ItemKind::HairStyle {
+                Some(self.catalog.hair_dye(content.type_id)?)
+            } else {
+                None
+            };
+            Some(ShopBundleGrant {
+                definition: content,
+                quantity,
+                hair_dye,
+            })
+        };
+        let (grants, units) = match definition.kind {
+            ItemKind::SetItem => {
+                let contents = self.catalog.set_item_contents(definition.type_id)?;
+                if contents.is_empty() {
+                    return None;
+                }
+                let grants = contents
+                    .into_iter()
+                    .map(|(type_id, quantity)| {
+                        let content = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
+                        let quantity = match content.stacking {
+                            pangya_domain::ItemStacking::Unique => 1,
+                            pangya_domain::ItemStacking::Stackable { .. } => quantity.max(1),
+                        };
+                        if content.kind == ItemKind::SetItem {
+                            return None;
+                        }
+                        grant(content, quantity)
                     })
-                })
-                .collect::<Option<Vec<_>>>()?
+                    .collect::<Option<Vec<_>>>()?;
+                (grants, 1)
+            }
+            // A card is one row per unit, so several can be bought at once.
+            ItemKind::Card if quantity <= MAX_CARDS_PER_LINE => {
+                (vec![grant(*definition, quantity)?], quantity)
+            }
+            ItemKind::Consumable => (vec![grant(*definition, quantity)?], quantity),
+            // Everything else is unique: one per line, at one unit's price.
+            _ if quantity == 1 => (vec![grant(*definition, 1)?], 1),
+            _ => return None,
         };
         Some(ShopBundlePurchase {
             account_id,
             operation_id,
             sold: definition.type_id,
-            price,
+            price: unit_price.checked_mul(u64::from(units))?,
             grants,
         })
+    }
+
+    /// Rental days a newly bought caddie starts with: thirty for one with a monthly fee
+    /// (`item_manager.cpp:475-488`), none otherwise.
+    fn monthly_caddie_days(&self, type_id: u32) -> u16 {
+        if self
+            .catalog
+            .caddie_monthly_fees()
+            .get(&type_id)
+            .is_some_and(|fee| *fee > 0)
+        {
+            u16::try_from(pangya_domain::CADDIE_EMPLOYMENT_DAYS).unwrap_or(30)
+        } else {
+            0
+        }
     }
 
     /// Answers the gift dialog's recipient check (`0x0007`) from durable accounts.
@@ -10599,6 +10682,167 @@ where
         }
     }
 
+    /// Opens one box for client `0x00EF` (SuperSS `channel::requestOpenBoxMail`,
+    /// `GAME/channel.cpp:11671-12203`): the prize is drawn here (`boxes::draw`), the repository
+    /// spends the box (and the Spinning Cube's key), files what the opening adds and mails the
+    /// prize, once per operation. Then, in SuperSS's order: `0x0216` for an opened box left
+    /// behind, `0x00A7` with what was spent, `0x00AA` with the balances (and the Papel Box's
+    /// keys), `0x019D` naming the prize, and the unread-mail list so the prize shows at once
+    /// (K4T sends its mail popup here, `Functions/BoxItemCoreSystem.cs:172-180`).
+    async fn open_retail_box(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        box_type_id: u32,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(definition) = self.box_tables.find(box_type_id) else {
+            return self
+                .send(framed, &RetailBoxOpened::Failed(BOX_UNKNOWN))
+                .await;
+        };
+        let owned: std::collections::BTreeSet<u32> =
+            match self.repository.load_player_snapshot(account_id).await {
+                Ok(snapshot) => snapshot
+                    .inventory
+                    .iter()
+                    .filter(|item| item.quantity > 0)
+                    .map(|item| item.item_type_id.get())
+                    .collect(),
+                Err(_) => {
+                    return self
+                        .send(framed, &RetailBoxOpened::Failed(BOX_FAILED))
+                        .await;
+                }
+            };
+        let key = (box_type_id == boxes::SPINNING_CUBE).then_some(boxes::SPINNING_CUBE_KEY);
+        let Some(prize) = boxes::draw(
+            &self.catalog,
+            definition,
+            |type_id| owned.contains(&type_id.get()),
+            &mut OsRng,
+        ) else {
+            // SuperSS checks ownership before drawing (`channel.cpp:11690-11697`).
+            let code = if owned.contains(&box_type_id) {
+                BOX_NO_PRIZE
+            } else {
+                BOX_NOT_OWNED
+            };
+            return self.send(framed, &RetailBoxOpened::Failed(code)).await;
+        };
+        let mut grants = Vec::new();
+        if definition.opened_type_id != 0
+            && let Some(opened) = self
+                .catalog
+                .item_definition(ItemTypeId::new(definition.opened_type_id))
+        {
+            grants.push((*opened, 1));
+        }
+        if box_type_id == boxes::PAPEL_BOX
+            && let Some(keys) = self
+                .catalog
+                .item_definition(ItemTypeId::new(boxes::SPINNING_CUBE_KEY))
+        {
+            grants.push((*keys, boxes::PAPEL_BOX_KEYS));
+        }
+        let opened = match self
+            .repository
+            .open_box(BoxOpen {
+                account_id,
+                operation_id,
+                box_type_id: ItemTypeId::new(box_type_id),
+                key_type_id: key.map(ItemTypeId::new),
+                grants,
+                prize: MailAttachment {
+                    item_type_id: prize.type_id,
+                    quantity: prize.quantity,
+                },
+                sender_name: BOX_MAIL_SENDER.to_owned(),
+                message: definition.message.clone().into_bytes(),
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(opened) | EconomyCommit::Replayed(opened)) => opened,
+            Err(error) => {
+                tracing::debug!(?error, box_type_id, "box open refused");
+                let code = match error {
+                    // The repository checks ownership, after any replay; the snapshot only
+                    // tells which of the two items was missing.
+                    EconomyError::NotOwned if key.is_some() && owned.contains(&box_type_id) => {
+                        BOX_NO_KEY
+                    }
+                    EconomyError::NotOwned => BOX_NOT_OWNED,
+                    EconomyError::StackFull => BOX_GRANT_FAILED,
+                    _ => BOX_FAILED,
+                };
+                return self.send(framed, &RetailBoxOpened::Failed(code)).await;
+            }
+        };
+        let wire_id = |id: InventoryItemId| u32::try_from(id.get()).unwrap_or(0);
+        let (keys, left_behind): (Vec<&MailClaimedItem>, Vec<&MailClaimedItem>) = opened
+            .grants
+            .iter()
+            .partition(|grant| grant.item_type_id.get() == boxes::SPINNING_CUBE_KEY);
+        if !left_behind.is_empty() {
+            let unix_time = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            self.send(
+                framed,
+                &RetailCardItemsUpdate {
+                    unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                    items: left_behind
+                        .iter()
+                        .map(|item| RetailCardItemChange {
+                            item_type_id: item.item_type_id.get(),
+                            inventory_id: wire_id(item.inventory_id),
+                            quantity_before: item.quantity_before,
+                            quantity_after: item.quantity_after,
+                        })
+                        .collect(),
+                },
+            )
+            .await?;
+        }
+        let spent = |item: MailClaimedItem| RetailBoxSpent {
+            item_type_id: item.item_type_id.get(),
+            inventory_id: wire_id(item.inventory_id),
+            quantity_after: u16::try_from(item.quantity_after).unwrap_or(u16::MAX),
+        };
+        let mut spent_items = vec![spent(opened.box_item)];
+        spent_items.extend(opened.key.map(spent));
+        self.send(framed, &RetailBoxSpentItems { items: spent_items })
+            .await?;
+        self.send(
+            framed,
+            &RetailBoxBalances(RetailInventorySlotAssign {
+                items: keys
+                    .iter()
+                    .map(|item| RetailSlotAssignItem {
+                        item_type_id: item.item_type_id.get(),
+                        inventory_slot: wire_id(item.inventory_id),
+                        quantity_after: u16::try_from(item.quantity_after).unwrap_or(u16::MAX),
+                        rental_days: 0,
+                        time_flag: 0,
+                    })
+                    .collect(),
+                pang: opened.pang_balance,
+                cookie: opened.points,
+            }),
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailBoxOpened::Opened {
+                box_type_id,
+                prize_type_id: opened.prize.item_type_id.get(),
+                quantity: opened.prize.quantity,
+            },
+        )
+        .await?;
+        self.push_retail_unread_mail(framed, account_id).await
+    }
+
     async fn send_papel(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -10713,6 +10957,18 @@ where
                 }
                 self.play_retail_scratchy(framed, account_id, operation_id)
                     .await
+            }
+            <RetailBoxOpen as DecodePacket>::OPCODE => {
+                match decode_packet_payload::<RetailBoxOpen>(payload, profile, ServiceKind::Game) {
+                    Ok(request) => {
+                        self.open_retail_box(framed, account_id, operation_id, request.box_type_id)
+                            .await
+                    }
+                    Err(_) => {
+                        self.send(framed, &RetailBoxOpened::Failed(BOX_FAILED))
+                            .await
+                    }
+                }
             }
             <RetailCardExchange as DecodePacket>::OPCODE => {
                 match decode_packet_payload::<RetailCardExchange>(
@@ -13210,6 +13466,17 @@ const LOCKER_PANG_BAD_DIRECTION: u32 = 5_100_351 & 0xffff;
 const LOCKER_PANG_DEPOSIT_SHORT: u32 = 5_100_352 & 0xffff;
 const LOCKER_PANG_WITHDRAW_SHORT: u32 = 5_100_353 & 0xffff;
 const LOCKER_PANG_FAILED: u32 = 5_100_350;
+/// Box refusals: SuperSS's channel error codes, which go out as their low 16 bits
+/// (`GAME/channel.cpp:11686-11720,11736-11742,11924`, sent at `:12197-12200`).
+const BOX_NOT_OWNED: u32 = 0x0102;
+const BOX_UNKNOWN: u32 = 0x0106;
+const BOX_NO_KEY: u32 = 0x0107;
+const BOX_NO_PRIZE: u32 = 0x0109;
+const BOX_GRANT_FAILED: u32 = 0x0112;
+/// SuperSS's code for any other failure (`channel.cpp:12199`).
+const BOX_FAILED: u32 = 0x0630_0100;
+/// The prize mail's sender, as K4T names it (`Functions/BoxItemCoreSystem.cs:174-177`).
+const BOX_MAIL_SENDER: &str = "@BoxSystem";
 const PAPEL_NO_PANG: u32 = 0x0102;
 /// `0x021B`/`0x026C` fallback refusal (SuperSS `GAME/channel.cpp:15908-15913`).
 const PAPEL_FAILED: u32 = 0x0590_0100;
