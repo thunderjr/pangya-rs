@@ -66,6 +66,8 @@ pub(crate) mod counter {
     pub(crate) const BEST_LONG_PUTT: u32 = 0x6C40_0077;
     /// An item exchanged at Cadie's Magic Box (`channel.cpp:7230`).
     pub(crate) const MAGIC_BOX_EXCHANGE: u32 = 0x6C40_0082;
+    /// Character mastery slot unlocked (`channel.cpp:7684`).
+    pub(crate) const MASTERY_EXPAND: u32 = 0x6C40_00C3;
 }
 
 /// SuperSS-Dev `getCharacterCounterTypeId` (`sys_achievement.cpp:282-332`).

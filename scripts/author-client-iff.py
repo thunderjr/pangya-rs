@@ -130,8 +130,11 @@ SERVER_TABLE_KINDS = {
     "ClubSetWorkShopRankUpExp.iff": "club_workshop_rank_exp",
     # Cut-in animations (client 0x00E5, issue #25): sprite layers and timing the server sends
     # back in 0x018D. Its type ids repeat the cut-in skins', so the server keeps it by position.
-    # Twenty-four tables, under the server's 48-file manifest bound.
     "CutinInfomation.iff": "cut_in_information",
+    # Character mastery steps (client 0x0187, issue #17): what each mastery slot needs. Several
+    # rows per character, kept by position.
+    # Twenty-five tables, under the server's 48-file manifest bound.
+    "CharacterMastery.iff": "character_mastery",
 }
 
 

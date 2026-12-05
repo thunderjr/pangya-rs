@@ -489,6 +489,16 @@ pub enum RetailClubItemEntry {
     },
     /// A club set's workshop state, subtype `0xCC` (72 bytes).
     Workshop(RetailClubWorkshopStatus),
+    /// A character's mastery, subtype `0xCD`: the `0x02` shape, then `mastery:u32`
+    /// (SuperSS-Dev `channel.cpp:7655-7668`).
+    CharacterMastery {
+        /// Character catalog id.
+        type_id: u32,
+        /// Character id.
+        id: u32,
+        /// Mastery afterwards.
+        mastery: u32,
+    },
     /// A club set's bought stats, subtype `0xC9`: the `0x02` shape with `c[5]:u16` in the first
     /// ten of the 25 trailing bytes (`channel.cpp:11080-11097`).
     Stats {
@@ -501,7 +511,8 @@ pub enum RetailClubItemEntry {
     },
 }
 
-/// Server `0x0216` with several entries, in the order SuperSS-Dev sends them after a rank-up
+/// Server `0x0216` with several entries — the general inventory status update the club workshop
+/// and the mastery screen share — in the order SuperSS-Dev sends them after a rank-up
 /// (the cards, then the set; `channel.cpp:10614-10633`) or a transform (the old set, then the
 /// new one; `:10800-10818`). Each entry's time is ignored: the packet's is used.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -542,6 +553,18 @@ impl EncodePacket for RetailClubItemsUpdate {
                     writer.bytes(&[0; 25]);
                 }
                 RetailClubItemEntry::Workshop(status) => status.encode_entry(writer),
+                RetailClubItemEntry::CharacterMastery {
+                    type_id,
+                    id,
+                    mastery,
+                } => {
+                    writer.u8(0xCD);
+                    writer.u32_le(*type_id);
+                    writer.u32_le(*id);
+                    writer.bytes(&[0; 16]);
+                    writer.bytes(&[0; 25]);
+                    writer.u32_le(*mastery);
+                }
                 RetailClubItemEntry::Stats { type_id, id, stats } => {
                     writer.u8(0xC9);
                     writer.u32_le(*type_id);
