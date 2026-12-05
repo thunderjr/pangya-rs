@@ -1,11 +1,14 @@
-//! The locker (issue #6, the Dolfini storage): status, password lifecycle and stored Pang.
+//! The locker (issue #6, the Dolfini storage): status, password lifecycle, stored Pang and
+//! stored items.
 //!
-//! Behaviour is SuperSS-Dev's (`Server Lib/Game Server/GAME/channel.cpp:14227-14597`), the only
-//! reference with the whole password lifecycle, with three deliberate differences:
+//! Behaviour is SuperSS-Dev's (`Server Lib/Game Server/GAME/channel.cpp:14227-14897`), the only
+//! reference with the whole locker, with these deliberate differences:
 //!
-//! - SuperSS never checks the unlock before a Pang move (its `pass_check` flag is only read by
-//!   the status reply, `TYPE/pangya_game_st.h:1794-1802`); here moves and balances need the
+//! - SuperSS never checks the unlock before a move (its `pass_check` flag is only read by the
+//!   status reply, `TYPE/pangya_game_st.h:1794-1802`); here moves, balances and pages need the
 //!   locker unlocked on this connection, by creating the password or entering it.
+//! - SuperSS stores a batch of items one at a time and keeps those stored before a failure
+//!   (`GAME/channel.cpp:14612-14717`); here a batch moves all or none.
 //! - SuperSS lets `0x00D0` overwrite an existing password (`channel.cpp:14227-14275`); here it
 //!   is refused once one is set, so changing it needs the old one (`0x00D1`).
 //! - No reference limits wrong guesses; a four-character password is cheap to guess, so after
