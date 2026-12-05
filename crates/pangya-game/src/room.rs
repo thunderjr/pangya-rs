@@ -128,7 +128,27 @@ pub enum RetailEquipmentEffect {
         /// Account uid.
         uid: u32,
     },
-    /// A worn glove part (`0x0180` → `0x0265`).
+    /// A worn ring (`0x015D` → `0x0237`).
+    Ring {
+        /// Account uid.
+        uid: u32,
+        /// Ring catalog id.
+        type_id: u32,
+        /// Which effect.
+        effect: u8,
+    },
+    /// A terrain effect from worn rings, parts or a mascot (`0x0181` → `0x0266`).
+    RingSet {
+        /// Account uid.
+        uid: u32,
+        /// Which effect.
+        effect: u32,
+        /// The two items' catalog ids.
+        rings: [u32; 2],
+        /// Effect option.
+        option: u32,
+    },
+    /// A worn glove part or ring (`0x0180` → `0x0265`).
     Glove {
         /// Account uid.
         uid: u32,

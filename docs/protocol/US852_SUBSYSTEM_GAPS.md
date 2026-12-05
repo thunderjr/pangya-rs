@@ -199,8 +199,12 @@ Two 852-targeting sources agree on `0x015d`. SuperSS-Dev documents the body as
 
 - A wing, glove or earcuff is relayed when it is worn and owned.
 - The paws effect is always relayed.
-- A ring is refused, because rings are aux parts and this server neither catalogs nor equips
-  them yet.
+- A ring (`0x015D` → `0x0237`) is relayed when it is owned and worn in one of the selected
+  character's five aux slots, which persist in `character_aux_part_slots` (migration 0065).
+- A terrain effect (`0x0181` → `0x0266`, `versus_base.cpp:2395-2549`) is relayed when its two
+  items are worn rings, worn parts, or an owned mascot with a worn part, judged by the first
+  item's family. SuperSS lets any other family through; this server refuses it.
+- A glove activation (`0x0180`) also accepts a ring worn in an aux slot (`:2833-2846`).
 
 The rare shop that dispenses rings is `0x0098` (§2.4); the ring *inventory* rides the normal
 `0x0073` container.

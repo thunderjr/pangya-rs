@@ -257,12 +257,89 @@ impl EncodePacket for RetailEarcuffActivated {
     }
 }
 
-/// Server `0x0237`: a ring's refusal (`versus_base.cpp:2385-2391`). Rings are aux parts, which
-/// this server neither sells nor equips, so no ring activation can be valid yet.
+/// Client `0x015D`: a worn ring's effect fired (`versus_base.cpp:2323-2393`): `typeid:u32,
+/// effect_value:u32, effect:u8`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RetailRingRefused;
+pub struct RetailRingActivate {
+    /// The ring's catalog id.
+    pub type_id: u32,
+    /// The effect's value; read and not relayed, as in SuperSS.
+    pub effect_value: u32,
+    /// Which effect.
+    pub effect: u8,
+}
 
-impl EncodePacket for RetailRingRefused {
+impl DecodePacket for RetailRingActivate {
+    const OPCODE: u16 = RETAIL_RING_ACTIVATE;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let type_id = reader.u32_le()?;
+        let effect_value = reader.u32_le()?;
+        let effect = reader.u8()?;
+        require_end(reader)?;
+        Ok(Self {
+            type_id,
+            effect_value,
+            effect,
+        })
+    }
+}
+
+/// Client `0x0181`: a terrain effect from a ring, a two-ring set, a part or a mascot
+/// (`versus_base.cpp:2395-2549`): `effect:u32, ring[2]:u32, option:u32`. The two ids are equal
+/// when one item fires it alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailRingSetActivate {
+    /// Which effect (`IFF::Ability::eEFFECT_TYPE`).
+    pub effect: u32,
+    /// The two items' catalog ids.
+    pub rings: [u32; 2],
+    /// Effect option, relayed as sent.
+    pub option: u32,
+}
+
+impl DecodePacket for RetailRingSetActivate {
+    const OPCODE: u16 = RETAIL_RING_SET_ACTIVATE;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let effect = reader.u32_le()?;
+        let rings = [reader.u32_le()?, reader.u32_le()?];
+        let option = reader.u32_le()?;
+        require_end(reader)?;
+        Ok(Self {
+            effect,
+            rings,
+            option,
+        })
+    }
+}
+
+/// Server `0x0237`: a ring fired (`versus_base.cpp:2370-2378`), or the sender's refusal
+/// (`:2385-2391`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailRingActivated {
+    /// `0:u32, uid:u32, typeid:u32, effect:u8`.
+    Activated {
+        /// The player's account uid.
+        uid: u32,
+        /// The ring's catalog id.
+        type_id: u32,
+        /// Which effect.
+        effect: u8,
+    },
+    /// Error code alone.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailRingActivated {
     const OPCODE: u16 = 0x0237;
 
     fn encode(
@@ -271,16 +348,43 @@ impl EncodePacket for RetailRingRefused {
         profile: &CompatibilityProfile,
     ) -> Result<(), PacketEncodeError> {
         profile.require_us852()?;
-        writer.u32_le(effect_refusal::RING);
+        match self {
+            Self::Activated {
+                uid,
+                type_id,
+                effect,
+            } => {
+                writer.u32_le(0);
+                writer.u32_le(*uid);
+                writer.u32_le(*type_id);
+                writer.u8(*effect);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
         Ok(())
     }
 }
 
-/// Server `0x0266`: a ring set's refusal (`versus_base.cpp:2541-2547`).
+/// Server `0x0266`: a terrain effect fired (`versus_base.cpp:2528-2535`), or the sender's
+/// refusal (`:2541-2547`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RetailRingSetRefused;
+pub enum RetailRingSetActivated {
+    /// `0:u32`, the client's 16-byte body echoed, then `uid:u32`.
+    Activated {
+        /// Which effect.
+        effect: u32,
+        /// The two items' catalog ids.
+        rings: [u32; 2],
+        /// Effect option.
+        option: u32,
+        /// The player's account uid.
+        uid: u32,
+    },
+    /// Error code alone.
+    Refused(u32),
+}
 
-impl EncodePacket for RetailRingSetRefused {
+impl EncodePacket for RetailRingSetActivated {
     const OPCODE: u16 = 0x0266;
 
     fn encode(
@@ -289,7 +393,22 @@ impl EncodePacket for RetailRingSetRefused {
         profile: &CompatibilityProfile,
     ) -> Result<(), PacketEncodeError> {
         profile.require_us852()?;
-        writer.u32_le(effect_refusal::RING_SET);
+        match self {
+            Self::Activated {
+                effect,
+                rings,
+                option,
+                uid,
+            } => {
+                writer.u32_le(0);
+                writer.u32_le(*effect);
+                writer.u32_le(rings[0]);
+                writer.u32_le(rings[1]);
+                writer.u32_le(*option);
+                writer.u32_le(*uid);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
         Ok(())
     }
 }
@@ -463,8 +582,79 @@ mod tests {
         );
         assert_eq!(earcuff.len(), 4 + 4 + 4 + 1 + 4);
         assert_eq!(
-            bytes(encode_packet_payload(&RetailRingRefused, &profile).expect("ring")),
+            bytes(
+                encode_packet_payload(
+                    &RetailRingActivated::Refused(effect_refusal::RING),
+                    &profile
+                )
+                .expect("ring")
+            ),
             0x0033_0000_u32.to_le_bytes()
+        );
+        assert_eq!(
+            bytes(
+                encode_packet_payload(
+                    &RetailRingActivated::Activated {
+                        uid: 7,
+                        type_id: 0x7000_0000,
+                        effect: 3,
+                    },
+                    &profile
+                )
+                .expect("ring")
+            ),
+            [
+                &0_u32.to_le_bytes()[..],
+                &7_u32.to_le_bytes(),
+                &0x7000_0000_u32.to_le_bytes(),
+                &[3],
+            ]
+            .concat()
+        );
+        let ring_set = bytes(
+            encode_packet_payload(
+                &RetailRingSetActivated::Activated {
+                    effect: 2,
+                    rings: [0x7000_0000, 0x7000_0001],
+                    option: 5,
+                    uid: 7,
+                },
+                &profile,
+            )
+            .expect("ring set"),
+        );
+        assert_eq!(ring_set.len(), 4 + 16 + 4);
+        assert_eq!(ring_set[20..], 7_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn ring_activations_decode_their_bodies() {
+        let mut ring = 0x7000_0000_u32.to_le_bytes().to_vec();
+        ring.extend_from_slice(&120_u32.to_le_bytes());
+        ring.push(4);
+        assert_eq!(
+            decode::<RetailRingActivate>(&ring).expect("ring"),
+            RetailRingActivate {
+                type_id: 0x7000_0000,
+                effect_value: 120,
+                effect: 4
+            }
+        );
+        let set: Vec<u8> = [2_u32, 0x7000_0000, 0x7000_0001, 5]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(
+            decode::<RetailRingSetActivate>(&set).expect("ring set"),
+            RetailRingSetActivate {
+                effect: 2,
+                rings: [0x7000_0000, 0x7000_0001],
+                option: 5
+            }
+        );
+        assert!(
+            decode::<RetailRingSetActivate>(&set[..12]).is_err(),
+            "short body"
         );
     }
 

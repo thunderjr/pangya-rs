@@ -936,6 +936,7 @@ const fn inventory_class_text_admin(value: InventoryClass) -> &'static str {
         InventoryClass::Skin => "skin",
         InventoryClass::HairStyle => "hair_style",
         InventoryClass::SetItem => "set_item",
+        InventoryClass::AuxPart => "aux_part",
     }
 }
 

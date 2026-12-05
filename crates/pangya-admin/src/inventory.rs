@@ -102,6 +102,7 @@ pub(crate) async fn grant(
         ItemKind::Skin => InventoryClass::Skin,
         ItemKind::HairStyle => InventoryClass::HairStyle,
         ItemKind::SetItem => InventoryClass::SetItem,
+        ItemKind::AuxPart => InventoryClass::AuxPart,
         // A character is granted through the character endpoint, which writes a different
         // table; silently doing that here would be surprising.
         ItemKind::Character => return Err(AdminError::Conflict("use_character_endpoint")),
@@ -331,5 +332,6 @@ const fn class_text(value: InventoryClass) -> &'static str {
         InventoryClass::Skin => "skin",
         InventoryClass::HairStyle => "hair_style",
         InventoryClass::SetItem => "set_item",
+        InventoryClass::AuxPart => "aux_part",
     }
 }

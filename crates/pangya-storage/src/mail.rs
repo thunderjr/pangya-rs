@@ -44,6 +44,7 @@ fn claim_inventory_class(kind: ItemKind) -> Result<&'static str, RepositoryError
         ItemKind::Skin => Ok("skin"),
         ItemKind::HairStyle => Ok("hair_style"),
         ItemKind::SetItem => Ok("set_item"),
+        ItemKind::AuxPart => Ok("aux_part"),
         // Owned characters are not inventory rows (SHOP-001); nothing can deliver one.
         ItemKind::Character => Err(RepositoryError::CorruptData),
     }

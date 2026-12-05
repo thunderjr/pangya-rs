@@ -2003,6 +2003,20 @@ async fn load_retail_equipment_connection(
         character_hair_color,
         ..RetailEquipmentState::default()
     };
+    let selected_character = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT selected_character_id FROM profiles WHERE account_id = $1",
+    )
+    .bind(account_id.get())
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(repository_db_error)?
+    .flatten();
+    if let Some(character_id) = selected_character {
+        let character_id =
+            CharacterId::new(character_id).map_err(|_| RepositoryError::CorruptData)?;
+        state.character_aux_parts =
+            load_character_aux_parts_connection(connection, account_id, character_id).await?;
+    }
     let part_rows = sqlx::query!(
             "SELECT s.character_id, s.slot_index, s.item_type_id, s.inventory_item_id \
              FROM character_part_slots s JOIN profiles p ON p.selected_character_id = s.character_id \
@@ -2089,6 +2103,7 @@ impl PgRepository {
                 type_ids,
                 inventory_ids,
                 hair_color,
+                ..
             } => Some((character_id, type_ids, inventory_ids, hair_color)),
             _ => None,
         };
@@ -2226,8 +2241,51 @@ impl PgRepository {
                 type_ids,
                 inventory_ids,
                 hair_color,
+                aux_type_ids,
             } => {
                 ensure_owned_character(&mut transaction, account_id, character_id).await?;
+                // Rings are named by type id alone, so ownership is "the account holds an
+                // `aux_part` row of this type", as SuperSS checks it with
+                // `findWarehouseItemByTypeid` (`Game Server/SESSION/player.cpp:784`).
+                for type_id in aux_type_ids.into_iter().filter(|type_id| *type_id != 0) {
+                    let owned_ring = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM inventory_items WHERE account_id = $1 \
+                         AND item_type_id = $2 AND inventory_class = 'aux_part' \
+                         AND (expires_at IS NULL OR expires_at > now()))",
+                    )
+                    .bind(account_id.get())
+                    .bind(i64::from(type_id))
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                    if !owned_ring {
+                        return Err(RepositoryError::NotFound);
+                    }
+                }
+                sqlx::query(
+                    "DELETE FROM character_aux_part_slots WHERE account_id = $1 AND character_id = $2",
+                )
+                .bind(account_id.get())
+                .bind(character_id.get())
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                for (index, type_id) in aux_type_ids.into_iter().enumerate() {
+                    if type_id != 0 {
+                        sqlx::query(
+                            "INSERT INTO character_aux_part_slots \
+                             (account_id, character_id, slot_index, item_type_id) \
+                             VALUES ($1, $2, $3, $4)",
+                        )
+                        .bind(account_id.get())
+                        .bind(character_id.get())
+                        .bind(i16::try_from(index).map_err(|_| RepositoryError::CorruptData)?)
+                        .bind(i64::from(type_id))
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(repository_db_error)?;
+                    }
+                }
                 for (type_id, inventory_id) in type_ids.into_iter().zip(inventory_ids) {
                     if (type_id == 0) != (inventory_id == 0) {
                         return Err(RepositoryError::CorruptData);
@@ -2346,6 +2404,7 @@ fn retail_equipment_request_payload(change: &RetailEquipmentChange) -> Vec<u8> {
             type_ids,
             inventory_ids,
             hair_color,
+            aux_type_ids,
         } => {
             payload.push(6);
             payload.extend_from_slice(&character_id.get().to_le_bytes());
@@ -2356,6 +2415,9 @@ fn retail_equipment_request_payload(change: &RetailEquipmentChange) -> Vec<u8> {
                 payload.extend_from_slice(&value.to_le_bytes());
             }
             payload.push(*hair_color);
+            for value in aux_type_ids {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
     payload
@@ -2403,6 +2465,9 @@ fn encode_retail_equipment_state(state: &RetailEquipmentState) -> Vec<u8> {
         }
     } else {
         payload.push(0);
+    }
+    for value in state.character_aux_parts {
+        payload.extend_from_slice(&value.to_le_bytes());
     }
     payload
 }
@@ -2522,6 +2587,17 @@ fn decode_retail_equipment_state(payload: &[u8]) -> Result<RetailEquipmentState,
         }
         _ => return Err(RepositoryError::CorruptData),
     };
+    // Projections stored before rings were persisted end here; they replay with empty slots.
+    let mut character_aux_parts = [0; 5];
+    if offset != payload.len() {
+        for value in &mut character_aux_parts {
+            *value = u32::from_le_bytes(
+                take(&mut offset, 4)?
+                    .try_into()
+                    .map_err(|_| RepositoryError::CorruptData)?,
+            );
+        }
+    }
     if offset != payload.len() {
         return Err(RepositoryError::CorruptData);
     }
@@ -2534,7 +2610,40 @@ fn decode_retail_equipment_state(payload: &[u8]) -> Result<RetailEquipmentState,
         character_hair_color,
         decoration_slots,
         character_parts,
+        character_aux_parts,
     })
+}
+
+/// The five aux slots of one character. A ring the account no longer owns reads as an empty
+/// slot rather than being deleted on sale: the block names rings by type id only, so the slot
+/// cannot be tied to one inventory row's lifetime the way a part slot is.
+async fn load_character_aux_parts_connection(
+    connection: &mut PgConnection,
+    account_id: AccountId,
+    character_id: CharacterId,
+) -> Result<[u32; 5], RepositoryError> {
+    let rows = sqlx::query_as::<_, (i16, i64)>(
+        "SELECT s.slot_index, s.item_type_id FROM character_aux_part_slots s \
+         WHERE s.account_id = $1 AND s.character_id = $2 AND EXISTS ( \
+             SELECT 1 FROM inventory_items i WHERE i.account_id = s.account_id \
+               AND i.item_type_id = s.item_type_id AND i.inventory_class = 'aux_part' \
+               AND (i.expires_at IS NULL OR i.expires_at > now())) \
+         ORDER BY s.slot_index",
+    )
+    .bind(account_id.get())
+    .bind(character_id.get())
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(repository_db_error)?;
+    let mut slots = [0_u32; 5];
+    for (index, type_id) in rows {
+        let slot = usize::try_from(index)
+            .ok()
+            .and_then(|index| slots.get_mut(index))
+            .ok_or(RepositoryError::CorruptData)?;
+        *slot = u32::try_from(type_id).map_err(|_| RepositoryError::CorruptData)?;
+    }
+    Ok(slots)
 }
 
 async fn ensure_owned_character(
@@ -2853,6 +2962,7 @@ impl PgRepository {
             ItemKind::Skin => "skin",
             ItemKind::HairStyle => "hair_style",
             ItemKind::SetItem => "set_item",
+            ItemKind::AuxPart => "aux_part",
             ItemKind::Character => return Err(RepositoryError::CorruptData),
         };
         let item_type_id = i64::from(reward.definition.type_id.get());
@@ -3285,6 +3395,17 @@ impl PlayerRepository for PgRepository {
         character_id: CharacterId,
     ) -> RepositoryFuture<'_, Result<CharacterPartSlots, RepositoryError>> {
         Box::pin(self.observed(self.load_character_parts_inner(account_id, character_id)))
+    }
+
+    fn load_character_aux_parts(
+        &self,
+        account_id: AccountId,
+        character_id: CharacterId,
+    ) -> RepositoryFuture<'_, Result<[u32; 5], RepositoryError>> {
+        Box::pin(self.observed(async move {
+            let mut connection = self.pool.acquire().await.map_err(repository_db_error)?;
+            load_character_aux_parts_connection(&mut connection, account_id, character_id).await
+        }))
     }
 
     fn release_expired_parts(
@@ -4559,6 +4680,7 @@ fn parse_inventory_class(value: &str) -> Result<InventoryClass, RepositoryError>
         "skin" => Ok(InventoryClass::Skin),
         "hair_style" => Ok(InventoryClass::HairStyle),
         "set_item" => Ok(InventoryClass::SetItem),
+        "aux_part" => Ok(InventoryClass::AuxPart),
         _ => Err(RepositoryError::CorruptData),
     }
 }

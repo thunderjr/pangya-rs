@@ -22,6 +22,7 @@ fn inventory_class_of(kind: ItemKind) -> Option<&'static str> {
         ItemKind::Card => "card",
         ItemKind::Furniture => "furniture",
         ItemKind::Skin => "skin",
+        ItemKind::AuxPart => "aux_part",
         ItemKind::HairStyle => "hair_style",
         // A set item is opened into its contents, which this path does not do yet; a character
         // is not inventory.

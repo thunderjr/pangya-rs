@@ -14753,7 +14753,7 @@ async fn game_retail_club_workshop_tools(pool: PgPool) {
 /// Issue #25: equipment effect activations in a two-player match. A worn, owned wing (`0x0138`)
 /// and earcuff (`0x0171`) and the paws (`0x015C`) are announced to both players by account uid
 /// (`0x0203`, `0x024C`, `0x0236`); an unworn wing is dropped in silence; an unworn glove
-/// (`0x0180`) and any ring (`0x015D`) are refused to the sender alone; and a cut-in (`0x00E5`)
+/// (`0x0180`) and an unowned ring (`0x015D`) are refused to the sender alone; and a cut-in (`0x00E5`)
 /// or Japan-only ring (`0x0196`) leaves the session alive.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
@@ -15656,4 +15656,225 @@ async fn game_retail_grand_prix_lobby_round_trips_and_gates_rooms(pool: PgPool) 
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
+}
+
+/// Issue #25: rings. A character block (`0x0020` subtype 0) carrying an owned ring in an aux
+/// slot persists it and echoes it back at block offset `0x1a4`; a block naming a ring the
+/// player does not own is refused with a status-1 `0x006b` and leaves the worn rings alone.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_owned_rings_persist_in_the_aux_slots(pool: PgPool) {
+    const OWNED: u32 = 0x7000_0000;
+    const UNOWNED: u32 = 0x7000_0001;
+    let account = create_account(&pool, "RingBearer", 0, 0x1000_0000).await;
+    let account_id = account.account.id.get();
+    // The catalog's real starter character, as the bulk-equipment test dresses it.
+    let character_type: i64 = 0x0400_0000;
+    let character_id: i64 = sqlx::query_scalar(
+        "INSERT INTO characters (account_id, item_type_id, starter_key) \
+         VALUES ($1, $2, 'e2e.ring.character') RETURNING id",
+    )
+    .bind(account_id)
+    .bind(character_type)
+    .fetch_one(&pool)
+    .await
+    .expect("character");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RingBearer".to_vec(),
+            user_id: u32::try_from(account_id).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    // Granted after the bootstrap: this synthetic catalog has no `AuxPart.iff`, and the warehouse
+    // projection refuses a row it cannot classify.
+    sqlx::query(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.ring', 1, 'aux_part')",
+    )
+    .bind(account_id)
+    .bind(i64::from(OWNED))
+    .execute(&pool)
+    .await
+    .expect("owned ring");
+    const AUX: usize = 1 + 0x1a4;
+    let mut block = vec![0_u8; 1 + 513];
+    block[1..5].copy_from_slice(&u32::try_from(character_type).expect("type").to_le_bytes());
+    block[5..9].copy_from_slice(&u32::try_from(character_id).expect("id").to_le_bytes());
+    block[AUX + 8..AUX + 12].copy_from_slice(&OWNED.to_le_bytes());
+    send_packet(&mut stream, key, 3, 0x0020, &block).await;
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x006b);
+    assert_eq!(&ack[0..2], &[4, 0]);
+    assert_eq!(
+        &ack[1 + AUX..1 + AUX + 20],
+        &[[0; 4], [0; 4], OWNED.to_le_bytes(), [0; 4], [0; 4]].concat(),
+        "the ring comes back in the third aux slot"
+    );
+    let worn: Vec<(i16, i64)> = sqlx::query_as(
+        "SELECT slot_index, item_type_id FROM character_aux_part_slots \
+         WHERE account_id = $1 AND character_id = $2",
+    )
+    .bind(account_id)
+    .bind(character_id)
+    .fetch_all(&pool)
+    .await
+    .expect("aux slots");
+    assert_eq!(worn, vec![(2, i64::from(OWNED))]);
+
+    let mut unowned = block.clone();
+    unowned[AUX..AUX + 4].copy_from_slice(&UNOWNED.to_le_bytes());
+    send_packet(&mut stream, key, 4, 0x0020, &unowned).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x006b, vec![1, 0]));
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_aux_part_slots WHERE account_id = $1")
+            .bind(account_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(count, 1, "a refused block leaves the worn rings alone");
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Issue #25: ring effects in a two-player match. A ring the host owns and wears in an aux slot
+/// is announced to both players by account uid (`0x015D` → `0x0237`), as are a two-ring terrain
+/// effect (`0x0181` → `0x0266`) and a glove activation naming a worn ring (`0x0180` → `0x0265`).
+/// A terrain effect whose second ring is owned but not worn is refused to the host alone.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_worn_rings_relay_their_effects(pool: PgPool) {
+    const POWER: u32 = 0x7000_0000;
+    const CONTROL: u32 = 0x7000_0001;
+    const SPARE: u32 = 0x7000_0002;
+    let mut pair = retail_two_player_match(&pool, "Rg", true).await;
+    let (host_account, character): (i64, i64) = sqlx::query_as(
+        "SELECT a.id, p.selected_character_id FROM accounts a \
+         JOIN profiles p ON p.account_id = a.id WHERE a.username_display = 'RgHost'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("host");
+    for type_id in [POWER, CONTROL, SPARE] {
+        sqlx::query(
+            "INSERT INTO inventory_items \
+             (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, 1, 'aux_part')",
+        )
+        .bind(host_account)
+        .bind(i64::from(type_id))
+        .bind(format!("rg.ring.{type_id:x}"))
+        .execute(&pool)
+        .await
+        .expect("ring");
+    }
+    for (slot, type_id) in [(0_i16, POWER), (1, CONTROL)] {
+        sqlx::query(
+            "INSERT INTO character_aux_part_slots \
+             (account_id, character_id, slot_index, item_type_id) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(host_account)
+        .bind(character)
+        .bind(slot)
+        .bind(i64::from(type_id))
+        .execute(&pool)
+        .await
+        .expect("worn ring");
+    }
+    let uid = u32::try_from(host_account).expect("uid");
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+
+    let mut ring = POWER.to_le_bytes().to_vec();
+    ring.extend_from_slice(&120_u32.to_le_bytes());
+    ring.push(4);
+    send_packet(&mut pair.host, pair.host_key, 6, 0x015d, &ring).await;
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        7,
+        0x0181,
+        &words(&[2, POWER, CONTROL, 9]),
+    )
+    .await;
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        8,
+        0x0180,
+        &CONTROL.to_le_bytes(),
+    )
+    .await;
+    let mut ring_announced = words(&[0, uid, POWER]);
+    ring_announced.push(4);
+    let expected = vec![
+        (0x0237, ring_announced),
+        (0x0266, words(&[0, 2, POWER, CONTROL, 9, uid])),
+        (0x0265, words(&[0, CONTROL, uid])),
+    ];
+    for (stream, key, who) in [
+        (&mut pair.host, pair.host_key, "host"),
+        (&mut pair.guest, pair.guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(frames, expected, "{who} sees each worn ring's effect once");
+    }
+
+    // Owned but not worn: refused to the host alone, as is a ring named once and not worn.
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        9,
+        0x0181,
+        &words(&[2, POWER, SPARE, 9]),
+    )
+    .await;
+    let mut spare = SPARE.to_le_bytes().to_vec();
+    spare.extend_from_slice(&0_u32.to_le_bytes());
+    spare.push(1);
+    send_packet(&mut pair.host, pair.host_key, 10, 0x015d, &spare).await;
+    assert_eq!(
+        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        vec![
+            (0x0266, words(&[0x0034_0000])),
+            (0x0237, words(&[0x0033_0000])),
+        ]
+    );
+    assert!(
+        drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(500))
+            .await
+            .is_empty(),
+        "the guest sees no refusal"
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
 }

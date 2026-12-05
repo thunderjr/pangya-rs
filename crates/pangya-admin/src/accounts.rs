@@ -535,6 +535,7 @@ const fn inventory_class_text(value: pangya_domain::InventoryClass) -> &'static 
         pangya_domain::InventoryClass::Skin => "skin",
         pangya_domain::InventoryClass::HairStyle => "hair_style",
         pangya_domain::InventoryClass::SetItem => "set_item",
+        pangya_domain::InventoryClass::AuxPart => "aux_part",
     }
 }
 

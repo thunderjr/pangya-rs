@@ -9,8 +9,9 @@
 //! a client. The totals agree either way.
 
 use crate::{
-    CHARACTER_BLOCK_BYTES, CHARACTER_PARTS, CompatibilityProfile, DecodePacket, EncodePacket,
-    PacketDecodeError, PacketEncodeError, PacketReader, PacketWriter, RetailCharacter, ServiceKind,
+    CHARACTER_AUX_PARTS, CHARACTER_BLOCK_BYTES, CHARACTER_PARTS, CompatibilityProfile,
+    DecodePacket, EncodePacket, PacketDecodeError, PacketEncodeError, PacketReader, PacketWriter,
+    RetailCharacter, ServiceKind,
 };
 
 /// Fixed byte width of a room name on the wire.
@@ -1314,11 +1315,18 @@ pub struct RetailCharacterParts {
     pub part_type_ids: [u32; CHARACTER_PARTS],
     /// Owned row per slot, `0` when the client named no owned row.
     pub part_uids: [u32; CHARACTER_PARTS],
+    /// Ring catalog id per aux slot, `0` for an empty slot. Type ids only: the block has no
+    /// owned-row id for these (SuperSS-Dev `Projeto IOCP/TYPE/pangya_st.h:409`).
+    pub aux_part_type_ids: [u32; CHARACTER_AUX_PARTS],
 }
 
 impl RetailCharacterParts {
-    /// Bytes of the character block this reads before the tail it drops.
-    const PREFIX_BYTES: usize = 0x0c + CHARACTER_PARTS * 4 * 2;
+    /// Bytes of the character block this reads before the tail it drops: the header, both part
+    /// arrays, the 216 bytes nobody has identified (`cblank1`) and the five aux slots.
+    const PREFIX_BYTES: usize =
+        0x0c + CHARACTER_PARTS * 4 * 2 + Self::UNIDENTIFIED_BYTES + CHARACTER_AUX_PARTS * 4;
+    /// SuperSS-Dev's `char cblank1[216]` between the part ids and the aux parts.
+    const UNIDENTIFIED_BYTES: usize = 216;
     /// Total width of the block — the same constant `RetailCharacter` writes, so the two cannot
     /// drift apart.
     const BODY_BYTES: usize = CHARACTER_BLOCK_BYTES;
@@ -1338,10 +1346,14 @@ impl RetailCharacterParts {
         for value in &mut part_uids {
             *value = reader.u32_le()?;
         }
-        // Everything after the part arrays — aux parts, cut-in, stats, mastery, three card
-        // groups — is consumed so the frame is fully accounted for, and dropped because nothing
-        // persists it. Reading it into a model this server cannot honour would be the guess
-        // this decoder exists to avoid.
+        let _unidentified = reader.array::<{ RetailCharacterParts::UNIDENTIFIED_BYTES }>()?;
+        let mut aux_part_type_ids = [0_u32; CHARACTER_AUX_PARTS];
+        for value in &mut aux_part_type_ids {
+            *value = reader.u32_le()?;
+        }
+        // Everything after the aux parts — cut-in, stats, mastery, three card groups — is
+        // consumed so the frame is fully accounted for, and dropped: each has its own opcode,
+        // and taking it from here would let a character block overwrite those.
         let _tail = reader
             .array::<{ RetailCharacterParts::BODY_BYTES - RetailCharacterParts::PREFIX_BYTES }>()?;
         Ok(Self {
@@ -1350,6 +1362,7 @@ impl RetailCharacterParts {
             hair_color,
             part_type_ids,
             part_uids,
+            aux_part_type_ids,
         })
     }
 }
@@ -1719,6 +1732,7 @@ impl EncodePacket for RetailEquipmentAnnounce {
                     hair_color: 0,
                     part_iff_ids: [0; CHARACTER_PARTS],
                     part_uids: [0; CHARACTER_PARTS],
+                    aux_parts: [0; crate::CHARACTER_AUX_PARTS],
                     stats: [0; crate::CHARACTER_STATS],
                     mastery: 0,
                     cards: [0; crate::CHARACTER_CARDS],
@@ -3176,6 +3190,7 @@ mod tests {
                 hair_color: 0,
                 part_iff_ids: [0; crate::CHARACTER_PARTS],
                 part_uids: [0; crate::CHARACTER_PARTS],
+                aux_parts: [0; crate::CHARACTER_AUX_PARTS],
                 stats: [0; crate::CHARACTER_STATS],
                 mastery: 0,
                 cards: [0; crate::CHARACTER_CARDS],
@@ -3330,6 +3345,11 @@ mod tests {
         block[0x00c..0x010].copy_from_slice(&0x0800_0400_u32.to_le_bytes());
         block[0x00c + 23 * 4..0x00c + 24 * 4].copy_from_slice(&0x0800_04ff_u32.to_le_bytes());
         block[0x06c..0x070].copy_from_slice(&909_u32.to_le_bytes());
+        // AuxParts @0x1a4 (SuperSS-Dev `pangya_st.h:409`, after `cblank1[216]`); the cut-in
+        // that follows at 0x1b8 must not be read as a sixth ring.
+        block[0x1a4..0x1a8].copy_from_slice(&0x7000_0000_u32.to_le_bytes());
+        block[0x1b4..0x1b8].copy_from_slice(&0x7021_0005_u32.to_le_bytes());
+        block[0x1b8..0x1bc].copy_from_slice(&0x3940_0000_u32.to_le_bytes());
 
         let update = crate::decode_packet_payload::<RetailEquipmentUpdate>(
             &body,
@@ -3350,6 +3370,11 @@ mod tests {
         );
         assert_eq!(parts.part_uids[0], 909);
         assert_eq!(parts.part_type_ids[1], 0, "an untouched slot stays empty");
+        assert_eq!(
+            parts.aux_part_type_ids,
+            [0x7000_0000, 0, 0, 0, 0x7021_0005],
+            "the five rings sit between the unidentified block and the cut-in"
+        );
     }
 
     /// A body one byte short must fail rather than decode a shifted outfit.
