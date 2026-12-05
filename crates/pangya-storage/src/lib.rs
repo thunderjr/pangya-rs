@@ -50,6 +50,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod admin;
+mod caddies;
 mod economy;
 mod mail;
 mod quests;
@@ -2991,6 +2992,32 @@ impl PlayerRepository for PgRepository {
         account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<pangya_domain::PlayerStatistics, RepositoryError>> {
         Box::pin(self.observed(self.load_player_statistics_inner(account_id)))
+    }
+
+    fn refresh_caddies(
+        &self,
+        account_id: AccountId,
+        monthly_fees: BTreeMap<u32, u32>,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::OwnedCaddie>, RepositoryError>> {
+        Box::pin(self.observed(self.refresh_caddies_inner(account_id, monthly_fees)))
+    }
+
+    fn pay_caddie_fee(
+        &self,
+        account_id: AccountId,
+        caddie_id: pangya_domain::InventoryItemId,
+        fee: u32,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::CaddieFeeOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.pay_caddie_fee_inner(account_id, caddie_id, fee)))
+    }
+
+    fn set_caddie_holiday_notice(
+        &self,
+        account_id: AccountId,
+        caddie_id: pangya_domain::InventoryItemId,
+        notice: bool,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.set_caddie_holiday_notice_inner(account_id, caddie_id, notice)))
     }
 
     fn refresh_daily_quests(

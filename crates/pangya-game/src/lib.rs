@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod caddies;
 pub mod lobby;
 mod mail;
 pub mod match_state;
@@ -1939,6 +1940,7 @@ where
         // announces them instead.
         let mut quests_announced = self.config.retail_bootstrap;
         let mut achievement_requests = LocalRateWindow::new(self.config.limits.rate_window);
+        let mut caddie_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
         let mut mail_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
@@ -2817,6 +2819,27 @@ where
                                         .find(|value| value.id == fresh.equipment.character_id)
                                         .map(|value| value.item_type_id.get());
                                     established.card = member_card(&fresh);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && caddies::RETAIL_CADDIE_OPCODES.contains(&frame.opcode)
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if !caddie_requests
+                                    .admit_count(self.config.limits.chat_messages_per_window)
+                                {
+                                    tracing::debug!("caddie request rate limited");
+                                } else if let Err(error) = self
+                                    .handle_retail_caddie(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode
@@ -10704,6 +10727,9 @@ where
         if released > 0 {
             tracing::debug!(released, "expired rental parts unequipped at login");
         }
+        // Before the equipment is read: a caddie whose month ran out comes off its owner here.
+        let caddies = self.retail_caddies(snapshot.account.id).await;
+        let now = self.clock.now();
         let retail_state = self
             .repository
             .load_retail_equipment(snapshot.account.id)
@@ -10782,11 +10808,16 @@ where
                 },
                 caddie: retail_state
                     .caddie
-                    .map(|(id, type_id)| RetailCaddie {
-                        uid: narrow(id.get()).unwrap_or(0),
-                        iff_id: type_id,
-                        level: 0,
-                        experience: 0,
+                    .map(|(id, type_id)| {
+                        caddies.iter().find(|caddie| caddie.id == id).map_or(
+                            RetailCaddie {
+                                uid: narrow(id.get()).unwrap_or(0),
+                                iff_id: type_id,
+                                rent_flag: 1,
+                                ..RetailCaddie::default()
+                            },
+                            |caddie| caddies::retail_caddie(caddie, now),
+                        )
                     })
                     .unwrap_or_default(),
                 club_set_iff_id: club_set_iff_id(snapshot),
@@ -10837,8 +10868,13 @@ where
             CHARACTER_ROSTER_CHUNK_ENTRIES,
         )
         .await?;
-        // No caddie support yet; the client still expects the container to arrive.
-        self.send_container(framed, IffContainerKind::CaddieRoster, Vec::new())
+        // Every owned caddie with its employment (PacketDoc `server/0071.ksy`; SuperSS-Dev
+        // `pacote071`, `packet_func_sv.cpp:5028-5053`). Sent even when empty.
+        let roster = caddies
+            .iter()
+            .map(|caddie| caddies::retail_caddie(caddie, now).roster_entry())
+            .collect();
+        self.send_container(framed, IffContainerKind::CaddieRoster, roster)
             .await?;
         self.send(framed, &equipment).await?;
 

@@ -617,3 +617,32 @@ fn pak_achievement_and_course_tables_read_their_own_layout() {
     assert_eq!(catalog.course_hole_pars(5), None, "absent row");
     fs::remove_dir_all(base).expect("cleanup");
 }
+
+#[test]
+fn pak_caddie_table_names_monthly_fees() {
+    let base = std::env::temp_dir().join(format!("pangya-catalog-caddie-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &client_table(&base, filename, kind, 16, &[client_record(type_id, 16)]);
+    }
+    let width = pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES;
+    let at = pangya_data::CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET;
+    let mut pippin = client_record(0x1c00_0010, width);
+    pippin[at..at + 4].copy_from_slice(&30_000_u32.to_le_bytes());
+    let papel = client_record(0x1c00_0000, width);
+    manifest += &client_table(&base, "caddie.bin", "caddie", width, &[papel, pippin]);
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("caddie catalog");
+    assert_eq!(
+        catalog.caddie_monthly_fees(),
+        std::collections::BTreeMap::from([(0x1c00_0010, 30_000)]),
+        "a permanent caddie has no fee"
+    );
+    fs::remove_dir_all(base).expect("cleanup");
+}
