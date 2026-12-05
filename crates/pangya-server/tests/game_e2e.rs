@@ -13,10 +13,10 @@ use pangya_data::Catalog;
 use pangya_domain::{
     AccountAggregate, AccountId, AccountRepository as _, AccountStatus, ChatText, CourseId,
     CredentialHash, HandoverRepository as _, IncompleteMatchAbortLimit, ItemTypeId,
-    LoginBonusReward, MatchSeed, MemberSnapshot, NewAccount, Nickname, OfflineNoteRequest,
-    PlayerConnectionId, PlayerRepository as _, RoomId, RoomName, RoomPassword, RoomSettings,
-    RoomSnapshot, RoomSummary, ServiceKind, SourceAddressPrefix, StarterCharacter, StarterGrant,
-    StarterItem, StarterKey, Username, Weather,
+    LoginBonusReward, MatchPlan, MatchSeed, MemberSnapshot, NewAccount, Nickname,
+    OfflineNoteRequest, PlayerConnectionId, PlayerRepository as _, RoomId, RoomName, RoomPassword,
+    RoomSettings, RoomSnapshot, RoomSummary, ServiceKind, SourceAddressPrefix, StarterCharacter,
+    StarterGrant, StarterItem, StarterKey, Username, Weather,
 };
 use pangya_game::{
     BoxTables, EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
@@ -9127,6 +9127,17 @@ async fn retail_two_player_match(pool: &PgPool, prefix: &str, loaded: bool) -> R
     let course = catalog
         .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
         .expect("one-hole course");
+    retail_two_player_match_with(pool, prefix, loaded, catalog, course).await
+}
+
+/// [`retail_two_player_match`] over a given catalog and one-hole course plan.
+async fn retail_two_player_match_with(
+    pool: &PgPool,
+    prefix: &str,
+    loaded: bool,
+    catalog: Catalog,
+    course: MatchPlan,
+) -> RetailPair {
     let host_name = format!("{prefix}Host");
     let guest_name = format!("{prefix}Guest");
     let owner = create_account(pool, &host_name, 1, 0x1000_0000).await;
@@ -14807,7 +14818,8 @@ async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
     ring.extend_from_slice(&5_u32.to_le_bytes());
     ring.push(1);
     send_packet(&mut pair.host, pair.host_key, 11, 0x015d, &ring).await;
-    // Neither a cut-in nor a Japan-only ring is answered, and neither ends the session.
+    // A cut-in naming another player is refused; a Japan-only ring is not answered; neither
+    // ends the session.
     send_packet(&mut pair.host, pair.host_key, 12, 0x00e5, &[0; 15]).await;
     send_packet(&mut pair.host, pair.host_key, 13, 0x0196, &[0; 4]).await;
     send_packet(&mut pair.host, pair.host_key, 14, 0x015c, &[]).await;
@@ -14816,6 +14828,7 @@ async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
         vec![
             (0x0265, words(&[0x0037_0000])),
             (0x0237, words(&[0x0033_0000])),
+            (0x018d, vec![0, 1, 0]),
             (0x0236, words(&[uid])),
         ]
     );
@@ -14823,6 +14836,204 @@ async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
         drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(900)).await,
         vec![(0x0236, words(&[uid]))],
         "the guest sees only the paws"
+    );
+    drop(pair.host);
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    assert!(pair.task.await.expect("join").is_ok());
+}
+
+/// Issue #25: cut-ins. Over a catalog that carries `CutinInfomation.iff`, an owned cut-in skin
+/// (`0x00E5`, `active = 0`) and the cut-in the host's character wears (`active = 1`, matched by
+/// the shot condition) are both announced to both players with their layers (`0x018D`); a
+/// cut-in skin the host does not own is refused to the host alone.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_cut_ins_play_what_is_owned_or_worn(pool: PgPool) {
+    const OWNED: u32 = 0x3940_0000;
+    const WORN: u32 = 0x3940_0001;
+    const UNOWNED: u32 = 0x3940_0002;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-cutin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    // The starter club needs a priced-width row so the inventory can project it.
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[record(
+            0x1000_0000,
+            pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        )],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut consumable = record(0x1a00_0001, 208);
+    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&100_u32.to_le_bytes());
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    manifest += &stat_client_table(
+        &base,
+        "skin.bin",
+        "skin",
+        208,
+        &[record(OWNED, 208), record(WORN, 208), record(UNOWNED, 208)],
+    );
+    // A client Course.iff row proves the course exists; its par is declared, as on homelab.
+    manifest += &stat_client_table(
+        &base,
+        "course.bin",
+        "course",
+        16,
+        &[record(0x2800_0007, 16)],
+    );
+    // One cut-in per skin: condition 1 (power shot) except the worn one's 2, sector 1, one
+    // named layer, duration 6.
+    let cut_in = |type_id: u32, condition: u32, sprite: &[u8]| {
+        let mut row = vec![0_u8; pangya_data::CLIENT_CUT_IN_RECORD_BYTES];
+        row[4..8].copy_from_slice(&type_id.to_le_bytes());
+        row[16..20].copy_from_slice(&condition.to_le_bytes());
+        row[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        row[28..28 + sprite.len()].copy_from_slice(sprite);
+        row[204..208].copy_from_slice(&6_u32.to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "cut_in.bin",
+        "cut_in_information",
+        pangya_data::CLIENT_CUT_IN_RECORD_BYTES,
+        &[
+            cut_in(OWNED, 1, b"Layer_Nuri01.PNG"),
+            cut_in(WORN, 2, b"Layer_hana01.PNG"),
+            cut_in(UNOWNED, 1, b"Layer_Cecil01.PNG"),
+        ],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("cut-in catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    let course = catalog
+        .declared_course_plan(CourseId::new(0x2800_0007).expect("course"), 1, 0, 3)
+        .expect("one-hole course");
+    let mut pair = retail_two_player_match_with(&pool, "Cut", true, catalog, course).await;
+
+    let (host_account, character): (i64, i64) = sqlx::query_as(
+        "SELECT a.id, p.selected_character_id FROM accounts a \
+         JOIN profiles p ON p.account_id = a.id WHERE a.username_display = 'CutHost'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("host");
+    let mut ids = Vec::new();
+    for (type_id, key) in [(OWNED, "cut.owned"), (WORN, "cut.worn")] {
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, 1, 'skin') RETURNING id",
+            )
+            .bind(host_account)
+            .bind(i64::from(type_id))
+            .bind(key)
+            .fetch_one(&pool)
+            .await
+            .expect("skin"),
+        );
+    }
+    // The character wears the second skin in its first cut-in slot.
+    let mut worn = u32::try_from(ids[1]).expect("id").to_le_bytes().to_vec();
+    worn.extend_from_slice(&[0; 12]);
+    sqlx::query(
+        "INSERT INTO player_equipment_slots \
+         (account_id, slot_family, slot_index, inventory_item_id, item_type_id, character_id, \
+          cut_in_opaque) VALUES ($1, 'cut_in', 0, NULL, 0, $2, $3)",
+    )
+    .bind(host_account)
+    .bind(character)
+    .bind(worn)
+    .execute(&pool)
+    .await
+    .expect("worn cut-in");
+    let uid = u32::try_from(host_account).expect("uid");
+    let request = |condition: u32, type_id: u32, active: u8| {
+        let mut body = uid.to_le_bytes().to_vec();
+        body.extend_from_slice(&condition.to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.extend_from_slice(&type_id.to_le_bytes());
+        body.push(active);
+        body
+    };
+    let played = |type_id: u32, condition: u32, sprite: &[u8]| {
+        let mut body = vec![1];
+        for value in [type_id, 1, condition, 0, 0, 0, 0, 6] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut first = [0_u8; 40];
+        first[..sprite.len()].copy_from_slice(sprite);
+        body.extend_from_slice(&first);
+        body.extend_from_slice(&[0; 120]);
+        (0x018d, body)
+    };
+
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        6,
+        0x00e5,
+        &request(1, OWNED, 0),
+    )
+    .await;
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        7,
+        0x00e5,
+        &request(2, 0x0400_0000, 1),
+    )
+    .await;
+    let expected = vec![
+        played(OWNED, 1, b"Layer_Nuri01.PNG"),
+        played(WORN, 2, b"Layer_hana01.PNG"),
+    ];
+    for (stream, key, who) in [
+        (&mut pair.host, pair.host_key, "host"),
+        (&mut pair.guest, pair.guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(frames, expected, "{who} sees both cut-ins");
+    }
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        8,
+        0x00e5,
+        &request(1, UNOWNED, 0),
+    )
+    .await;
+    assert_eq!(
+        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        vec![(0x018d, vec![0, 1, 0])]
+    );
+    assert!(
+        drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(500))
+            .await
+            .is_empty(),
+        "the guest sees no refusal"
     );
     drop(pair.host);
     drop(pair.guest);

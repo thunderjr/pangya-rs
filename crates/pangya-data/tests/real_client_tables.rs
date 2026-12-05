@@ -43,6 +43,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ),
     ("ClubSetWorkShopLevelUpProb.iff", "club_workshop_level_prob"),
     ("ClubSetWorkShopRankUpExp.iff", "club_workshop_rank_exp"),
+    ("CutinInfomation.iff", "cut_in_information"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -223,6 +224,25 @@ fn the_shipped_client_tables_load() {
         .find(|recipe| recipe.random_box != 0)
         .expect("a random recipe");
     assert!(!catalog.magic_box_draws(random.random_box).is_empty());
+    // Power Cut In (N): Nuri's power-shot cut-in, three layers, six frames.
+    let cut_in = catalog.cut_in(0x3940_0000).expect("Power Cut In (N)");
+    assert_eq!(
+        (
+            cut_in.condition,
+            cut_in.sector,
+            cut_in.character,
+            cut_in.duration
+        ),
+        (1, 1, 0, 6)
+    );
+    assert!(cut_in.images[0].0.starts_with(b"Layer_Nuri01.PNG\0"));
+    assert!(
+        catalog.cut_in(0x3940_0000).is_some()
+            && catalog
+                .shop_offer(pangya_domain::ItemTypeId::new(0x3940_0000))
+                .is_none_or(|offer| offer.kind == pangya_domain::ItemKind::Skin),
+        "the cut-in table does not take the skin's type id"
+    );
     // The rows a real session failed to buy: a caddie, a mascot and a hair dye are all on sale,
     // and Rising Phoenix Dye (M) recolours Max (character 4) to colour 3.
     for (type_id, kind) in [

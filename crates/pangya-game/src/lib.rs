@@ -186,10 +186,10 @@ use pangya_protocol::{
     RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
 };
 use pangya_protocol::{
-    RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE, RETAIL_RING_SET_ACTIVATE, RetailEarcuffActivate,
-    RetailEarcuffActivated, RetailGloveActivate, RetailGloveActivated, RetailPawsActivated,
-    RetailRingRefused, RetailRingSetRefused, RetailWingActivate, RetailWingActivated,
-    effect_refusal,
+    RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE, RETAIL_RING_SET_ACTIVATE, RetailCutInActivate,
+    RetailCutInActivated, RetailEarcuffActivate, RetailEarcuffActivated, RetailGloveActivate,
+    RetailGloveActivated, RetailPawsActivated, RetailRingRefused, RetailRingSetRefused,
+    RetailWingActivate, RetailWingActivated, effect_refusal,
 };
 use pangya_protocol::{
     RetailAcceptedQuest, RetailAchievementStatusRequest, RetailQuestAccept, RetailQuestAccepted,
@@ -6231,6 +6231,22 @@ where
                                 self.send(framed, &RetailWingActivated { uid, type_id })
                                     .await?;
                             }
+                            RetailEquipmentEffect::CutIn { type_id } => {
+                                if let Some(cut_in) = self.catalog.cut_in(type_id) {
+                                    self.send(
+                                        framed,
+                                        &RetailCutInActivated::Activated {
+                                            type_id,
+                                            sector: cut_in.sector,
+                                            condition: cut_in.condition,
+                                            image_kinds: cut_in.images.map(|(_, kind)| kind),
+                                            duration: cut_in.duration,
+                                            sprites: cut_in.images.map(|(sprite, _)| sprite),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                            }
                             RetailEquipmentEffect::Paws { uid } => {
                                 self.send(framed, &RetailPawsActivated { uid }).await?;
                             }
@@ -8190,6 +8206,7 @@ where
                 RetailMatchRelay::Pause(request.pause)
             }
             RetailWingActivate::OPCODE
+            | RetailCutInActivate::OPCODE
             | RETAIL_PAWS_ACTIVATE
             | RetailGloveActivate::OPCODE
             | RetailEarcuffActivate::OPCODE
@@ -8230,6 +8247,18 @@ where
         let uid = u32::try_from(account_id.get()).unwrap_or(0);
         match opcode {
             RETAIL_PAWS_ACTIVATE => Ok(Some(RetailEquipmentEffect::Paws { uid })),
+            RetailCutInActivate::OPCODE => {
+                let cut_in = match decode::<RetailCutInActivate>(payload) {
+                    Some(request) if request.uid == uid => {
+                        self.chosen_cut_in(account_id, &request).await
+                    }
+                    _ => None,
+                };
+                if cut_in.is_none() {
+                    self.send(framed, &RetailCutInActivated::Refused).await?;
+                }
+                Ok(cut_in.map(|type_id| RetailEquipmentEffect::CutIn { type_id }))
+            }
             RETAIL_RING_ACTIVATE => {
                 self.send(framed, &RetailRingRefused).await?;
                 Ok(None)
@@ -8296,6 +8325,65 @@ where
                     }
                 }
             }
+        }
+    }
+
+    /// The cut-in a `0x00E5` names, if the player may play it (`versus_base.cpp:2205-2268`).
+    ///
+    /// With `active` set, `type_id` is the selected character and the cut-in is the first of the
+    /// four it wears whose condition is the shot's. Otherwise `type_id` is a cut-in skin, which
+    /// the player must own; SuperSS-Dev's comment asks for that check without making it.
+    async fn chosen_cut_in(
+        &self,
+        account_id: AccountId,
+        request: &RetailCutInActivate,
+    ) -> Option<u32> {
+        const CHARACTER_GROUP: u32 = 0x01;
+        const SKIN_GROUP: u32 = 0x0E;
+        let group = request.type_id >> 26;
+        if request.active == 1 && group == CHARACTER_GROUP {
+            let equipment = self
+                .repository
+                .load_retail_equipment(account_id)
+                .await
+                .ok()?;
+            let snapshot = self
+                .repository
+                .load_player_snapshot(account_id)
+                .await
+                .ok()?;
+            let character = snapshot
+                .characters
+                .iter()
+                .find(|character| character.id == snapshot.equipment.character_id)?;
+            if character.item_type_id.get() != request.type_id {
+                return None;
+            }
+            let (worn_by, data) = equipment.cut_in?;
+            if worn_by != character.id {
+                return None;
+            }
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .filter(|id| *id != 0)
+                .filter_map(|id| {
+                    snapshot
+                        .inventory
+                        .iter()
+                        .find(|item| item.id.get() == i64::from(id))
+                })
+                .filter_map(|item| self.catalog.cut_in(item.item_type_id.get()))
+                .find(|cut_in| cut_in.condition == request.condition)
+                .map(|cut_in| cut_in.type_id)
+        } else if request.active == 0 && group == SKIN_GROUP {
+            let cut_in = self.catalog.cut_in(request.type_id)?;
+            self.owns_type(account_id, cut_in.type_id)
+                .await
+                .then_some(cut_in.type_id)
+        } else {
+            None
         }
     }
 

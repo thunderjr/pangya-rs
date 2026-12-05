@@ -111,6 +111,12 @@ pub enum RetailEquipmentEffect {
         /// Part catalog id.
         type_id: u32,
     },
+    /// A cut-in the player wears or owns (`0x00E5` → `0x018D`); each receiver reads its layers
+    /// from `CutinInfomation.iff`.
+    CutIn {
+        /// Cut-in catalog id.
+        type_id: u32,
+    },
     /// Paws (`0x015C` → `0x0236`).
     Paws {
         /// Account uid.
