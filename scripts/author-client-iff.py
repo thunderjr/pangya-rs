@@ -140,8 +140,15 @@ SERVER_TABLE_KINDS = {
     # Rings (issue #25): worn in a character's five aux slots, and what the ring effect
     # activations (client 0x015D, 0x0181) are checked against. A shop table like the eight above:
     # every U.S. row ships priced at the "not sold" sentinel until an operator lists one.
-    # Twenty-seven tables, under the server's 48-file manifest bound.
     "AuxPart.iff": "aux_part",
+    # Grand Prix (client 0x0176-0x017A, issue #16): the events, their equipment conditions, rank
+    # rewards, special hole cards and the AI golfers who fill the field. Server-only tables, kept
+    # by position; shipped verbatim. Thirty-two tables, under the server's 48-file bound.
+    "GrandPrixData.iff": "grand_prix_data",
+    "GrandPrixConditionEquip.iff": "grand_prix_condition_equip",
+    "GrandPrixRankReward.iff": "grand_prix_rank_reward",
+    "GrandPrixSpecialHole.iff": "grand_prix_special_hole",
+    "GrandPrixAIOptionalData.sff": "grand_prix_ai_optional_data",
 }
 
 

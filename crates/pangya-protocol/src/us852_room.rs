@@ -677,6 +677,9 @@ pub struct RetailRoom {
     pub artifact_id: u32,
     /// Whether wind varies naturally.
     pub natural_wind: bool,
+    /// The Grand Prix event this room runs: event type id, link type id and per-hole time in
+    /// milliseconds (SuperSS-Dev `RoomGrandPrixInfo`, after `artefato`).
+    pub grand_prix: Option<[u32; 3]>,
 }
 
 impl RetailRoom {
@@ -707,8 +710,18 @@ impl RetailRoom {
         writer.u8(self.play_mode);
         writer.u32_le(self.artifact_id);
         writer.u32_le(u32::from(self.natural_wind));
-        for _ in 0..4 {
-            writer.u32_le(0); // event info
+        match self.grand_prix {
+            Some([event, link, hole_time_ms]) => {
+                writer.u32_le(1);
+                writer.u32_le(event);
+                writer.u32_le(link);
+                writer.u32_le(hole_time_ms);
+            }
+            None => {
+                for _ in 0..4 {
+                    writer.u32_le(0);
+                }
+            }
         }
         debug_assert_eq!(writer.as_slice().len() - start, ROOM_RECORD_BYTES);
         Ok(())
@@ -2830,6 +2843,7 @@ mod tests {
             owner_uid: 42,
             artifact_id: 1234,
             natural_wind: false,
+            grand_prix: None,
         }
     }
 

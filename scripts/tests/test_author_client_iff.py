@@ -150,6 +150,11 @@ class AuthorClientIffTests(unittest.TestCase):
                 "CutinInfomation.iff": 208,
                 "CharacterMastery.iff": 60,
                 "PointShop.iff": 20,
+                "GrandPrixData.iff": 816,
+                "GrandPrixConditionEquip.iff": 528,
+                "GrandPrixRankReward.iff": 76,
+                "GrandPrixSpecialHole.iff": 20,
+                "GrandPrixAIOptionalData.sff": 604,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":
