@@ -50,6 +50,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod admin;
+mod boxes;
 mod caddies;
 mod cards;
 mod economy;

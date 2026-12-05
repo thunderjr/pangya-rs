@@ -19,7 +19,7 @@ use pangya_domain::{
     StarterItem, StarterKey, Username, Weather,
 };
 use pangya_game::{
-    EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
+    BoxTables, EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
     GameService, GameTermination, LoginBonusRuntimeConfig, SoloRuntimeConfig, StrokeRuntimeConfig,
     UnknownOpcodePolicy, deterministic_conditions,
 };
@@ -13415,6 +13415,175 @@ async fn game_retail_papel_shuffle_and_big_papel_pay_draw_and_grant_once(pool: P
     assert_eq!(
         receive_packet(&mut stream, key).await,
         (0x026c, 0x0102_u32.to_le_bytes().to_vec())
+    );
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// A client-schema catalog with the Spinning Cube, its key, the opened cube and one of the
+/// cube's prizes (a Scratchy card), all consumables.
+fn box_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-box-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &stat_client_table(&base, filename, kind, 16, &[record(type_id, 16)]);
+    }
+    let consumables = [0x1a00_015b_u32, 0x1a00_015c, 0x1a00_0161, 0x1a00_0033].map(|type_id| {
+        let mut consumable = record(type_id, 208);
+        consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        consumable
+    });
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("box catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Issue #13: opening the Spinning Cube needs its key; it spends both, leaves an opened cube,
+/// and mails the prize, answering `0x0216`, `0x00A7`, `0x00AA`, `0x019D` and the unread list
+/// `0x0210`; a replay mails nothing twice; an unknown or unowned box and a missing key are
+/// refused with SuperSS's codes. Nothing disconnects.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_box_open_spends_box_and_key_and_mails_the_prize_once(pool: PgPool) {
+    let owner = create_account(&pool, "BoxPlayer", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            box_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("box service")
+        .with_box_tables(
+            BoxTables::parse(
+                "box 0x1a00015b 0x1a000161 0 Openned Spinning Cube\n\
+                 prize 0x1a000033 800 1 0 0\n\
+                 prize 0x1a000010 800 2000 0 0\n\
+                 box 0x1a000208 0 0 Openned Papel Box\n\
+                 prize 0x1a000033 1 1 0 0\n",
+            )
+            .expect("box table"),
+        ),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account, "BoxPlayer").await;
+    let insert = |pool: PgPool, type_id: i64, quantity: i64, tag: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, $4, 'consumable') RETURNING id",
+        )
+        .bind(account.get())
+        .bind(type_id)
+        .bind(tag)
+        .bind(quantity)
+        .fetch_one(&pool)
+        .await
+        .expect("insert")
+    };
+    let mails = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM mails m JOIN mail_attachments a ON a.mail_id = m.id \
+             WHERE m.recipient_account_id = $1 AND m.kind = 'box' AND a.item_type_id = 436207667",
+        )
+        .bind(account.get())
+        .fetch_one(&pool)
+        .await
+        .expect("mails")
+    };
+    let cube = 0x1a00_015b_u32.to_le_bytes();
+    let cube_id = insert(pool.clone(), 436_207_963, 2, "e2e.box.cube").await;
+
+    // No key: SuperSS's 0x0107.
+    send_packet(&mut stream, key, 3, 0x00ef, &cube).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, 0x0107_u32.to_le_bytes().to_vec())
+    );
+
+    let key_id = insert(pool.clone(), 436_207_964, 1, "e2e.box.key").await;
+    send_packet(&mut stream, key, 4, 0x00ef, &cube).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        &update[9..13],
+        &0x1a00_0161_u32.to_le_bytes(),
+        "opened cube"
+    );
+    let mut spent = vec![2_u8];
+    spent.extend_from_slice(&cube);
+    spent.extend_from_slice(&u32::try_from(cube_id).expect("id").to_le_bytes());
+    spent.extend_from_slice(&1_u16.to_le_bytes());
+    spent.extend_from_slice(&0x1a00_015c_u32.to_le_bytes());
+    spent.extend_from_slice(&u32::try_from(key_id).expect("id").to_le_bytes());
+    spent.extend_from_slice(&0_u16.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00a7, spent));
+    let (opcode, balances) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, balances.len(), &balances[..2]),
+        (0x00aa, 18, &[0, 0][..])
+    );
+    let mut result = 0_u32.to_le_bytes().to_vec();
+    result.extend_from_slice(&cube);
+    result.extend_from_slice(&0x1a00_0033_u32.to_le_bytes());
+    result.extend_from_slice(&1_u32.to_le_bytes());
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, result.clone())
+    );
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0210);
+    assert_eq!(mails(pool.clone()).await, 1);
+
+    // The same frame again: the same answer, nothing spent or mailed twice.
+    send_packet(&mut stream, key, 4, 0x00ef, &cube).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00a7);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00aa);
+    assert_eq!(receive_packet(&mut stream, key).await, (0x019d, result));
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0210);
+    assert_eq!(mails(pool.clone()).await, 1);
+
+    // An unknown box, and a known one not owned.
+    send_packet(&mut stream, key, 5, 0x00ef, &0x1234_5678_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, 0x0106_u32.to_le_bytes().to_vec())
+    );
+    send_packet(&mut stream, key, 6, 0x00ef, &0x1a00_0208_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x019d, 0x0102_u32.to_le_bytes().to_vec())
     );
 
     drop(stream);
