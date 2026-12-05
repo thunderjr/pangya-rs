@@ -14449,3 +14449,255 @@ async fn game_retail_club_workshop_rank_up(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #18 over the encrypted wire: the workshop tools. Abbot Coating Spray (`0x016B`)
+/// restores recovery points, then a second spray has nothing to do; a UCIM chip (`0x016C`)
+/// moves 300 mastery to another set; Titan Cleansing Powder (Hard) (`0x016D`) clears the set
+/// and refunds half its rank's mastery and half its bought levels' pang (`0x00c8`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_club_workshop_tools(pool: PgPool) {
+    const SPRAY: u32 = 0x1a00_0210;
+    const CHIP: u32 = 0x1a00_0211;
+    const POWDER: u32 = 0x1a00_024b;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-tools-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    // Two sets with slots adding to 34 (rank 0), workshop type 0.
+    let club = |type_id: u32| {
+        let mut club = record(type_id, pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES);
+        let at = pangya_data::CLIENT_PAK_CLUB_SET_STATS_OFFSET;
+        for (index, value) in [6_u16, 6, 4, 3, 3, 8, 12, 7, 3, 4].into_iter().enumerate() {
+            club[at + 2 * index..at + 2 * index + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        club
+    };
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[club(0x1000_0000), club(0x1000_0001)],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let item = |type_id: u32| {
+        let mut item = record(type_id, 208);
+        item[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        item[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        item
+    };
+    manifest += &stat_client_table(
+        &base,
+        "item.bin",
+        "consumable",
+        208,
+        &[item(SPRAY), item(CHIP), item(POWDER)],
+    );
+    let mut costs = vec![0_u8; pangya_data::CLIENT_CLUB_WORKSHOP_RANK_EXP_RECORD_BYTES];
+    for (index, value) in [0_u32, 1_200, 5_300, 17_600, 35_000, 90_000]
+        .into_iter()
+        .enumerate()
+    {
+        costs[4 + 4 * index..8 + 4 * index].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "workshop_rank.bin",
+        "club_workshop_rank_exp",
+        pangya_data::CLIENT_CLUB_WORKSHOP_RANK_EXP_RECORD_BYTES,
+        &[costs],
+    );
+    let enchant = |type_id: u32, pang: u64| {
+        let mut row = record(type_id, 16);
+        row[8..16].copy_from_slice(&pang.to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "enchant.bin",
+        "enchant",
+        16,
+        &[enchant(0x3400_0000, 2_100), enchant(0x3400_0001, 2_300)],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("tools catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RToolSmith", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    let insert = |type_id: u32, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account_id.get())
+            .bind(i64::from(type_id))
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let from: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = 268435456",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("club row");
+    let to = insert(0x1000_0001, "tools.to", 1, "club_set").await;
+    for (type_id, key) in [
+        (SPRAY, "tools.spray"),
+        (CHIP, "tools.chip"),
+        (POWDER, "tools.powder"),
+    ] {
+        insert(type_id, key, 2, "consumable").await;
+    }
+    // Two bought power levels, two workshop points (rank 1), 450 mastery, two recovery spent.
+    sqlx::query(
+        "INSERT INTO club_set_progress \
+         (inventory_item_id, account_id, stats, workshop_stats, workshop_mastery, \
+          workshop_recovery, workshop_rank) \
+         VALUES ($1, $2, '{2,0,0,0,0}', '{1,1,0,0,0}', 450, 2, 1)",
+    )
+    .bind(from)
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("progress");
+    let (from_wire, to_wire) = (
+        u32::try_from(from).expect("id"),
+        u32::try_from(to).expect("id"),
+    );
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("tools service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RToolSmith").await;
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    let pang_before: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("pang");
+
+    send_packet(&mut stream, key, 3, 0x016b, &words(&[SPRAY, from_wire])).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, le_u32_at(&update, 4)),
+        (0x0216, 2),
+        "the spray, then the set"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0246, words(&[0]))
+    );
+    send_packet(&mut stream, key, 4, 0x016b, &words(&[SPRAY, from_wire])).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0246, words(&[0x0530_0150])),
+        "nothing left to recover"
+    );
+
+    send_packet(
+        &mut stream,
+        key,
+        5,
+        0x016c,
+        &words(&[CHIP, from_wire, to_wire, 1]),
+    )
+    .await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, le_u32_at(&update, 4)),
+        (0x0216, 3),
+        "the chip, then both sets"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0245, words(&[0]))
+    );
+
+    send_packet(&mut stream, key, 6, 0x016d, &words(&[POWDER, from_wire])).await;
+    let (opcode, refund) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(
+        u64::from_le_bytes(refund[8..16].try_into().expect("u64")),
+        2_200,
+        "half of 2,100 + 2,300"
+    );
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, le_u32_at(&update, 4)),
+        (0x0216, 3),
+        "powder, workshop, stats"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0247, words(&[0, 0x1000_0000, from_wire]))
+    );
+    drop(stream);
+
+    let (stats, points, mastery, to_mastery, pang): (Vec<i16>, Vec<i16>, i32, i32, i64) =
+        sqlx::query_as(
+            "SELECT f.stats, f.workshop_stats, f.workshop_mastery, t.workshop_mastery, \
+                    (SELECT pang FROM profiles WHERE account_id = f.account_id) \
+             FROM club_set_progress f, club_set_progress t \
+             WHERE f.inventory_item_id = $1 AND t.inventory_item_id = $2",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_one(&pool)
+        .await
+        .expect("state");
+    assert_eq!(
+        (stats, points, mastery, to_mastery, pang),
+        (vec![0; 5], vec![0; 5], 150 + 600, 300, pang_before + 2_200)
+    );
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

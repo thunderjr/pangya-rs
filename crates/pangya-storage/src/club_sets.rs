@@ -10,8 +10,25 @@ use pangya_domain::{
     CHARACTER_STAT_COUNT, CharacterStat, ClubMasteryGrant, ClubSetProgress, ClubSetTransformAnswer,
     ClubSetTransformOutcome, ClubSetWorkshop, ClubStatChange, ClubStatOutcome, ClubWorkshopLevelUp,
     ClubWorkshopLevelUpOutcome, ClubWorkshopRankUp, ClubWorkshopRankUpOutcome, ClubWorkshopSettle,
-    ClubWorkshopSettleOutcome, InventoryItemId, InventoryQuantityChange,
+    ClubWorkshopSettleOutcome, ClubWorkshopTool, ClubWorkshopToolOutcome, ClubWorkshopToolUse,
+    InventoryItemId, InventoryQuantityChange,
 };
+
+/// Mastery one UCIM chip moves (`channel.cpp:9723`, `:9795`).
+const MASTERY_PER_CHIP: i64 = 300;
+
+/// A stored tool use: owner, tool, set, receiver, spent row and refund.
+type StoredToolUse = (
+    i64,
+    String,
+    i64,
+    Option<i64>,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+);
 
 const PROGRESS_COLUMNS: &str = "p.inventory_item_id, p.stats, p.workshop_flag, p.workshop_stats, \
      p.workshop_mastery, p.workshop_recovery, p.workshop_level, p.workshop_rank";
@@ -826,5 +843,199 @@ impl PgRepository {
         .map_err(repository_db_error)?;
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(Some(progress(row)?.workshop))
+    }
+
+    pub(crate) async fn use_club_workshop_tool_inner(
+        &self,
+        tool_use: ClubWorkshopToolUse,
+    ) -> Result<ClubWorkshopToolOutcome, RepositoryError> {
+        let refused = Ok(ClubWorkshopToolOutcome::Refused);
+        let account = tool_use.account_id.get();
+        let club = tool_use.club_id.get();
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, tool_use.account_id).await?;
+        let stored: Option<StoredToolUse> = sqlx::query_as(
+            "SELECT account_id, tool, club_item_id, receiver_item_id, consumed_item_id, \
+                    consumed_type_id, quantity_before, quantity_after, result_pang_balance \
+             FROM club_workshop_tool_uses WHERE operation_id = $1",
+        )
+        .bind(tool_use.operation_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        if let Some((owner, _, stored_club, receiver, item, type_id, before, after, balance)) =
+            stored
+        {
+            if owner != account || !owns_club_set(&mut transaction, account, stored_club).await? {
+                return refused;
+            }
+            let club = lock_progress(&mut transaction, account, stored_club).await?;
+            let receiver = match receiver {
+                Some(receiver) if owns_club_set(&mut transaction, account, receiver).await? => {
+                    Some(lock_progress(&mut transaction, account, receiver).await?)
+                }
+                _ => None,
+            };
+            transaction.commit().await.map_err(repository_db_error)?;
+            return Ok(ClubWorkshopToolOutcome::Used {
+                consumed: quantity_change(item, type_id, before, after)?,
+                club,
+                receiver,
+                pang_balance: balance
+                    .map(|balance| u64::try_from(balance).map_err(|_| RepositoryError::CorruptData))
+                    .transpose()?,
+            });
+        }
+        if !owns_club_set(&mut transaction, account, club).await? {
+            return refused;
+        }
+        let receiver_id = match tool_use.tool {
+            ClubWorkshopTool::TransferMastery { to, .. } => {
+                if to == tool_use.club_id
+                    || !owns_club_set(&mut transaction, account, to.get()).await?
+                {
+                    return refused;
+                }
+                Some(to.get())
+            }
+            _ => None,
+        };
+        let current = lock_progress(&mut transaction, account, club).await?;
+        if current != tool_use.expected {
+            return refused;
+        }
+        let units = match tool_use.tool {
+            ClubWorkshopTool::TransferMastery { chips, .. } => chips,
+            _ => 1,
+        };
+        let mut mastery_moved = 0_i64;
+        let mut pang_refund = 0_i64;
+        let mut balance = None;
+        let tool = match tool_use.tool {
+            ClubWorkshopTool::Recover => {
+                if current.workshop.recovery <= 0 {
+                    return refused;
+                }
+                sqlx::query(
+                    "UPDATE club_set_progress SET workshop_recovery = 0, updated_at = now() \
+                     WHERE account_id = $1 AND inventory_item_id = $2",
+                )
+                .bind(account)
+                .bind(club)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                "recover"
+            }
+            ClubWorkshopTool::TransferMastery { chips, .. } => {
+                // Each chip moves up to 300 points; the last moves what is left
+                // (`channel.cpp:9795`).
+                mastery_moved = (i64::from(chips) * MASTERY_PER_CHIP)
+                    .min(i64::from(current.workshop.mastery.max(0)));
+                if mastery_moved == 0 {
+                    return refused;
+                }
+                let receiver = receiver_id.ok_or(RepositoryError::CorruptData)?;
+                lock_progress(&mut transaction, account, receiver).await?;
+                sqlx::query(
+                    "UPDATE club_set_progress SET workshop_mastery = workshop_mastery - $3, \
+                         updated_at = now() \
+                     WHERE account_id = $1 AND inventory_item_id = $2",
+                )
+                .bind(account)
+                .bind(club)
+                .bind(i32::try_from(mastery_moved).map_err(|_| RepositoryError::CorruptData)?)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                sqlx::query(
+                    "UPDATE club_set_progress \
+                     SET workshop_mastery = \
+                         LEAST(workshop_mastery::BIGINT + $3, 2147483647)::INTEGER, \
+                         updated_at = now() \
+                     WHERE account_id = $1 AND inventory_item_id = $2",
+                )
+                .bind(account)
+                .bind(receiver)
+                .bind(mastery_moved)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                "transfer"
+            }
+            ClubWorkshopTool::Reset {
+                mastery_refund,
+                pang_refund: refund,
+            } => {
+                pang_refund = i64::try_from(refund).map_err(|_| RepositoryError::CorruptData)?;
+                sqlx::query(
+                    "UPDATE club_set_progress \
+                     SET stats = '{0,0,0,0,0}', workshop_stats = '{0,0,0,0,0}', \
+                         workshop_level = 0, workshop_rank = 0, workshop_recovery = 0, \
+                         workshop_mastery = \
+                             LEAST(workshop_mastery::BIGINT + $3, 2147483647)::INTEGER, \
+                         updated_at = now() \
+                     WHERE account_id = $1 AND inventory_item_id = $2",
+                )
+                .bind(account)
+                .bind(club)
+                .bind(i64::from(mastery_refund))
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                let pang: i64 = sqlx::query_scalar(
+                    "UPDATE profiles SET pang = pang + $2, updated_at = now() \
+                     WHERE account_id = $1 RETURNING pang",
+                )
+                .bind(account)
+                .bind(pang_refund)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                balance = Some(pang);
+                "reset"
+            }
+        };
+        let Some((item, before, after)) =
+            spend_units(&mut transaction, account, tool_use.item_type_id, units).await?
+        else {
+            return refused;
+        };
+        sqlx::query(
+            "INSERT INTO club_workshop_tool_uses \
+             (operation_id, account_id, tool, club_item_id, receiver_item_id, consumed_item_id, \
+              consumed_type_id, quantity_before, quantity_after, mastery_moved, pang_refund, \
+              result_pang_balance) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(tool_use.operation_id.get())
+        .bind(account)
+        .bind(tool)
+        .bind(club)
+        .bind(receiver_id)
+        .bind(item)
+        .bind(i64::from(tool_use.item_type_id))
+        .bind(before)
+        .bind(after)
+        .bind(mastery_moved)
+        .bind(pang_refund)
+        .bind(balance)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let club_after = lock_progress(&mut transaction, account, club).await?;
+        let receiver = match receiver_id {
+            Some(receiver) => Some(lock_progress(&mut transaction, account, receiver).await?),
+            None => None,
+        };
+        transaction.commit().await.map_err(repository_db_error)?;
+        Ok(ClubWorkshopToolOutcome::Used {
+            consumed: quantity_change(item, i64::from(tool_use.item_type_id), before, after)?,
+            club: club_after,
+            receiver,
+            pang_balance: balance
+                .map(|balance| u64::try_from(balance).map_err(|_| RepositoryError::CorruptData))
+                .transpose()?,
+        })
     }
 }
