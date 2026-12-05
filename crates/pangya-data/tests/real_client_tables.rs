@@ -202,5 +202,24 @@ fn the_shipped_client_tables_load() {
         .find(|recipe| recipe.random_box != 0)
         .expect("a random recipe");
     assert!(!catalog.magic_box_draws(random.random_box).is_empty());
+    // The rows a real session failed to buy: a caddie, a mascot and a hair dye are all on sale,
+    // and Rising Phoenix Dye (M) recolours Max (character 4) to colour 3.
+    for (type_id, kind) in [
+        (0x1c00_001b, pangya_domain::ItemKind::Caddie),
+        (0x4000_001f, pangya_domain::ItemKind::Mascot),
+        (0x3e00_001c, pangya_domain::ItemKind::HairStyle),
+    ] {
+        let offer = catalog
+            .shop_offer(pangya_domain::ItemTypeId::new(type_id))
+            .unwrap_or_else(|| panic!("{type_id:#x} is on sale"));
+        assert_eq!(offer.kind, kind);
+    }
+    assert_eq!(
+        catalog.hair_dye(pangya_domain::ItemTypeId::new(0x3e00_001c)),
+        Some(pangya_domain::HairDye {
+            character_type_id: pangya_domain::ItemTypeId::new(0x0400_0004),
+            colour: 3,
+        })
+    );
     fs::remove_dir_all(base).expect("cleanup");
 }
