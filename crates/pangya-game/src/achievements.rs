@@ -12,7 +12,7 @@
 //! progress for that match.
 
 use super::*;
-use pangya_domain::{PlayerQuest, QuestCounterProgress, QuestKind};
+use pangya_domain::{MatchStatisticsDelta, PlayerQuest, QuestCounterProgress, QuestKind};
 use pangya_protocol::{
     RetailAchievementGroup, RetailAchievementList, RetailAchievementProgress,
     RetailAchievementProgressList, RetailAchievementStatus, RetailAchievementStatusRequest,
@@ -50,6 +50,22 @@ pub(crate) mod counter {
     pub(crate) const COURSE_PRACTICE: u32 = 0x6C40_003E;
     /// Shots and putts (`game.cpp:2973-2974`).
     pub(crate) const SHOTS: u32 = 0x6C40_0055;
+    /// Pangya-timed shots (`game.cpp:2996-2997`).
+    pub(crate) const PANGYA_SHOTS: u32 = 0x6C40_000B;
+    /// Out of bounds (`game.cpp:2967-2968`).
+    pub(crate) const OUT_OF_BOUNDS: u32 = 0x6C40_004C;
+    /// Bunker shots (`game.cpp:2970-2971`).
+    pub(crate) const BUNKERS: u32 = 0x6C40_004E;
+    /// Yards travelled (`game.cpp:2979-2980`).
+    pub(crate) const YARDS: u32 = 0x6C40_0056;
+    /// Best drive, whole yards (`game.cpp:2984-2985`).
+    pub(crate) const BEST_DRIVE: u32 = 0x6C40_0057;
+    /// Best chip-in (`game.cpp:2987-2988`).
+    pub(crate) const BEST_CHIP_IN: u32 = 0x6C40_0058;
+    /// Best long putt (`game.cpp:2990-2991`).
+    pub(crate) const BEST_LONG_PUTT: u32 = 0x6C40_0077;
+    /// An item exchanged at Cadie's Magic Box (`channel.cpp:7230`).
+    pub(crate) const MAGIC_BOX_EXCHANGE: u32 = 0x6C40_0082;
 }
 
 /// SuperSS-Dev `getCharacterCounterTypeId` (`sys_achievement.cpp:282-332`).
@@ -257,6 +273,33 @@ pub(crate) fn match_counters(
         i64::try_from(outcome.pang).unwrap_or(i64::MAX),
     );
     batch
+}
+
+/// The counters SuperSS-Dev's `Game::records_player_achievement` takes from the client's own
+/// match record (`game.cpp:2960-3003`), from the `0x0006` statistics. Strokes, holes, score and
+/// pang are not here: [`match_counters`] counts those from the settled match. A distance counts
+/// in whole yards and only from one yard up, as the reference truncates it.
+pub(crate) fn statistics_counters(statistics: &MatchStatisticsDelta) -> BTreeMap<u32, i64> {
+    let yards = |value: f32| {
+        if value.is_finite() && value >= 1.0 {
+            // Truncation is the reference's; the cap keeps a hostile report inside i64.
+            value.min(1_000_000.0) as i64
+        } else {
+            0
+        }
+    };
+    [
+        (counter::OUT_OF_BOUNDS, i64::from(statistics.out_of_bounds)),
+        (counter::BUNKERS, i64::from(statistics.bunkers)),
+        (counter::YARDS, i64::from(statistics.distance)),
+        (counter::BEST_DRIVE, yards(statistics.best_drive)),
+        (counter::BEST_CHIP_IN, yards(statistics.best_chip_in)),
+        (counter::BEST_LONG_PUTT, yards(statistics.best_long_putt)),
+        (counter::PANGYA_SHOTS, i64::from(statistics.pangya_shots)),
+    ]
+    .into_iter()
+    .filter(|(_, value)| *value > 0)
+    .collect()
 }
 
 /// `CHECK_BETTER` (`sys_achievement.cpp:707`): a negative goal is met at or below it, any other
@@ -560,22 +603,45 @@ where
             .await
     }
 
-    /// Feeds a settled game's statistics to the player's daily quests and achievements, then
-    /// tells the client what moved: `0x0216` counters, `0x022E` cleared objectives and `0x0220`
-    /// changed groups, the reference's order (`sys_achievement.cpp:120-247`).
+    /// Feeds a settled game to the player's daily quests and achievements: the server's own
+    /// counters from the tally, plus the client-reported ones from its `0x0006` when it sent
+    /// one. They form one batch, because objectives combine them (an out-of-bounds count with
+    /// a completed game, say) and an objective only clears against a single batch.
     pub(crate) async fn settle_match_achievements(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
         account_id: AccountId,
         tally: &MatchTally,
         outcome: MatchOutcome,
+        statistics: Option<&MatchStatisticsDelta>,
     ) -> Result<(), GameRuntimeError> {
         let pars = self.catalog.course_hole_pars(tally.course);
-        let batch = match_counters(tally, pars, outcome);
+        let mut batch = match_counters(tally, pars, outcome);
+        if let Some(statistics) = statistics {
+            for (counter, value) in statistics_counters(statistics) {
+                *batch.entry(counter).or_insert(0) += value;
+            }
+        }
+        self.advance_achievements(framed, account_id, batch).await
+    }
+
+    /// Checks one counter batch against the player's daily quests and achievements, saves what
+    /// moved, and tells the client: `0x0216` counters, `0x022E` cleared objectives and `0x0220`
+    /// changed groups, the reference's order (`sys_achievement.cpp:120-247`). A storage failure
+    /// is logged and the client sees no progress.
+    pub(crate) async fn advance_achievements(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        batch: BTreeMap<u32, i64>,
+    ) -> Result<(), GameRuntimeError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
         let mut quests = match self.repository.load_quest_progress(account_id).await {
             Ok(quests) => quests,
             Err(error) => {
-                tracing::warn!(?error, "quest progress could not be loaded after a match");
+                tracing::warn!(?error, "quest progress could not be loaded");
                 return Ok(());
             }
         };
@@ -644,13 +710,13 @@ where
             .apply_quest_progress(account_id, evaluation.progress)
             .await
         {
-            tracing::warn!(?error, "quest progress could not be saved after a match");
+            tracing::warn!(?error, "quest progress could not be saved");
             return Ok(());
         }
         tracing::debug!(
             counters = evaluation.changes.len(),
             cleared = evaluation.cleared.len(),
-            "match advanced quests and achievements"
+            "counters advanced quests and achievements"
         );
         self.send(
             framed,
@@ -872,5 +938,30 @@ mod tests {
         assert_eq!(group_status(&quests[0]), RetailAchievementStatus::Active);
         run(&mut quests, &[(counter::BIRDIE, 1)], true);
         assert_eq!(group_status(&quests[0]), RetailAchievementStatus::Concluded);
+    }
+
+    #[test]
+    fn reported_statistics_become_their_counters_in_whole_yards() {
+        let batch = statistics_counters(&MatchStatisticsDelta {
+            out_of_bounds: 2,
+            bunkers: 1,
+            distance: 1234,
+            pangya_shots: 7,
+            best_drive: 251.9,
+            best_chip_in: 0.9,
+            best_long_putt: f32::NAN,
+            strokes: 40,
+            ..MatchStatisticsDelta::default()
+        });
+        assert_eq!(
+            batch,
+            BTreeMap::from([
+                (counter::PANGYA_SHOTS, 7),
+                (counter::OUT_OF_BOUNDS, 2),
+                (counter::BUNKERS, 1),
+                (counter::YARDS, 1234),
+                (counter::BEST_DRIVE, 251),
+            ])
+        );
     }
 }
