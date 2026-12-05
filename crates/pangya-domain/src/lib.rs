@@ -600,6 +600,10 @@ pub struct CharacterProgress {
     /// cards in 5–8, NPC cards in 9–12 (SuperSS-Dev `CharacterInfo::card_character/caddie/NPC`,
     /// `Projeto IOCP/TYPE/pangya_st.h:390-416`).
     pub cards: [u32; CHARACTER_CARD_SLOTS],
+    /// Stored hair colour (SuperSS-Dev `CharacterInfo::default_hair`,
+    /// `Game Server/TYPE/pangya_game_st.h`), carried for every owned character so the roster
+    /// shows each one's own dye, not only the selected one's.
+    pub hair_color: u8,
 }
 
 /// Card slots on one character.

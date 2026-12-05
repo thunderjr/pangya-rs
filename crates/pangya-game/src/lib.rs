@@ -14627,12 +14627,9 @@ where
                 RetailCharacter {
                     iff_id: value.item_type_id.get(),
                     uid: narrow(value.id.get())?,
-                    // Hair colour is loaded only for the selected character.
-                    hair_color: if value.id == character.id {
-                        u32::from(retail_state.character_hair_color)
-                    } else {
-                        0
-                    },
+                    // Each character's own stored hair colour (SuperSS-Dev
+                    // `CharacterInfo::default_hair`), so a dye on an unselected character shows.
+                    hair_color: u32::from(value.progress.hair_color),
                     part_iff_ids,
                     part_uids,
                     aux_parts: self
