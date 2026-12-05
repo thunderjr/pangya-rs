@@ -13755,16 +13755,6 @@ where
                 self.observer.unknown(GameUnknownObservation::Ignored);
                 Ok(state)
             }
-            (GameState::InRoom, RETAIL_GRAND_PRIX_ENTER_ROOM) => {
-                self.send(
-                    framed,
-                    &RetailGrandPrixRoomRefused {
-                        code: GRAND_PRIX_ROOM_REFUSED,
-                    },
-                )
-                .await?;
-                Ok(state)
-            }
             (GameState::InChannel, RetailRoomJoin::OPCODE) => {
                 let request =
                     decode_packet_payload::<RetailRoomJoin>(payload, profile, ServiceKind::Game)
@@ -14170,6 +14160,24 @@ where
                 }
                 self.send_retail_room_list(framed, channel).await?;
                 Ok(GameState::InChannel)
+            }
+            // The Grand Prix pair arrives from screens this state machine does not track as
+            // closely as the client does (a leave sent while a card is still settling, an entry
+            // from a match): neither ends the session. A leave changes nothing; an entry is
+            // refused as SuperSS refuses one from a player already in a room.
+            (_, RETAIL_GRAND_PRIX_LEAVE_ROOM) => {
+                self.observer.unknown(GameUnknownObservation::Ignored);
+                Ok(state)
+            }
+            (_, RETAIL_GRAND_PRIX_ENTER_ROOM) => {
+                self.send(
+                    framed,
+                    &RetailGrandPrixRoomRefused {
+                        code: GRAND_PRIX_ROOM_REFUSED,
+                    },
+                )
+                .await?;
+                Ok(state)
             }
             // A room opcode in the wrong state is a protocol violation, matching the
             // synthetic path rather than silently tolerating it.
