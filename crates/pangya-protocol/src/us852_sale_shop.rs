@@ -410,6 +410,96 @@ status_reply!(
     }
 );
 
+/// Buy from a shop, client opcode `0x007D`: the owner's account uid, then the item as the
+/// visitor saw it with the units wanted (SuperSS `personal_shop_manager.cpp:608-612`; K4T
+/// `ModeChatRoom.cs:75-80`; hsreina `Game.pas:1189-1192`). PacketDoc `client/007d.ksy` is one
+/// byte longer, which no server reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailSaleShopBuy {
+    /// The shop owner's account uid.
+    pub owner_uid: u32,
+    /// The item and units wanted.
+    pub item: RetailSaleShopItem,
+}
+
+impl DecodePacket for RetailSaleShopBuy {
+    const OPCODE: u16 = 0x007d;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let owner_uid = reader.u32_le()?;
+        let item = RetailSaleShopItem::decode_body(reader)?;
+        finish(reader)?;
+        Ok(Self { owner_uid, item })
+    }
+}
+
+/// One side of a sale as its inventory sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailSaleShopTransferBody {
+    /// `true` the item left this inventory (the seller), `false` it arrived (the buyer).
+    pub removed: bool,
+    /// The seller's Pang credited, or the buyer's balance afterwards.
+    pub pang: u64,
+    /// The shop item, with the units that changed hands.
+    pub item: RetailSaleShopItem,
+    /// `1` for an item-family consumable, `3` for anything else (SuperSS
+    /// `personal_shop.cpp:500-585`).
+    pub kind: u8,
+    /// The inventory row, with the units that changed hands.
+    pub row: crate::RetailInventoryItem,
+}
+
+status_reply!(
+    /// A sale, server opcode `0x00EC`, to the seller and to the buyer: `u32 1; u8 removed;
+    /// u64 pang; item; u8 kind; 196-byte inventory row` (SuperSS `personal_shop.cpp:500-585`;
+    /// PacketDoc `server/00ec.ksy`), or a refusal code alone to the buyer.
+    RetailSaleShopTransfer(RetailSaleShopTransferBody) = 0x00ec,
+    |sale, writer| {
+        writer.u8(u8::from(sale.removed));
+        writer.u64_le(sale.pang);
+        sale.item.encode_body(writer);
+        writer.u8(sale.kind);
+        sale.row.encode_body(writer);
+        Ok(())
+    }
+);
+
+/// A shop's stock changed, server opcode `0x00ED`, to its owner and every visitor:
+/// `pstr owner nick; u32 owner uid; item; u32 status` with status `1` still open, `3` sold out
+/// (SuperSS `personal_shop.cpp:589-644`; PacketDoc `server/00ed.ksy`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailSaleShopSold {
+    /// Owner nickname.
+    pub owner_nickname: Vec<u8>,
+    /// Owner account uid.
+    pub owner_uid: u32,
+    /// The item sold, with the units sold.
+    pub item: RetailSaleShopItem,
+    /// Whether anything is left.
+    pub sold_out: bool,
+}
+
+impl EncodePacket for RetailSaleShopSold {
+    const OPCODE: u16 = 0x00ed;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.pstring(&self.owner_nickname, SALE_SHOP_NAME_MAX * 2)?;
+        writer.u32_le(self.owner_uid);
+        self.item.encode_body(writer);
+        writer.u32_le(if self.sold_out { 3 } else { 1 });
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +541,52 @@ mod tests {
             decode_packet_payload::<RetailSaleShopStock>(&seven, &PROFILE, ServiceKind::Game)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_purchase_carries_the_owner_and_one_item_and_each_side_hears_its_row() {
+        let item = RetailSaleShopItem {
+            slot: 1,
+            item_type_id: 0x1a00_0001,
+            inventory_id: 9,
+            quantity: 2,
+            price: 300,
+        };
+        let mut body = 77_u32.to_le_bytes().to_vec();
+        let mut writer = PacketWriter::default();
+        item.encode_body(&mut writer);
+        body.extend_from_slice(&writer.into_inner());
+        assert_eq!(
+            decode_packet_payload::<RetailSaleShopBuy>(&body, &PROFILE, ServiceKind::Game)
+                .expect("buy"),
+            RetailSaleShopBuy {
+                owner_uid: 77,
+                item
+            }
+        );
+        let transfer = encode(&RetailSaleShopTransfer::Done(RetailSaleShopTransferBody {
+            removed: true,
+            pang: 570,
+            item,
+            kind: 1,
+            row: crate::RetailInventoryItem {
+                item_id: 9,
+                item_type_id: 0x1a00_0001,
+                quantity: 2,
+                class: crate::RetailInventoryClass::Consumable,
+                club: None,
+            },
+        }));
+        assert_eq!(transfer.len(), 4 + 1 + 8 + 172 + 1 + 196);
+        assert_eq!(transfer[4], 1);
+        let sold = encode(&RetailSaleShopSold {
+            owner_nickname: b"Seller".to_vec(),
+            owner_uid: 77,
+            item,
+            sold_out: true,
+        });
+        assert_eq!(sold.len(), 2 + 6 + 4 + 172 + 4);
+        assert_eq!(&sold[sold.len() - 4..], &3_u32.to_le_bytes());
     }
 
     #[test]

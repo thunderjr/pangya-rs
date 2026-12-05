@@ -215,6 +215,8 @@ pub enum RoomEvent {
     TurnTimedOut,
     /// A sale shop opened, closed, finished editing or was renamed (issue #14).
     SaleShop(SaleShopAnnouncement),
+    /// A sale, as one member hears it (issue #14).
+    SaleShopNotice(crate::sale_shop::SaleShopNotice),
     /// The owner removed this connection.
     Kicked {
         /// Authoritative owner projection.
@@ -1045,12 +1047,21 @@ impl RoomState {
         let lounge = self.settings.profile().mode == sale_shop::LOUNGE_MODE;
         let capacity = self.settings.max_members();
         let mut shops = std::mem::take(&mut self.sale_shops);
-        let (reply, announcement) = shops.apply(&actor, command, lounge, capacity, &members);
+        let (reply, announcement, notices) =
+            shops.apply_with_notices(&actor, command, lounge, capacity, &members);
         drop(members);
         self.sale_shops = shops;
         if let Some(announcement) = announcement {
             for member in &self.members {
                 let _delivered = self.deliver(member, RoomEvent::SaleShop(announcement.clone()));
+            }
+        }
+        for (to, notice) in notices {
+            if let Some(member) = self
+                .member_index(to)
+                .and_then(|index| self.members.get(index))
+            {
+                let _delivered = self.deliver(member, RoomEvent::SaleShopNotice(notice));
             }
         }
         Ok(reply)
