@@ -149,7 +149,7 @@ pub(crate) struct MatchLifecycle {
 }
 
 /// A room operation routed by the registry using the caller's registered connection identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LobbyRoomCommand {
     /// Owner-only room settings update.
     UpdateSettings(RoomSettings),
@@ -192,6 +192,8 @@ pub enum LobbyRoomCommand {
     GetState,
     /// A sale shop request (issue #14).
     SaleShop(crate::sale_shop::SaleShopCommand),
+    /// A tournament request (issue #24).
+    Tourney(crate::tourney::TourneyCommand),
 }
 
 /// Result of a routed operation. Chat has no state mutation projection.
@@ -203,6 +205,8 @@ pub enum LobbyRouteResult {
     ChatAccepted,
     /// What a sale shop request answers its sender.
     SaleShop(crate::sale_shop::SaleShopReply),
+    /// What a tournament request answers its sender.
+    Tourney(crate::tourney::TourneyReply),
 }
 
 /// Typed solo gameplay operation routed from an authoritative connection mapping.
@@ -1181,8 +1185,11 @@ struct LobbyRegistry {
     events: mpsc::Sender<RoomActorEvent>,
     room_lifecycle: broadcast::Sender<RoomLifecycle>,
     match_lifecycle: broadcast::Sender<MatchLifecycle>,
-    prepared_matches: BTreeMap<RoomId, BeginSoloMatch>,
-    active_matches: BTreeMap<RoomId, AbortMatch>,
+    /// Solo cards reserved but not yet confirmed, by room and player: a tournament room holds
+    /// one per member (issue #24).
+    prepared_matches: BTreeMap<(RoomId, PlayerConnectionId), BeginSoloMatch>,
+    /// Solo cards in play, by room and account.
+    active_matches: BTreeMap<(RoomId, AccountId), AbortMatch>,
     prepared_stroke: BTreeMap<RoomId, BeginStrokeMatch>,
     active_stroke: BTreeMap<RoomId, (MatchId, MatchResultKey)>,
 }
@@ -1234,7 +1241,11 @@ impl LobbyRegistry {
             begin.account_id(),
             MatchAbortReason::PersistenceFailure,
         );
-        if self.active_matches.insert(room_id, abort).is_none() {
+        if self
+            .active_matches
+            .insert((room_id, begin.account_id()), abort)
+            .is_none()
+        {
             self.publish_match_lifecycle(
                 MatchLifecycleEvent::Activated,
                 MatchLifecycleMode::SoloPractice,
@@ -1275,13 +1286,12 @@ impl LobbyRegistry {
     }
 
     fn deactivate_committed_match(&mut self, room_id: RoomId, result: SoloMatchResult) {
-        let exact = self.active_matches.get(&room_id).is_some_and(|active| {
-            active.match_id() == result.match_id()
-                && active.result_key() == result.result_key()
-                && active.account_id() == result.account_id()
+        let key = (room_id, result.account_id());
+        let exact = self.active_matches.get(&key).is_some_and(|active| {
+            active.match_id() == result.match_id() && active.result_key() == result.result_key()
         });
         if exact {
-            self.active_matches.remove(&room_id);
+            self.active_matches.remove(&key);
             self.publish_match_lifecycle(
                 MatchLifecycleEvent::Deactivated,
                 MatchLifecycleMode::SoloPractice,
@@ -1290,13 +1300,12 @@ impl LobbyRegistry {
     }
 
     fn deactivate_aborted_match(&mut self, room_id: RoomId, abort: AbortMatch) {
-        let exact = self.active_matches.get(&room_id).is_some_and(|active| {
-            active.match_id() == abort.match_id()
-                && active.result_key() == abort.result_key()
-                && active.account_id() == abort.account_id()
+        let key = (room_id, abort.account_id());
+        let exact = self.active_matches.get(&key).is_some_and(|active| {
+            active.match_id() == abort.match_id() && active.result_key() == abort.result_key()
         });
         if exact {
-            self.active_matches.remove(&room_id);
+            self.active_matches.remove(&key);
             self.publish_match_lifecycle(
                 MatchLifecycleEvent::Deactivated,
                 MatchLifecycleMode::SoloPractice,
@@ -1305,9 +1314,12 @@ impl LobbyRegistry {
     }
 
     fn remove_room(&mut self, room_id: RoomId, cancel_members: bool) {
-        self.prepared_matches.remove(&room_id);
+        self.prepared_matches
+            .retain(|(room, _), _| *room != room_id);
         self.prepared_stroke.remove(&room_id);
-        let removed_match = self.active_matches.remove(&room_id).is_some();
+        let matches_before = self.active_matches.len();
+        self.active_matches.retain(|(room, _), _| *room != room_id);
+        let removed_match = self.active_matches.len() != matches_before;
         let removed_stroke = self.active_stroke.remove(&room_id).is_some();
         if removed_match || removed_stroke {
             let mode = if removed_stroke {
@@ -1548,7 +1560,7 @@ impl LobbyRegistry {
             Ok(outcome) => {
                 self.connections.remove(&connection_id);
                 if let Some(abort) = outcome.abort {
-                    self.prepared_matches.remove(&room_id);
+                    self.prepared_matches.remove(&(room_id, connection_id));
                     self.deactivate_aborted_match(room_id, abort);
                 }
                 match outcome.outcome {
@@ -1641,6 +1653,10 @@ impl LobbyRegistry {
                 .sale_shop(connection_id, command)
                 .await
                 .map(LobbyRouteResult::SaleShop),
+            LobbyRoomCommand::Tourney(command) => handle
+                .tourney(connection_id, command)
+                .await
+                .map(LobbyRouteResult::Tourney),
             LobbyRoomCommand::EquipmentAnnounce(announce) => handle
                 .announce_equipment(announce)
                 .await
@@ -1699,7 +1715,8 @@ impl LobbyRegistry {
             LobbySoloCommand::PrepareStart(plan) => {
                 let result = handle.prepare_solo_start(connection_id, plan).await;
                 if let Ok(begin) = &result {
-                    self.prepared_matches.insert(room_id, begin.clone());
+                    self.prepared_matches
+                        .insert((room_id, connection_id), begin.clone());
                 }
                 result.map(LobbySoloRouteResult::Begin)
             }
@@ -1711,7 +1728,7 @@ impl LobbyRegistry {
                     .confirm_solo_begin(connection_id, match_id, result_key)
                     .await;
                 if result.is_ok()
-                    && let Some(begin) = self.prepared_matches.remove(&room_id)
+                    && let Some(begin) = self.prepared_matches.remove(&(room_id, connection_id))
                 {
                     self.start_match(room_id, begin);
                 }
@@ -1725,7 +1742,7 @@ impl LobbyRegistry {
                     .cancel_solo_begin(connection_id, match_id, result_key)
                     .await;
                 if result.is_ok() {
-                    self.prepared_matches.remove(&room_id);
+                    self.prepared_matches.remove(&(room_id, connection_id));
                 }
                 result.map(|()| LobbySoloRouteResult::Applied)
             }
@@ -1754,7 +1771,7 @@ impl LobbyRegistry {
             LobbySoloCommand::ApplyCommit(result) => {
                 let applied = handle.apply_solo_commit(connection_id, result).await;
                 if let Ok(committed) = applied {
-                    self.prepared_matches.remove(&room_id);
+                    self.prepared_matches.remove(&(room_id, connection_id));
                     self.deactivate_committed_match(room_id, committed);
                     Ok(LobbySoloRouteResult::Committed(committed))
                 } else {
@@ -1764,14 +1781,14 @@ impl LobbyRegistry {
             LobbySoloCommand::Abort(reason) => {
                 let aborted = handle.abort_solo(connection_id, reason).await;
                 if aborted.is_ok() {
-                    self.prepared_matches.remove(&room_id);
+                    self.prepared_matches.remove(&(room_id, connection_id));
                 }
                 aborted.map(LobbySoloRouteResult::Abort)
             }
             LobbySoloCommand::AcknowledgeAbort(abort) => {
                 let acknowledged = handle.acknowledge_solo_abort(connection_id, abort).await;
                 if acknowledged.is_ok() {
-                    self.prepared_matches.remove(&room_id);
+                    self.prepared_matches.remove(&(room_id, connection_id));
                     self.deactivate_aborted_match(room_id, abort);
                 }
                 acknowledged.map(|()| LobbySoloRouteResult::Applied)
@@ -2026,7 +2043,8 @@ impl LobbyRegistry {
                 Ok(RoomCloseOutcome::M5Abort { request: abort, .. })
                     if aborts.len() < max_rooms =>
                 {
-                    self.prepared_matches.remove(&room_id);
+                    self.prepared_matches
+                        .retain(|(room, _), _| *room != room_id);
                     self.deactivate_aborted_match(room_id, abort);
                     aborts.push(abort);
                 }

@@ -39,6 +39,7 @@ mod us852_room;
 mod us852_sale_shop;
 mod us852_scratchy;
 mod us852_tiki;
+mod us852_tourney;
 mod writer;
 
 pub use codec::{CodecLimits, FrameCodec, FrameMetadata, InboundFrame, OutboundFrame};
@@ -293,6 +294,11 @@ pub use us852_tiki::{
     RetailLegacyTikiPoints, RetailTikiBuy, RetailTikiBuyLine, RetailTikiHandIn,
     RetailTikiHandInLine, RetailTikiRecycle, RetailTikiRecycleLine, RetailTikiRecycled,
     TIKI_RECYCLE_REFUSED,
+};
+pub use us852_tourney::{
+    RETAIL_SHOT_END_LOCATION_BYTES, RETAIL_TOURNEY_MEDALS, RETAIL_TOURNEY_NO_TEAM,
+    RetailShotEndAnnounce, RetailShotEndLocation, RetailTourneyFinishNotice, RetailTourneyOutcome,
+    RetailTourneyPlacard, RetailTourneyPlayerState, RetailTourneyProgress, RetailTourneyWinnings,
 };
 pub use writer::PacketWriter;
 

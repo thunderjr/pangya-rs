@@ -29,6 +29,36 @@ SuperSS targets the FreshUp/SuperSS-era client, and Py_Source_US targets a US "S
 Only pangbox/server and alter-pangya target the GB/US 852 generation this project supports.
 Wherever a claim rests solely on SuperSS or Py_Source_US it is marked as such.
 
+## Implementation status (issue #24)
+
+What the server does today, against the sequence in §3. Nothing here has been run against a
+real client yet.
+
+- **Start.** The master's `0x000E` in a `0x04` room starts the tournament when every other
+  member is ready; there is no minimum occupancy (§2.6). The room gives every member the same
+  course plan and seed, and each member's connection begins its own durable solo card from
+  them (`crates/pangya-game/src/tourney.rs`, `tourney_play.rs`). That replaces §6's new
+  aggregate and T-4's migration: a card is begun, settled or aborted exactly like a practice
+  card. Rows 1-6 are the practice card's start frames.
+- **Per hole and per shot.** Each card is played on the practice path: weather, wind, `0x0053`
+  and the rate tables on `0x0011`, `0x0055` on `0x0012`, `0x006E` on `0x001B`, `0x00CC` and
+  `0x0063` on `0x001C`, `0x0065` on `0x0031`. Those versus-shaped frames are the ones the
+  U.S. client needed in a practice room; §8 item 8 still asks whether a tournament room
+  accepts them. On top of them the other players receive the shooter's `0x006E`, everyone
+  receives `0x01F7` for `0x012F`, and everyone receives `0x006D` when a player finishes a
+  hole.
+- **Finish.** When a player settles the last hole, everyone receives `0x006D`, `0x0040`
+  sub-type `16` (SuperSS's value; PacketDoc's Thai captures show `0x11`) and `0x006C` `2`.
+  The player then waits. Once nobody is still playing, every finisher receives `0x00CE`
+  (empty), `0x0079` and `0x00C8`, and returns to the room. Its `0x0006` is answered with
+  `0x0045`, as in Practice. Rewards are the practice card's.
+- **Leaving.** When a player leaves (`0x000F`) or drops, only its own card is aborted, and a
+  player who left keeps its session. The others receive `0x0061` and `0x006C` `3`. Only
+  finishers are ranked.
+- **Not yet.** The game timer and `0x008C` (§3.5), `0x0199`, trophies and medals (`0x0079`
+  carries none), treasure points (`0x0133`/`0x0134`), the tournament reward formula (§4),
+  late joining, and the Tiki Report (`0x00AA`).
+
 ---
 
 ## 1. What selects Tournament, and what it changes

@@ -17,8 +17,8 @@ use pangya_domain::{
     RoomSettings, RoomSnapshot, RoomSummary, SoloMatchResult, StrokeMatchResult, StrokeSeats,
 };
 use pangya_protocol::{
-    LoadingComplete, ShotAction, ShotResult, StrokeLoadingComplete, StrokeShotAction,
-    StrokeShotResult,
+    LoadingComplete, RetailTourneyProgress, ShotAction, ShotResult, StrokeLoadingComplete,
+    StrokeShotAction, StrokeShotResult,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
@@ -40,6 +40,9 @@ use crate::{
     stroke_state::{
         StrokeDeadline, StrokeDeadlineOutcome, StrokeHoleOutOutcome, StrokeLoadingOutcome,
         StrokeMatchError, StrokeMatchPhase, StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan,
+    },
+    tourney::{
+        self, Tourney, TourneyCommand, TourneyEvent, TourneyReply, TourneySetup, TourneyStanding,
     },
 };
 
@@ -235,6 +238,8 @@ pub enum RoomEvent {
     TurnTimedOut,
     /// A sale shop opened, closed, finished editing or was renamed (issue #14).
     SaleShop(SaleShopAnnouncement),
+    /// Tournament progress (issue #24).
+    Tourney(TourneyEvent),
     /// A sale, as one member hears it (issue #14).
     SaleShopNotice(crate::sale_shop::SaleShopNotice),
     /// The owner removed this connection.
@@ -919,6 +924,8 @@ struct RoomState {
     deadlines: DeadlineScheduler,
     /// Player sale shops (issue #14), kept in memory as SuperSS does.
     sale_shops: SaleShops,
+    /// The running tournament, each player's card included (issue #24).
+    tourney: Option<Tourney>,
 }
 
 #[derive(Clone, Copy)]
@@ -966,6 +973,7 @@ impl RoomState {
             stroke_terminal: None,
             deadlines: DeadlineScheduler::default(),
             sale_shops: SaleShops::default(),
+            tourney: None,
         }
     }
 
@@ -1006,7 +1014,7 @@ impl RoomState {
     }
 
     fn match_active(&self) -> bool {
-        self.solo.is_active() || self.stroke.is_active()
+        self.solo.is_active() || self.stroke.is_active() || self.tourney.is_some()
     }
 
     fn summary(&self) -> RoomSummary {
@@ -1307,13 +1315,54 @@ impl RoomState {
         Ok(member)
     }
 
+    /// The card `caller` drives: its own in a running tournament, otherwise the room's practice
+    /// card, which only the owner of a one-member room drives.
+    fn solo_card(
+        &mut self,
+        caller: PlayerConnectionId,
+    ) -> Result<&mut SoloMatchState, SoloMatchError> {
+        if self.in_tourney(caller) {
+            return self
+                .tourney
+                .as_mut()
+                .and_then(|tourney| tourney.solo_mut(caller))
+                .ok_or(SoloMatchError::InvalidPhase);
+        }
+        self.solo_owner(caller)?;
+        Ok(&mut self.solo)
+    }
+
+    /// Whether `caller` is still playing a card of the running tournament.
+    fn in_tourney(&self, caller: PlayerConnectionId) -> bool {
+        self.tourney
+            .as_ref()
+            .is_some_and(|tourney| tourney.is_playing(caller))
+    }
+
+    /// Delivers a solo event to the card's own player.
+    fn deliver_solo_to(&self, caller: PlayerConnectionId, event: RoomEvent) {
+        if let Some(member) = self
+            .member_index(caller)
+            .and_then(|index| self.members.get(index))
+        {
+            let _delivered = self.deliver(member, event);
+        }
+    }
+
     fn prepare_solo_start(
         &mut self,
         caller: PlayerConnectionId,
         plan: SoloStartPlan,
     ) -> Result<BeginSoloMatch, SoloMatchError> {
+        if self.in_tourney(caller) {
+            let index = self.member_index(caller).ok_or(SoloMatchError::NotMember)?;
+            if plan.begin().account_id() != self.members[index].identity.account_id {
+                return Err(SoloMatchError::AccountMismatch);
+            }
+            return self.solo_card(caller)?.prepare_start(plan);
+        }
         let owner = self.solo_owner(caller)?;
-        if self.stroke.is_active() {
+        if self.stroke.is_active() || self.tourney.is_some() {
             return Err(SoloMatchError::InvalidPhase);
         }
         if self.members.len() != 1 {
@@ -1331,23 +1380,27 @@ impl RoomState {
         match_id: MatchId,
         result_key: MatchResultKey,
     ) -> Result<(), SoloMatchError> {
-        self.solo_owner(caller)?;
-        self.solo.confirm_begin(match_id, result_key)?;
-        let timeout = self
-            .solo
-            .loading_timeout()
-            .ok_or(SoloMatchError::InvalidPhase)?;
-        self.deadlines.solo_loading = Some(Instant::now() + timeout);
-        let plan = self
-            .solo
+        let tourney = self.in_tourney(caller);
+        let card = self.solo_card(caller)?;
+        card.confirm_begin(match_id, result_key)?;
+        let timeout = card.loading_timeout().ok_or(SoloMatchError::InvalidPhase)?;
+        let plan = card
             .start_plan()
             .cloned()
             .ok_or(SoloMatchError::InvalidPhase)?;
-        self.deliver_solo(RoomEvent::SoloStarted(plan));
-        self.deliver_solo(RoomEvent::SoloPhase {
-            match_id,
-            phase: SoloMatchPhase::Loading,
-        });
+        // A tournament card has no loading deadline of its own: a player who never loads is
+        // settled by its disconnect like any other quitter.
+        if !tourney {
+            self.deadlines.solo_loading = Some(Instant::now() + timeout);
+        }
+        self.deliver_solo_to(caller, RoomEvent::SoloStarted(plan));
+        self.deliver_solo_to(
+            caller,
+            RoomEvent::SoloPhase {
+                match_id,
+                phase: SoloMatchPhase::Loading,
+            },
+        );
         Ok(())
     }
 
@@ -1357,8 +1410,7 @@ impl RoomState {
         match_id: MatchId,
         result_key: MatchResultKey,
     ) -> Result<(), SoloMatchError> {
-        self.solo_owner(caller)?;
-        self.solo.cancel_begin(match_id, result_key)
+        self.solo_card(caller)?.cancel_begin(match_id, result_key)
     }
 
     fn solo_loading_complete(
@@ -1366,15 +1418,22 @@ impl RoomState {
         caller: PlayerConnectionId,
         loading: LoadingComplete,
     ) -> Result<MarkSoloInGame, SoloMatchError> {
-        self.solo_owner(caller)?;
-        let begin = self.solo.begin().ok_or(SoloMatchError::InvalidPhase)?;
+        let tourney = self.in_tourney(caller);
+        let card = self.solo_card(caller)?;
+        let begin = card.begin().ok_or(SoloMatchError::InvalidPhase)?;
         let mark = MarkSoloInGame::new(begin.match_id(), begin.result_key(), begin.account_id());
-        self.solo.loading_complete(loading.progress())?;
-        self.deadlines.clear_solo();
-        self.deliver_solo(RoomEvent::SoloPhase {
-            match_id: mark.match_id(),
-            phase: self.solo.phase(),
-        });
+        card.loading_complete(loading.progress())?;
+        let phase = card.phase();
+        if !tourney {
+            self.deadlines.clear_solo();
+        }
+        self.deliver_solo_to(
+            caller,
+            RoomEvent::SoloPhase {
+                match_id: mark.match_id(),
+                phase,
+            },
+        );
         Ok(mark)
     }
 
@@ -1383,22 +1442,22 @@ impl RoomState {
         caller: PlayerConnectionId,
         action: ShotAction,
     ) -> Result<RelayDisposition, SoloMatchError> {
-        self.solo_owner(caller)?;
-        let match_id = self
-            .solo
+        let card = self.solo_card(caller)?;
+        let match_id = card
             .start_plan()
             .map(|plan| plan.begin().match_id())
             .ok_or(SoloMatchError::InvalidPhase)?;
-        let disposition = self.solo.accept_action(action)?;
+        let disposition = card.accept_action(action)?;
+        let phase = card.phase();
         if disposition == RelayDisposition::Accepted {
-            self.deliver_solo(RoomEvent::SoloActionRelay {
-                from: caller,
-                action,
-            });
-            self.deliver_solo(RoomEvent::SoloPhase {
-                match_id,
-                phase: self.solo.phase(),
-            });
+            self.deliver_solo_to(
+                caller,
+                RoomEvent::SoloActionRelay {
+                    from: caller,
+                    action,
+                },
+            );
+            self.deliver_solo_to(caller, RoomEvent::SoloPhase { match_id, phase });
         }
         Ok(disposition)
     }
@@ -1408,22 +1467,22 @@ impl RoomState {
         caller: PlayerConnectionId,
         result: ShotResult,
     ) -> Result<RelayDisposition, SoloMatchError> {
-        self.solo_owner(caller)?;
-        let match_id = self
-            .solo
+        let card = self.solo_card(caller)?;
+        let match_id = card
             .start_plan()
             .map(|plan| plan.begin().match_id())
             .ok_or(SoloMatchError::InvalidPhase)?;
-        let disposition = self.solo.accept_result(result)?;
+        let disposition = card.accept_result(result)?;
+        let phase = card.phase();
         if disposition == RelayDisposition::Accepted {
-            self.deliver_solo(RoomEvent::SoloResultRelay {
-                from: caller,
-                result,
-            });
-            self.deliver_solo(RoomEvent::SoloPhase {
-                match_id,
-                phase: self.solo.phase(),
-            });
+            self.deliver_solo_to(
+                caller,
+                RoomEvent::SoloResultRelay {
+                    from: caller,
+                    result,
+                },
+            );
+            self.deliver_solo_to(caller, RoomEvent::SoloPhase { match_id, phase });
         }
         Ok(disposition)
     }
@@ -1432,18 +1491,15 @@ impl RoomState {
         &mut self,
         caller: PlayerConnectionId,
     ) -> Result<RelayDisposition, SoloMatchError> {
-        self.solo_owner(caller)?;
-        let match_id = self
-            .solo
+        let card = self.solo_card(caller)?;
+        let match_id = card
             .start_plan()
             .map(|plan| plan.begin().match_id())
             .ok_or(SoloMatchError::InvalidPhase)?;
-        let disposition = self.solo.hole_out()?;
+        let disposition = card.hole_out()?;
+        let phase = card.phase();
         if disposition == RelayDisposition::Accepted {
-            self.deliver_solo(RoomEvent::SoloPhase {
-                match_id,
-                phase: self.solo.phase(),
-            });
+            self.deliver_solo_to(caller, RoomEvent::SoloPhase { match_id, phase });
         }
         Ok(disposition)
     }
@@ -1452,17 +1508,39 @@ impl RoomState {
         &mut self,
         caller: PlayerConnectionId,
     ) -> Result<Option<CommitSoloHole>, SoloMatchError> {
-        self.solo_owner(caller)?;
-        let commit = self.solo.finish_hole()?;
+        let tourney = self.in_tourney(caller);
+        let card = self.solo_card(caller)?;
+        let completed_hole = card.current_hole().unwrap_or(0);
+        let commit = card.finish_hole()?;
+        let phase = card.phase();
+        let progress = card
+            .start_plan()
+            .map(|plan| plan.begin().config().par())
+            .zip(card.total_strokes());
         if let Some(commit) = commit {
-            self.deliver_solo(RoomEvent::SoloPhase {
-                match_id: commit.match_id(),
-                phase: self.solo.phase(),
-            });
-            Ok(Some(commit))
-        } else {
-            Ok(None)
+            self.deliver_solo_to(
+                caller,
+                RoomEvent::SoloPhase {
+                    match_id: commit.match_id(),
+                    phase,
+                },
+            );
+            return Ok(Some(commit));
         }
+        // SuperSS tells the whole game each finished hole (`0x006d`, `Tourney::changeHole`,
+        // `GAME/tourney.cpp:246-255`); the last one is told with the settled card instead.
+        if tourney && let Some((par, strokes)) = progress {
+            self.broadcast_tourney(TourneyEvent::Progress(RetailTourneyProgress {
+                connection_id: u32::try_from(caller.get()).unwrap_or(0),
+                hole: completed_hole,
+                strokes: u8::try_from(strokes).unwrap_or(u8::MAX),
+                score: tourney::score_against_par(strokes, completed_hole, par),
+                pang: 0,
+                bonus_pang: 0,
+                hole_finished: true,
+            }));
+        }
+        Ok(None)
     }
 
     fn apply_solo_commit(
@@ -1470,6 +1548,15 @@ impl RoomState {
         caller: PlayerConnectionId,
         result: SoloMatchResult,
     ) -> Result<SoloMatchResult, SoloMatchError> {
+        if self.in_tourney(caller) {
+            let card = self.solo_card(caller)?;
+            let hole = card
+                .start_plan()
+                .map_or(0, |plan| plan.begin().config().hole_count());
+            let committed = card.apply_commit(result)?;
+            self.finish_tourney_card(caller, hole, committed);
+            return Ok(committed);
+        }
         self.solo_owner(caller)?;
         let committed = self.solo.apply_commit(result)?;
         self.deliver_solo(RoomEvent::SoloCommitted(committed));
@@ -1481,6 +1568,9 @@ impl RoomState {
         caller: PlayerConnectionId,
         reason: MatchAbortReason,
     ) -> Result<Option<AbortMatch>, SoloMatchError> {
+        if self.in_tourney(caller) {
+            return Ok(self.solo_card(caller)?.abort(reason));
+        }
         self.solo_owner(caller)?;
         self.deadlines.clear_solo();
         Ok(self.solo.abort(reason))
@@ -1491,13 +1581,179 @@ impl RoomState {
         caller: PlayerConnectionId,
         abort: AbortMatch,
     ) -> Result<(), SoloMatchError> {
-        self.solo_owner(caller)?;
-        self.solo.acknowledge_abort(abort)?;
-        self.deliver_solo(RoomEvent::SoloPhase {
-            match_id: abort.match_id(),
-            phase: SoloMatchPhase::Open,
-        });
+        self.solo_card(caller)?.acknowledge_abort(abort)?;
+        self.deliver_solo_to(
+            caller,
+            RoomEvent::SoloPhase {
+                match_id: abort.match_id(),
+                phase: SoloMatchPhase::Open,
+            },
+        );
         Ok(())
+    }
+
+    /// Starts a tournament (issue #24): every member is told to begin its own card from the
+    /// shared setup. Only the master of an all-ready tournament room may start one.
+    fn start_tourney(
+        &mut self,
+        caller: PlayerConnectionId,
+        setup: TourneySetup,
+    ) -> Result<TourneyReply, RoomError> {
+        let index = self.member_index(caller).ok_or(RoomError::NotMember)?;
+        if !self.members[index].owner {
+            return Err(RoomError::NotOwner);
+        }
+        if self.match_active() {
+            return Err(RoomError::MatchActive);
+        }
+        if self.settings.profile().mode != tourney::TOURNEY_MODE
+            || self
+                .members
+                .iter()
+                .any(|member| !member.owner && !member.ready)
+        {
+            return Ok(TourneyReply::Refused);
+        }
+        self.tourney = Some(Tourney::new(
+            self.members
+                .iter()
+                .map(|member| member.identity.connection_id),
+        ));
+        self.broadcast_tourney(TourneyEvent::Started(setup));
+        Ok(TourneyReply::Started)
+    }
+
+    /// Applies one tournament request.
+    fn tourney_command(
+        &mut self,
+        caller: PlayerConnectionId,
+        command: TourneyCommand,
+    ) -> Result<TourneyReply, RoomError> {
+        match command {
+            TourneyCommand::Start(setup) => self.start_tourney(caller, setup),
+            TourneyCommand::ShotSync(sync) => {
+                if !self.in_tourney(caller) {
+                    return Ok(TourneyReply::Refused);
+                }
+                // The shooter already answered itself (`0x006e`); SuperSS broadcasts it to the
+                // whole game (`GAME/tourney_base.cpp:2122-2137`).
+                self.broadcast_tourney_except(caller, TourneyEvent::ShotSync(sync));
+                Ok(TourneyReply::Relayed)
+            }
+            TourneyCommand::ShotEnd(announce) => {
+                if !self.in_tourney(caller) {
+                    return Ok(TourneyReply::Refused);
+                }
+                self.broadcast_tourney(TourneyEvent::ShotEnd(announce));
+                Ok(TourneyReply::Relayed)
+            }
+        }
+    }
+
+    /// Records a settled tournament card, tells the game, and posts the results once nobody is
+    /// still playing.
+    fn finish_tourney_card(
+        &mut self,
+        caller: PlayerConnectionId,
+        hole: u8,
+        result: SoloMatchResult,
+    ) {
+        let connection_id = u32::try_from(caller.get()).unwrap_or(0);
+        let score = i32::from(result.score());
+        let standing = TourneyStanding {
+            connection_id,
+            score,
+            pang: result.pang_reward(),
+            experience: result.experience_reward(),
+        };
+        let recorded = self
+            .tourney
+            .as_mut()
+            .is_some_and(|tourney| tourney.finish(caller, standing));
+        if !recorded {
+            return;
+        }
+        // SuperSS `Tourney::finish_tourney`: the finish notice, the last hole's `0x006d`, then
+        // `0x006c` 2 (`GAME/tourney.cpp:265-283`).
+        let nickname = self
+            .member_index(caller)
+            .and_then(|index| self.members.get(index))
+            .map(|member| member.identity.nickname.display().to_owned())
+            .unwrap_or_default();
+        self.broadcast_tourney(TourneyEvent::Progress(RetailTourneyProgress {
+            connection_id,
+            hole,
+            strokes: u8::try_from(result.strokes().get()).unwrap_or(u8::MAX),
+            score,
+            pang: result.pang_reward(),
+            bonus_pang: 0,
+            hole_finished: true,
+        }));
+        self.broadcast_tourney(TourneyEvent::Finished {
+            connection_id,
+            nickname,
+            score,
+            pang: result.pang_reward(),
+        });
+        self.post_tourney_results();
+    }
+
+    /// A tournament player left the game: the others are told once, and the results follow when
+    /// that player was the last one still playing.
+    fn quit_tourney(&mut self, caller: PlayerConnectionId) {
+        let quit = self
+            .tourney
+            .as_mut()
+            .is_some_and(|tourney| tourney.quit(caller));
+        if quit {
+            let nickname = self
+                .member_index(caller)
+                .and_then(|index| self.members.get(index))
+                .map(|member| member.identity.nickname.display().to_owned())
+                .unwrap_or_default();
+            // SuperSS `Tourney::deletePlayer`: `0x0061` and `0x006c` 3 to the others
+            // (`GAME/tourney.cpp:140-152`).
+            self.broadcast_tourney_except(
+                caller,
+                TourneyEvent::Quit {
+                    connection_id: u32::try_from(caller.get()).unwrap_or(0),
+                    nickname,
+                },
+            );
+        }
+        self.post_tourney_results();
+    }
+
+    fn post_tourney_results(&mut self) {
+        if !self.tourney.as_ref().is_some_and(Tourney::complete) {
+            return;
+        }
+        let Some(tourney) = self.tourney.take() else {
+            return;
+        };
+        let standings = tourney.standings();
+        for connection_id in tourney.finishers() {
+            self.deliver_solo_to(
+                connection_id,
+                RoomEvent::Tourney(TourneyEvent::Results(standings.clone())),
+            );
+        }
+    }
+
+    fn broadcast_tourney(&self, event: TourneyEvent) {
+        for member in &self.members {
+            let _delivered = self.deliver(member, RoomEvent::Tourney(event.clone()));
+        }
+    }
+
+    fn broadcast_tourney_except(&self, excluded: PlayerConnectionId, event: TourneyEvent) {
+        for member in self
+            .members
+            .iter()
+            .filter(|member| member.identity.connection_id != excluded)
+        {
+            let _delivered = self.deliver(member, RoomEvent::Tourney(event.clone()));
+        }
     }
 
     fn stroke_participant(&self, caller: PlayerConnectionId) -> Result<&Member, StrokeMatchError> {
@@ -1520,7 +1776,7 @@ impl RoomState {
         caller: PlayerConnectionId,
         plan: StrokeStartPlan,
     ) -> Result<BeginStrokeMatch, StrokeMatchError> {
-        if self.solo.is_active() || self.stroke.is_active() {
+        if self.match_active() {
             return Err(StrokeMatchError::InvalidPhase);
         }
         let caller_index = self
@@ -2182,6 +2438,19 @@ impl RoomState {
                 }
                 Ok(StrokeDeadlineOutcome::Stale) | Err(_) => RoomCloseOutcome::None,
             }
+        } else if self.tourney.is_some() {
+            // A tournament player who leaves abandons only its own card; the others play on
+            // (SuperSS `Tourney::deletePlayer`, `GAME/tourney.cpp:105-177`).
+            let abort = self
+                .tourney
+                .as_mut()
+                .and_then(|tourney| tourney.solo_mut(caller))
+                .and_then(|card| card.abort(solo_reason));
+            self.quit_tourney(caller);
+            abort.map_or(RoomCloseOutcome::None, |abort| RoomCloseOutcome::M5Abort {
+                room_id: self.id,
+                request: abort,
+            })
         } else {
             self.mark_aborted(solo_reason)
                 .map_or(RoomCloseOutcome::None, |abort| RoomCloseOutcome::M5Abort {
@@ -2450,6 +2719,11 @@ enum RoomCommand {
         caller: PlayerConnectionId,
         command: SaleShopCommand,
         reply: oneshot::Sender<Result<SaleShopReply, RoomError>>,
+    },
+    Tourney {
+        caller: PlayerConnectionId,
+        command: TourneyCommand,
+        reply: oneshot::Sender<Result<TourneyReply, RoomError>>,
     },
     EquipmentAnnounce {
         announce: pangya_protocol::RetailEquipmentAnnounce,
@@ -2891,6 +3165,21 @@ impl RoomHandle {
             card,
             character_id,
             character_iff_id,
+            reply,
+        })?;
+        receive.await.map_err(|_| RoomError::Closed)?
+    }
+
+    /// Applies one tournament request (issue #24).
+    pub async fn tourney(
+        &self,
+        caller: PlayerConnectionId,
+        command: TourneyCommand,
+    ) -> Result<TourneyReply, RoomError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_normal(RoomCommand::Tourney {
+            caller,
+            command,
             reply,
         })?;
         receive.await.map_err(|_| RoomError::Closed)?
@@ -3686,6 +3975,15 @@ async fn handle_normal(
             reply,
         } => {
             let result = state.sale_shop(caller, command);
+            let _ignored = reply.send(result);
+            true
+        }
+        RoomCommand::Tourney {
+            caller,
+            command,
+            reply,
+        } => {
+            let result = state.tourney_command(caller, command);
             let _ignored = reply.send(result);
             true
         }
