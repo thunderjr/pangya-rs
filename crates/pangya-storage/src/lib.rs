@@ -54,6 +54,7 @@ mod cards;
 mod economy;
 mod mail;
 mod quests;
+mod statistics;
 
 /// Embedded forward-only PostgreSQL migrations.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -2979,6 +2980,22 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.login_bonus_claimed_inner(account_id, server_day)))
     }
 
+    fn record_match_statistics(
+        &self,
+        account_id: AccountId,
+        match_id: pangya_domain::MatchId,
+        delta: pangya_domain::MatchStatisticsDelta,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MatchStatisticsRecorded, RepositoryError>> {
+        Box::pin(self.observed(self.record_match_statistics_inner(account_id, match_id, delta)))
+    }
+
+    fn load_player_statistics(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::PlayerStatistics, RepositoryError>> {
+        Box::pin(self.observed(self.load_player_statistics_inner(account_id)))
+    }
+
     fn refresh_daily_quests(
         &self,
         account_id: AccountId,
@@ -3012,6 +3029,29 @@ impl PlayerRepository for PgRepository {
         rewards: BTreeMap<u32, Vec<pangya_domain::QuestRewardGrant>>,
     ) -> RepositoryFuture<'_, Result<pangya_domain::QuestSubmitOutcome, RepositoryError>> {
         Box::pin(self.observed(self.submit_daily_quests_inner(account_id, quest_ids, rewards)))
+    }
+
+    fn ensure_achievements(
+        &self,
+        account_id: AccountId,
+        achievements: Vec<(u32, Vec<pangya_domain::QuestObjective>)>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.ensure_achievements_inner(account_id, achievements)))
+    }
+
+    fn load_quest_progress(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::PlayerQuest>, RepositoryError>> {
+        Box::pin(self.observed(self.load_quest_progress_inner(account_id)))
+    }
+
+    fn apply_quest_progress(
+        &self,
+        account_id: AccountId,
+        progress: Vec<pangya_domain::QuestCounterProgress>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.apply_quest_progress_inner(account_id, progress)))
     }
 
     fn claim_login_bonus(

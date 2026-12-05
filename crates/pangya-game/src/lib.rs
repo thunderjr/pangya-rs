@@ -5,6 +5,7 @@
 
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
+mod achievements;
 mod cards;
 pub mod lobby;
 mod mail;
@@ -159,9 +160,10 @@ use pangya_protocol::{
     RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
 };
 use pangya_protocol::{
-    RetailAcceptedQuest, RetailQuestAccept, RetailQuestAccepted, RetailQuestAction,
-    RetailQuestDismiss, RetailQuestIds, RetailQuestIdsResult, RetailQuestObjective,
-    RetailQuestStatus, RetailQuestSubmit, RetailStatusChange, RetailStatusUpdate,
+    RetailAcceptedQuest, RetailAchievementStatusRequest, RetailQuestAccept, RetailQuestAccepted,
+    RetailQuestAction, RetailQuestDismiss, RetailQuestIds, RetailQuestIdsResult,
+    RetailQuestObjective, RetailQuestStatus, RetailQuestSubmit, RetailStatusChange,
+    RetailStatusUpdate,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
@@ -806,6 +808,8 @@ struct ConnectionMatchContext {
     atmosphere: Option<RetailHoleAtmosphere>,
     /// Consumables this connection used in the current stroke match, keyed by match.
     item_uses: RetailItemUses,
+    /// This player's holes and strokes in the current match, for the achievement hooks.
+    tally: achievements::MatchTally,
 }
 
 /// Per-match consumable use counts, bounded by the ten equipped consumable slots.
@@ -1933,10 +1937,11 @@ where
         let mut lounge_enters = LocalRateWindow::new(self.config.limits.rate_window);
         let mut user_info_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut quest_requests = LocalRateWindow::new(self.config.limits.rate_window);
-        // The client learns its quest instances from the achievement list a reference server
-        // sends at login (`0x021E`), which this server does not send yet; the first `0x0151` of a
-        // connection announces them instead.
-        let mut quests_announced = false;
+        // The client learns its quest instances from the login achievement list (`0x021E`),
+        // which the retail bootstrap sends; without it, the first `0x0151` of a connection
+        // announces them instead.
+        let mut quests_announced = self.config.retail_bootstrap;
+        let mut achievement_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
         let mut mail_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
@@ -2816,6 +2821,29 @@ where
                                         .find(|value| value.id == fresh.equipment.character_id)
                                         .map(|value| value.item_type_id.get());
                                     established.card = member_card(&fresh);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode
+                                    == <RetailAchievementStatusRequest as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                // The window re-asks on every open; a flood is dropped, not
+                                // punished, so the screen never costs the session.
+                                if !achievement_requests
+                                    .admit_count(self.config.limits.chat_messages_per_window)
+                                {
+                                    tracing::debug!("achievement request rate limited");
+                                } else if let Err(error) = self
+                                    .handle_retail_achievement_request(
+                                        &mut framed,
+                                        established.account_id,
+                                        &frame.payload,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
                                 }
                             } else if self.config.retail_bootstrap
                                 && matches!(
@@ -5520,6 +5548,15 @@ where
                     // only ones, and it is told the same defaults it shows for practice.
                     let roster = self.retail_match_roster(connection_id).await;
                     match_context.solo_hole = 1;
+                    match_context.tally = self
+                        .retail_match_tally(
+                            connection_id,
+                            &roster,
+                            begin.config().course_id().get(),
+                            begin.config().hole_count(),
+                            begin.config().hole_mode(),
+                        )
+                        .await;
                     match_context.atmosphere = Some(
                         self.send_retail_hole_intro(
                             framed,
@@ -5604,6 +5641,15 @@ where
                     // actually enforce, so a shot that runs out on screen is the shot the
                     // server forfeits.
                     let roster = self.retail_match_roster(connection_id).await;
+                    match_context.tally = self
+                        .retail_match_tally(
+                            connection_id,
+                            &roster,
+                            begin.config().course_id().get(),
+                            begin.config().hole_count(),
+                            begin.config().hole_mode(),
+                        )
+                        .await;
                     let atmosphere = self
                         .send_retail_hole_intro(
                             framed,
@@ -5837,6 +5883,31 @@ where
                     self.send_retail_stroke_committed(framed, *result, match_context.stroke)
                         .await?;
                     match_context.stroke = None;
+                    let tally = std::mem::take(&mut match_context.tally);
+                    let own = tally.account_id.and_then(|account_id| {
+                        result
+                            .players()
+                            .iter()
+                            .find(|player| player.participant().account_id() == account_id)
+                            .map(|player| (account_id, *player))
+                    });
+                    if let Some((account_id, player)) = own {
+                        self.settle_match_achievements(
+                            framed,
+                            account_id,
+                            &tally,
+                            achievements::MatchOutcome {
+                                completed: matches!(
+                                    player.completion(),
+                                    DomainStrokeCompletion::Holed
+                                        | DomainStrokeCompletion::StrokeCap
+                                ),
+                                pang: player.pang_reward(),
+                                score: player.score().map_or(0, i64::from),
+                            },
+                        )
+                        .await?;
+                    }
                     return Ok(RoomEventEffect::EnterRoom);
                 }
                 RoomEvent::MatchParticipantLeft { from, nickname } => {
@@ -6279,6 +6350,38 @@ where
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
         MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
             .map_err(|_| GameRuntimeError::InvalidConfig)
+    }
+
+    /// Starts this connection's achievement tally for a card, from the same hole order the
+    /// client is sent and the room's own mode.
+    async fn retail_match_tally(
+        &self,
+        connection_id: PlayerConnectionId,
+        roster: &[MemberSnapshot],
+        course_id: u32,
+        hole_count: u8,
+        hole_mode: u8,
+    ) -> achievements::MatchTally {
+        let practice = match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => {
+                snapshot.summary().profile().mode == RetailRoomType::Practice as u8
+            }
+            _ => false,
+        };
+        let own = roster
+            .iter()
+            .find(|member| member.connection_id() == connection_id);
+        achievements::MatchTally::new(
+            own.map(MemberSnapshot::account_id),
+            u8::try_from(course_id.saturating_sub(1)).unwrap_or(u8::MAX),
+            &Self::retail_hole_order(course_id, hole_count, hole_mode),
+            practice,
+            own.map_or(0, |member| member.card().character_iff_id),
+        )
     }
 
     /// Reads the room's natural-wind switch for gameplay generation.
@@ -6941,6 +7044,7 @@ where
                 shots,
                 strokes,
                 retail_sequence,
+                &mut match_context.tally,
                 opcode,
                 payload,
             )
@@ -7139,6 +7243,7 @@ where
                         // MatchInfo frame here: 0x0053 starts the next card entry and the
                         // atmosphere/rate frames follow it, exactly as on the first hole.
                         match_context.solo_hole = match_context.solo_hole.saturating_add(1);
+                        match_context.tally.finish_hole(*strokes);
                         // The actor's per-hole sequence restarts at one; this counter mirrors
                         // that sequence for the retail practice adapter, not the card total.
                         *strokes = 0;
@@ -7159,6 +7264,7 @@ where
                     Ok(_) => return Err(GameRuntimeError::Protocol),
                     Err(_) => return Ok(state),
                 };
+                match_context.tally.finish_hole(*strokes);
                 let committed = self
                     .persist_and_apply_commit(
                         identity.connection_id,
@@ -7196,6 +7302,18 @@ where
                     },
                 )
                 .await?;
+                let tally = std::mem::take(&mut match_context.tally);
+                self.settle_match_achievements(
+                    framed,
+                    identity.account_id,
+                    &tally,
+                    achievements::MatchOutcome {
+                        completed: true,
+                        pang: committed.pang_reward(),
+                        score: i64::from(committed.score()),
+                    },
+                )
+                .await?;
                 Ok(GameState::InRoom)
             }
             _ => Err(GameRuntimeError::Protocol),
@@ -7220,6 +7338,7 @@ where
         shots: &mut LocalRateWindow,
         strokes: &mut u32,
         retail_sequence: &mut RetailStrokeSequence,
+        tally: &mut achievements::MatchTally,
         opcode: u16,
         payload: &[u8],
     ) -> Result<Option<GameState>, GameRuntimeError> {
@@ -7393,8 +7512,13 @@ where
                     *strokes = sequence;
                     self.observer.stroke_shot(GameShotObservation::Accepted);
                     if retail_sequence.accepted_result() {
-                        self.complete_retail_stroke_hole(framed, identity.connection_id, strokes)
-                            .await?;
+                        self.complete_retail_stroke_hole(
+                            framed,
+                            identity.connection_id,
+                            strokes,
+                            tally,
+                        )
+                        .await?;
                     }
                 } else {
                     // A declined/duplicate result cannot complete an earlier client claim.
@@ -7409,7 +7533,7 @@ where
                 if retail_sequence.remember_early_hole_finish() {
                     return Ok(Some(state));
                 }
-                self.complete_retail_stroke_hole(framed, identity.connection_id, strokes)
+                self.complete_retail_stroke_hole(framed, identity.connection_id, strokes, tally)
                     .await?;
                 Ok(Some(state))
             }
@@ -7605,6 +7729,7 @@ where
         framed: &mut Framed<TcpStream, FrameCodec>,
         connection_id: PlayerConnectionId,
         strokes: &mut u32,
+        tally: &mut achievements::MatchTally,
     ) -> Result<(), GameRuntimeError> {
         // The holing shot was already counted through the ordinary action/result pair, so this
         // completes the caller's hole without charging another stroke. The finish frame precedes
@@ -7618,12 +7743,14 @@ where
                 // Each connection's counter mirrors that participant's per-hole sequence;
                 // finishing this participant resets it while another may still finish this card
                 // entry.
+                tally.finish_hole(*strokes);
                 *strokes = 0;
                 self.send(framed, &RetailFinishHole).await?;
             }
             Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Settlement(_))) => {
                 // The terminal room event sends one 0x0065 and one 0x0066 to every captured
                 // roster member. Sending 0x0065 here would duplicate the final completion.
+                tally.finish_hole(*strokes);
                 *strokes = 0;
             }
             Ok(LobbyStrokeRouteResult::HoleOut(StrokeHoleOutOutcome::Duplicate)) | Err(_) => {
@@ -10828,6 +10955,11 @@ where
             },
         )
         .await?;
+
+        // The reference sends the counter and achievement lists between the channel list and
+        // the balances (`Game Server/GAME/login_task.cpp:143-180`).
+        self.send_retail_achievements(framed, snapshot.account.id)
+            .await?;
 
         // Card Holic: the owned cards, the empty marker, then the equipped cards, in the order
         // both references send them after the lobby list (SuperSS `GAME/login_task.cpp:164-171`,

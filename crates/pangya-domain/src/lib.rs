@@ -4442,6 +4442,30 @@ pub struct QuestCounter {
     pub value: u32,
     /// Progress that completes the objective.
     pub target: u32,
+    /// When the objective cleared, if it has.
+    pub cleared_at: Option<SystemTime>,
+}
+
+/// Whether a quest row is a daily quest or an achievement.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum QuestKind {
+    /// A `QuestItem.iff` daily quest, offered then accepted.
+    Daily,
+    /// An `Achievement.iff` group, active from creation.
+    Achievement,
+}
+
+/// One counter's new value after a match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuestCounterProgress {
+    /// Per-player counter id.
+    pub counter_id: i64,
+    /// Value before; the update applies only if the stored value still equals it.
+    pub before: u32,
+    /// Value after.
+    pub after: u32,
+    /// Whether this update clears the objective.
+    pub cleared: bool,
 }
 
 /// One objective to create when a quest is accepted.
@@ -4460,9 +4484,11 @@ pub struct QuestObjective {
 pub struct PlayerQuest {
     /// Per-player quest id the client echoes back.
     pub id: i64,
-    /// Quest (`QuestItem.iff`) catalog id.
+    /// Daily quest or achievement.
+    pub kind: QuestKind,
+    /// Quest (`QuestItem.iff`) or achievement (`Achievement.iff`) catalog id.
     pub quest_type_id: u32,
-    /// Whether the player accepted it.
+    /// Whether the player accepted it; achievements are always accepted.
     pub accepted: bool,
     /// Progress counters; empty until accepted.
     pub counters: Vec<QuestCounter>,
@@ -4695,6 +4721,124 @@ pub struct GiftRecipient {
     pub nickname: String,
 }
 
+macro_rules! match_statistics {
+    ($($(#[$doc:meta])* $field:ident),* $(,)?) => {
+        /// One player's statistics from one settled match, as the client's `0x0006` report and
+        /// the server's own settlement supply them. Field meanings follow SuperSS-Dev's
+        /// `UserInfo` (`Game Server/TYPE/pangya_game_st.h:607-760`); a field the report does not
+        /// carry stays zero.
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        pub struct MatchStatisticsDelta {
+            $($(#[$doc])* pub $field: u32,)*
+            /// Score against par for the match (`media_score`).
+            pub score: i32,
+            /// Longest drive, in yards (`best_drive`).
+            pub best_drive: f32,
+            /// Longest holed putt (`best_long_putt`).
+            pub best_long_putt: f32,
+            /// Longest chip-in (`best_chip_in`).
+            pub best_chip_in: f32,
+        }
+
+        /// A player's lifetime statistics: sums of every recorded match, the three longest
+        /// distances as maxima (`UserInfo::add`, `pangya_game_st.h:614-712`).
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        pub struct PlayerStatistics {
+            $($(#[$doc])* pub $field: u64,)*
+            /// Summed score against par.
+            pub score: i64,
+            /// Longest drive ever.
+            pub best_drive: f32,
+            /// Longest holed putt ever.
+            pub best_long_putt: f32,
+            /// Longest chip-in ever.
+            pub best_chip_in: f32,
+        }
+
+        impl MatchStatisticsDelta {
+            /// Names of the summed counters, in declaration order; storage column names.
+            pub const COUNTERS: &'static [&'static str] = &[$(stringify!($field)),*];
+
+            /// The summed counters, in [`Self::COUNTERS`] order.
+            #[must_use]
+            pub fn counters(&self) -> Vec<u32> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        impl PlayerStatistics {
+            /// Builds totals from summed counters in [`MatchStatisticsDelta::COUNTERS`] order.
+            /// Returns `None` when the count does not match.
+            #[must_use]
+            pub fn from_counters(
+                counters: &[u64],
+                score: i64,
+                best_drive: f32,
+                best_long_putt: f32,
+                best_chip_in: f32,
+            ) -> Option<Self> {
+                let mut values = counters.iter().copied();
+                let totals = Self {
+                    $($field: values.next()?,)*
+                    score,
+                    best_drive,
+                    best_long_putt,
+                    best_chip_in,
+                };
+                values.next().is_none().then_some(totals)
+            }
+        }
+    };
+}
+
+match_statistics! {
+    /// Strokes, putts excluded (`tacada`).
+    strokes,
+    /// Putts (`putt`).
+    putts,
+    /// Match time in seconds (`tempo`).
+    play_time_seconds,
+    /// Time spent on shots in seconds (`tempo_tacada`).
+    shot_time_seconds,
+    /// Pangya-timed shots (`acerto_pangya`).
+    pangya_shots,
+    /// Shot timeouts (`timeout`).
+    timeouts,
+    /// Out of bounds (`ob`).
+    out_of_bounds,
+    /// Total ball travel in yards (`total_distancia`).
+    distance,
+    /// Holes played (`hole`).
+    holes,
+    /// Holes not finished: give-ups and holes the opponent won outright (`hole_in`).
+    holes_unfinished,
+    /// Holes in one (`hio`).
+    hole_in_ones,
+    /// Albatrosses (`albatross`).
+    albatrosses,
+    /// Bunker shots (`bunker`).
+    bunkers,
+    /// Fairways hit (`fairway`).
+    fairways,
+    /// Holes finished with a putt (`putt_in`).
+    putt_ins,
+    /// Games played (`jogado`).
+    games_played,
+    /// Games quit (`quitado`).
+    games_quit,
+    /// Games lost to a disconnect (`disconnect`).
+    disconnects,
+}
+
+/// The result of recording one match's statistics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatchStatisticsRecorded {
+    /// Lifetime totals after the match.
+    pub totals: PlayerStatistics,
+    /// The match was already recorded for this player; nothing changed.
+    pub replayed: bool,
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -4709,6 +4853,28 @@ pub trait PlayerRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<RecentPlayer>, RepositoryError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Adds one match's statistics to the player's lifetime totals, once per
+    /// `(match, account)`: a replay returns the stored totals unchanged.
+    fn record_match_statistics(
+        &self,
+        _account_id: AccountId,
+        _match_id: MatchId,
+        _delta: MatchStatisticsDelta,
+    ) -> RepositoryFuture<'_, Result<MatchStatisticsRecorded, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(MatchStatisticsRecorded {
+            totals: PlayerStatistics::default(),
+            replayed: false,
+        })))
+    }
+
+    /// Loads the player's lifetime statistics; zero for a player with none recorded.
+    fn load_player_statistics(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<PlayerStatistics, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(PlayerStatistics::default())))
     }
 
     /// Records one encounter, retaining at most [`MAX_RECENT_PLAYERS`] newest distinct accounts.
@@ -4834,6 +5000,34 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Err(RepositoryError::Storage(
             StorageFault::Unsupported,
         ))))
+    }
+
+    /// Creates the player's achievements once, one counter per objective. A later call with an
+    /// account that already has achievements changes nothing.
+    fn ensure_achievements(
+        &self,
+        _account_id: AccountId,
+        _achievements: Vec<(u32, Vec<QuestObjective>)>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Loads every quest and achievement with its counters.
+    fn load_quest_progress(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<PlayerQuest>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Applies counter progress in one transaction, marking achievements whose objectives all
+    /// cleared as completed. An update whose `before` no longer matches is skipped.
+    fn apply_quest_progress(
+        &self,
+        _account_id: AccountId,
+        _progress: Vec<QuestCounterProgress>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Removes the named quests and their counters, returning them as they were.

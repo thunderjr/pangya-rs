@@ -64,7 +64,7 @@ The client expects this order. Each `write` is a separate packet.
 11. card inventory
 12. `0x004d` server channel list
 
-The Card Holic frames are sent after the channel list, where both card-aware references put
+The Card Holic frames are sent after the channel list and the achievement lists, where both card-aware references put
 them: `0x0138` card inventory, the empty `0x0136` marker, then `0x0137` equipped cards (SuperSS
 `GAME/login_task.cpp:164-171`, K4T `Functions/LoginCoreSystem.cs:183-189`). Cards are listed
 there only, never in the `0x0073` warehouse.

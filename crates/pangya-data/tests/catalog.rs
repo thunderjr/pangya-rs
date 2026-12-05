@@ -539,3 +539,81 @@ fn pak_width_part_and_quest_tables_read_their_own_layout() {
     assert_eq!(catalog.daily_quests().len(), 1);
     fs::remove_dir_all(base).expect("cleanup");
 }
+
+#[test]
+fn pak_achievement_and_course_tables_read_their_own_layout() {
+    let base = std::env::temp_dir().join(format!("pangya-catalog-ach-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let word = |record: &mut Vec<u8>, offset: usize, value: u32| {
+        record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &client_table(&base, filename, kind, 16, &[client_record(type_id, 16)]);
+    }
+    // Shaped like the PAK's first row: nine objectives listed highest first, the last of them
+    // the base whose counter the others accumulate into.
+    let mut achievement = client_record(0x4c00_0001, pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES);
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_BASE_OBJECTIVE_OFFSET,
+        0x7480_02bc,
+    );
+    for (slot, objective) in (0x7480_02bc..=0x7480_02c4_u32).rev().enumerate() {
+        word(
+            &mut achievement,
+            pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET + 4 * slot,
+            objective,
+        );
+    }
+    let mut unbased = client_record(0x4c00_0002, pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES);
+    word(
+        &mut unbased,
+        pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET,
+        0x7480_0300,
+    );
+    let empty = client_record(0x4c00_0003, pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES);
+    manifest += &client_table(
+        &base,
+        "achievement.bin",
+        "achievement",
+        pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES,
+        &[achievement, unbased, empty],
+    );
+    let mut course = client_record(0x2800_0002, pangya_data::CLIENT_PAK_COURSE_RECORD_BYTES);
+    let pars = [4, 3, 4, 4, 5, 4, 3, 4, 5, 4, 5, 4, 3, 4, 4, 3, 5, 4];
+    let at = pangya_data::CLIENT_PAK_COURSE_HOLE_PARS_OFFSET;
+    course[at..at + 18].copy_from_slice(&pars);
+    let placeholder = client_record(0x2800_0011, pangya_data::CLIENT_PAK_COURSE_RECORD_BYTES);
+    manifest += &client_table(
+        &base,
+        "course.bin",
+        "course",
+        pangya_data::CLIENT_PAK_COURSE_RECORD_BYTES,
+        &[course, placeholder],
+    );
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("pak catalog");
+    let achievements = catalog.achievements();
+    assert_eq!(achievements.len(), 2, "an objective-less row is skipped");
+    assert_eq!(achievements[0].type_id, ItemTypeId::new(0x4c00_0001));
+    assert_eq!(
+        achievements[0].base_objective,
+        Some(ItemTypeId::new(0x7480_02bc))
+    );
+    assert_eq!(
+        achievements[0].objectives.first(),
+        Some(&ItemTypeId::new(0x7480_02c4))
+    );
+    assert_eq!(achievements[0].objectives.len(), 9);
+    assert_eq!(achievements[1].base_objective, None);
+    assert_eq!(catalog.course_hole_pars(2), Some(pars));
+    assert_eq!(catalog.course_hole_pars(0x11), None, "placeholder row");
+    assert_eq!(catalog.course_hole_pars(5), None, "absent row");
+    fs::remove_dir_all(base).expect("cleanup");
+}

@@ -198,6 +198,39 @@ pub struct QuestDefinition {
     pub rewards: Vec<(u32, u32)>,
 }
 
+/// Record width of the PAK `Achievement.iff`: SuperSS-Dev's `IFF::Achievement` after a 168-byte
+/// base — `typeid_quest_index` at `0xa8`, `achievement_tipo`, `quest_name[10][129]`, `s_unknown`,
+/// then `quest_typeid[10]` at [`CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET`] and `l_unknown`
+/// (`data_iff.h:193-203`).
+pub const CLIENT_ACHIEVEMENT_RECORD_BYTES: usize = 1512;
+/// PAK `Achievement.iff`: the objective whose counter the others share (`typeid_quest_index`).
+pub const CLIENT_ACHIEVEMENT_BASE_OBJECTIVE_OFFSET: usize = 0xa8;
+/// PAK `Achievement.iff`: objective (`QuestStuff.iff`) ids.
+pub const CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET: usize = 0x5bc;
+/// PAK `Achievement.iff`: objective slots.
+pub const CLIENT_ACHIEVEMENT_OBJECTIVE_SLOTS: usize = 10;
+
+/// Record width of the PAK `Course.iff`: SuperSS-Dev's `IFF::Course` after a 168-byte base —
+/// `mpet[40]`, `gbin[40]`, `star`, `xml[43]`, `rate_pang`, `seq[40]`, two `BonusPangScore`
+/// blocks, then `par_score_hole { par_hole[18], min_score_hole[18], max_score_hole[18] }`
+/// (`Projeto IOCP/TYPE/data_iff.h`, `struct Course`).
+pub const CLIENT_PAK_COURSE_RECORD_BYTES: usize = 440;
+/// PAK `Course.iff`: `par_score_hole.par_hole[18]`.
+pub const CLIENT_PAK_COURSE_HOLE_PARS_OFFSET: usize = 384;
+/// `iff::COURSE` type ids are `0x28000000` plus the zero-based wire course ordinal.
+const COURSE_TYPE_ID_BASE: u32 = 0x2800_0000;
+
+/// One achievement definition read from `Achievement.iff`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AchievementDefinition {
+    /// Achievement catalog id.
+    pub type_id: ItemTypeId,
+    /// Objective whose counter accumulates for every level, when the achievement has one.
+    pub base_objective: Option<ItemTypeId>,
+    /// Objective (`QuestStuff.iff`) ids, in record order.
+    pub objectives: Vec<ItemTypeId>,
+}
+
 /// Reads a little-endian `u32` at a full-record offset from a client record's opaque tail.
 fn record_word(record: &CatalogRecord, offset: usize) -> Option<u32> {
     let start = offset.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
@@ -277,6 +310,8 @@ pub enum CatalogKind {
     QuestItem,
     /// Quest objectives and reward bundles (`QuestStuff.iff`). Not an item family; optional.
     QuestStuff,
+    /// Achievement definitions (`Achievement.iff`). Not an item family; optional.
+    Achievement,
 }
 
 /// One versioned manifest entry.
@@ -820,6 +855,58 @@ impl Catalog {
         })
     }
 
+    /// Per-hole par of a course, indexed by hole number minus one, from the PAK `Course.iff`.
+    ///
+    /// SuperSS-Dev scores every hole against this table (`Game Server/GAME/hole.cpp:243-247`).
+    /// `course` is the zero-based wire ordinal. A course whose row is absent, has another width
+    /// or carries no pars (the table's placeholder rows) yields `None`.
+    #[must_use]
+    pub fn course_hole_pars(&self, course: u8) -> Option<[u8; 18]> {
+        let record = self.record(
+            CatalogKind::Course,
+            ItemTypeId::new(COURSE_TYPE_ID_BASE | u32::from(course)),
+        )?;
+        if record_width(record) != CLIENT_PAK_COURSE_RECORD_BYTES {
+            return None;
+        }
+        let start = CLIENT_PAK_COURSE_HOLE_PARS_OFFSET.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+        let pars: [u8; 18] = record.opaque.get(start..start + 18)?.try_into().ok()?;
+        pars.iter()
+            .all(|par| (1..=10).contains(par))
+            .then_some(pars)
+    }
+
+    /// Every achievement with at least one objective, in catalog order.
+    ///
+    /// SuperSS-Dev creates one achievement per `Achievement.iff` row for every player
+    /// (`Game Server/UTIL/mgr_achievement.cpp:125-131`). Only the PAK record width is known; any
+    /// other width yields no achievements rather than guessed objectives.
+    #[must_use]
+    pub fn achievements(&self) -> Vec<AchievementDefinition> {
+        self.0
+            .records
+            .get(&CatalogKind::Achievement)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|record| record_width(record) == CLIENT_ACHIEVEMENT_RECORD_BYTES)
+            .filter_map(|record| {
+                let mut objectives = Vec::new();
+                for slot in 0..CLIENT_ACHIEVEMENT_OBJECTIVE_SLOTS {
+                    let id = record_word(record, CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET + 4 * slot)?;
+                    if id != 0 {
+                        objectives.push(ItemTypeId::new(id));
+                    }
+                }
+                let base = record_word(record, CLIENT_ACHIEVEMENT_BASE_OBJECTIVE_OFFSET)?;
+                (!objectives.is_empty()).then(|| AchievementDefinition {
+                    type_id: record.type_id,
+                    base_objective: (base != 0).then(|| ItemTypeId::new(base)),
+                    objectives,
+                })
+            })
+            .collect()
+    }
+
     /// Every daily quest the server may offer, in catalog order.
     ///
     /// SuperSS-Dev offers rows whose type id's third byte is below `0x40`
@@ -1137,7 +1224,8 @@ fn client_definition(
         | CatalogKind::Course
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
-        | CatalogKind::QuestStuff => return Ok(None),
+        | CatalogKind::QuestStuff
+        | CatalogKind::Achievement => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1250,9 +1338,12 @@ impl CatalogKind {
     #[must_use]
     pub const fn authorable_client_table(self) -> Option<&'static str> {
         match self {
-            Self::Character | Self::Course | Self::Enchant | Self::QuestItem | Self::QuestStuff => {
-                None
-            }
+            Self::Character
+            | Self::Course
+            | Self::Enchant
+            | Self::QuestItem
+            | Self::QuestStuff
+            | Self::Achievement => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -1298,6 +1389,9 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         // bits; measured across every row of the U.S. 851 tables.
         CatalogKind::QuestItem => &[0x78],
         CatalogKind::QuestStuff => &[0x74],
+        // `iff::ACHIEVEMENT` (`0x13`) shifted into the top six bits, as pangbox's known-good
+        // `0x4c80002d` group id and every row of the U.S. PAK table show.
+        CatalogKind::Achievement => &[0x4c],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -1420,7 +1514,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::SetItem
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
-        | CatalogKind::QuestStuff => return Err(CatalogError::Manifest),
+        | CatalogKind::QuestStuff
+        | CatalogKind::Achievement => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -1485,7 +1580,8 @@ fn parse_v2_definition(
         | CatalogKind::SetItem
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
-        | CatalogKind::QuestStuff => return Err(CatalogError::Manifest),
+        | CatalogKind::QuestStuff
+        | CatalogKind::Achievement => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -1699,6 +1795,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::Enchant => 15,
         CatalogKind::QuestItem => 16,
         CatalogKind::QuestStuff => 17,
+        CatalogKind::Achievement => 18,
     }
 }
 

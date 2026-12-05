@@ -113,9 +113,13 @@ SERVER_TABLE_KINDS = {
     "Enchant.iff": "enchant",
     # Not shop tables either: daily quest definitions and their objectives/reward bundles
     # (client 0x0151-0x0154, issue #8). Shipped verbatim; without them the daily lineup is empty.
-    # Seventeen tables, under the server's 24-file manifest bound.
     "QuestItem.iff": "quest_item",
     "QuestStuff.iff": "quest_stuff",
+    # Achievement definitions (client 0x0157, login 0x021D/0x021E, issue #9): each row lists the
+    # QuestStuff.iff objectives a player's achievement tracks. Shipped verbatim; without it the
+    # achievement window is empty and matches advance daily quests only.
+    # Eighteen tables, under the server's 24-file manifest bound.
+    "Achievement.iff": "achievement",
 }
 
 
