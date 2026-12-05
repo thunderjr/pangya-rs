@@ -47,9 +47,11 @@ impl PgRepository {
             transaction.commit().await.map_err(economy_db_error)?;
             return Ok(EconomyCommit::Replayed(result));
         }
-        let price = match request.definition.sale {
-            ItemSale::Pang(price) if price > 0 => price,
-            // A Cookie row is not a Pang purchase; Cookie payments are not taken.
+        // A Cookie row is paid from the Cookie balance (`profiles.points`), a Pang row from
+        // Pang; either way a zero price is not a purchase.
+        let (cookie, price) = match request.definition.sale {
+            ItemSale::Pang(price) if price > 0 => (false, price),
+            ItemSale::Cookie(price) if price > 0 => (true, price),
             ItemSale::NotSold | ItemSale::Pang(_) | ItemSale::Cookie(_) => {
                 return Err(EconomyError::Invalid);
             }
@@ -73,12 +75,27 @@ impl PgRepository {
         let total_i64 = i64::try_from(total).map_err(|_| EconomyError::ArithmeticOverflow)?;
         lock_economy_account(&mut transaction, request.account_id).await?;
         let pang = lock_profile_pang(&mut transaction, request.account_id).await?;
-        if pang < total_i64 {
-            return Err(EconomyError::InsufficientPang);
-        }
-        let balance_after = pang
-            .checked_sub(total_i64)
-            .ok_or(EconomyError::ArithmeticOverflow)?;
+        // `InsufficientPang` reports a short balance in the row's own currency.
+        let (balance_after, cookie_after) = if cookie {
+            let points: i64 =
+                sqlx::query_scalar("SELECT points FROM profiles WHERE account_id = $1 FOR UPDATE")
+                    .bind(request.account_id.get())
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(economy_db_error)?;
+            if points < total_i64 {
+                return Err(EconomyError::InsufficientPang);
+            }
+            (pang, Some(points - total_i64))
+        } else {
+            if pang < total_i64 {
+                return Err(EconomyError::InsufficientPang);
+            }
+            let after = pang
+                .checked_sub(total_i64)
+                .ok_or(EconomyError::ArithmeticOverflow)?;
+            (after, None)
+        };
         let class = inventory_class_text(request.definition.kind)?;
         let (inventory_id, quantity_before, quantity_after, durability_after) = match request
             .definition
@@ -160,36 +177,52 @@ impl PgRepository {
                 }
             }
         };
-        sqlx::query!(
-            "UPDATE profiles SET pang = $2, updated_at = now() WHERE account_id = $1",
-            request.account_id.get(),
-            balance_after
+        sqlx::query(
+            "UPDATE profiles SET pang = $2, points = COALESCE($3, points), updated_at = now() \
+             WHERE account_id = $1",
         )
+        .bind(request.account_id.get())
+        .bind(balance_after)
+        .bind(cookie_after)
         .execute(&mut *transaction)
         .await
         .map_err(economy_db_error)?;
         insert_purchase_operation(
             &mut transaction,
             &request,
-            inventory_id,
-            quantity_after,
-            durability_after,
+            (inventory_id, quantity_after, durability_after),
             balance_after,
-            total_i64,
+            if cookie { 0 } else { total_i64 },
+            cookie_after.map(|after| (total_i64, after)),
         )
         .await?;
-        sqlx::query!(
-            "INSERT INTO shop_currency_ledger \
-             (operation_id, account_id, delta, reason, balance_after) \
-             VALUES ($1, $2, $3, 'purchase', $4)",
-            request.operation_id.get(),
-            request.account_id.get(),
-            -total_i64,
-            balance_after
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(economy_db_error)?;
+        if let Some(after) = cookie_after {
+            sqlx::query(
+                "INSERT INTO cookie_ledger \
+                 (operation_id, account_id, delta, reason, balance_after) \
+                 VALUES ($1, $2, $3, 'purchase', $4)",
+            )
+            .bind(request.operation_id.get())
+            .bind(request.account_id.get())
+            .bind(-total_i64)
+            .bind(after)
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        } else {
+            sqlx::query!(
+                "INSERT INTO shop_currency_ledger \
+                 (operation_id, account_id, delta, reason, balance_after) \
+                 VALUES ($1, $2, $3, 'purchase', $4)",
+                request.operation_id.get(),
+                request.account_id.get(),
+                -total_i64,
+                balance_after
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        }
         let durability_delta = durability_after;
         sqlx::query!(
             "INSERT INTO item_ledger \
@@ -1402,29 +1435,30 @@ fn replay_repair(
 async fn insert_purchase_operation(
     transaction: &mut Transaction<'_, Postgres>,
     request: &PurchaseRequest,
-    inventory_id: i64,
-    quantity_after: i64,
-    durability: Option<i64>,
+    (inventory_id, quantity_after, durability): (i64, i64, Option<i64>),
     balance_after: i64,
     cost: i64,
+    cookie: Option<(i64, i64)>,
 ) -> Result<(), EconomyError> {
-    sqlx::query!(
+    sqlx::query(
         "INSERT INTO economy_operations \
          (operation_id, account_id, command, catalog_sha256, request_type_id, request_quantity, \
           result_inventory_id, result_type_id, result_quantity, result_durability, \
-          result_pang_balance, result_pang_cost) \
-         VALUES ($1, $2, 'purchase', $3, $4, $5, $6, $4, $7, $8, $9, $10)",
-        request.operation_id.get(),
-        request.account_id.get(),
-        request.catalog.as_bytes().as_slice(),
-        i64::from(request.definition.type_id.get()),
-        i64::from(request.quantity),
-        inventory_id,
-        quantity_after,
-        durability,
-        balance_after,
-        cost
+          result_pang_balance, result_pang_cost, result_cookie_cost, result_cookie_balance) \
+         VALUES ($1, $2, 'purchase', $3, $4, $5, $6, $4, $7, $8, $9, $10, $11, $12)",
     )
+    .bind(request.operation_id.get())
+    .bind(request.account_id.get())
+    .bind(request.catalog.as_bytes().as_slice())
+    .bind(i64::from(request.definition.type_id.get()))
+    .bind(i64::from(request.quantity))
+    .bind(inventory_id)
+    .bind(quantity_after)
+    .bind(durability)
+    .bind(balance_after)
+    .bind(cost)
+    .bind(cookie.map(|(cost, _)| cost))
+    .bind(cookie.map(|(_, balance)| balance))
     .execute(&mut **transaction)
     .await
     .map_err(economy_db_error)?;

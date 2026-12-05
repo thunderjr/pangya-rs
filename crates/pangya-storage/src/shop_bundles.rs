@@ -10,7 +10,7 @@
 use super::*;
 use pangya_domain::{
     ItemDurability, ItemStacking, ShopBundleGranted, ShopBundleOutcome, ShopBundlePurchase,
-    ShopBundleRefusal,
+    ShopBundleRefusal, ShopCurrency,
 };
 
 type StoredBundle = (i64, i64, Vec<i64>, Vec<i64>, Vec<i64>);
@@ -86,13 +86,15 @@ impl PgRepository {
             return refused(ShopBundleRefusal::Invalid);
         }
         let price = i64::try_from(purchase.price).map_err(|_| RepositoryError::CorruptData)?;
-        let pang: i64 =
-            sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1 FOR UPDATE")
+        let cookie = purchase.currency == ShopCurrency::Cookie;
+        let (pang, points): (i64, i64) =
+            sqlx::query_as("SELECT pang, points FROM profiles WHERE account_id = $1 FOR UPDATE")
                 .bind(account)
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(repository_db_error)?;
-        if pang < price {
+        // `InsufficientPang` reports a short balance in the row's own currency.
+        if (if cookie { points } else { pang }) < price {
             return refused(ShopBundleRefusal::InsufficientPang);
         }
         let mut granted = Vec::with_capacity(purchase.grants.len());
@@ -280,21 +282,30 @@ impl PgRepository {
         if granted.is_empty() {
             return refused(ShopBundleRefusal::AlreadyOwned);
         }
-        let balance = pang - price;
-        sqlx::query("UPDATE profiles SET pang = $2, updated_at = now() WHERE account_id = $1")
-            .bind(account)
-            .bind(balance)
-            .execute(&mut *transaction)
-            .await
-            .map_err(repository_db_error)?;
+        let (balance, cookie_balance) = if cookie {
+            (pang, Some(points - price))
+        } else {
+            (pang - price, None)
+        };
+        sqlx::query(
+            "UPDATE profiles SET pang = $2, points = COALESCE($3, points), updated_at = now() \
+             WHERE account_id = $1",
+        )
+        .bind(account)
+        .bind(balance)
+        .bind(cookie_balance)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
         let column = |pick: fn(&ShopBundleGranted) -> i64| -> Vec<i64> {
             granted.iter().map(pick).collect()
         };
         sqlx::query(
             "INSERT INTO shop_bundle_purchases \
              (operation_id, account_id, sold_item_type_id, pang_cost, result_pang_balance, \
-              granted_item_type_ids, granted_ids, granted_quantities) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+              granted_item_type_ids, granted_ids, granted_quantities, currency, \
+              result_cookie_balance) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(operation)
         .bind(account)
@@ -304,6 +315,8 @@ impl PgRepository {
         .bind(column(|row| i64::from(row.type_id)))
         .bind(column(|row| row.id))
         .bind(column(|row| i64::from(row.quantity_after)))
+        .bind(purchase.currency.as_str())
+        .bind(cookie_balance)
         .execute(&mut *transaction)
         .await
         .map_err(repository_db_error)?;

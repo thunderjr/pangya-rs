@@ -806,8 +806,8 @@ pub enum ItemSale {
     /// Authoritative Pang unit price.
     Pang(u64),
     /// Authoritative Cookie unit price: a row the client's shop draws as a cash item
-    /// (`0x68` bit 0, SuperSS-Dev `IFF::ShopDados::is_cash`). The server does not take Cookie
-    /// payments yet, so it refuses these.
+    /// (`0x68` bit 0, SuperSS-Dev `IFF::ShopDados::is_cash`), paid from the Cookie balance
+    /// (`profiles.points`).
     Cookie(u64),
 }
 
@@ -5728,8 +5728,10 @@ pub struct ShopBundlePurchase {
     pub operation_id: EconomyOperationId,
     /// The catalog id the client bought.
     pub sold: ItemTypeId,
-    /// Total pang charged.
+    /// Total charged, in `currency`.
     pub price: u64,
+    /// The currency the sold row is priced in.
+    pub currency: ShopCurrency,
     /// What it grants, in order.
     pub grants: Vec<ShopBundleGrant>,
 }

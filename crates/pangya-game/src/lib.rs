@@ -80,7 +80,7 @@ use pangya_domain::{BoxOpen, MailAttachment};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
-use pangya_domain::{ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase};
+use pangya_domain::{ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase, ShopCurrency};
 use pangya_login::{
     CapacityRegistry, FixedWindowLimiter, KeyedCapacityGuard, KeyedCapacityRegistry, RateDecision,
     RegistryError, RegistryGuard, generate_handover, parse_handover,
@@ -10568,7 +10568,7 @@ where
             let single_row = matches!(
                 definition.kind,
                 ItemKind::ClubSet | ItemKind::Ball | ItemKind::CharacterPart | ItemKind::Consumable
-            ) && definition.pang_price().is_some_and(|price| price > 0);
+            ) && definition.price().is_some_and(|(_, price)| price > 0);
             if !single_row {
                 let Some(bundle) = self.retail_shop_bundle(
                     account_id,
@@ -10597,7 +10597,13 @@ where
                     tracing::debug!(stage = "too_many_rows", rows, "retail purchase refused");
                     return self.refuse_retail_purchase(framed, account_id).await;
                 }
-                let price = bundle.price;
+                // The Pang spent frame counts Pang only; a Cookie bundle shows in the Cookie
+                // balance sent after it.
+                let price = if bundle.currency == ShopCurrency::Pang {
+                    bundle.price
+                } else {
+                    0
+                };
                 match timeout(
                     economy.command_timeout,
                     self.repository.purchase_shop_bundle(bundle),
@@ -10726,7 +10732,8 @@ where
         definition: &ItemDefinition,
         quantity: u32,
     ) -> Option<ShopBundlePurchase> {
-        let unit_price = definition.pang_price()?;
+        // Pang or Cookie: the storage side debits the balance the row is priced in.
+        let (currency, unit_price) = definition.price()?;
         let grant = |content: ItemDefinition, quantity: u32| {
             let hair_dye = if content.kind == ItemKind::HairStyle {
                 Some(self.catalog.hair_dye(content.type_id)?)
@@ -10775,6 +10782,7 @@ where
             operation_id,
             sold: definition.type_id,
             price: unit_price.checked_mul(u64::from(units))?,
+            currency,
             grants,
         })
     }
