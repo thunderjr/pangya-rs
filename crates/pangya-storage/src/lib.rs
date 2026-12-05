@@ -51,6 +51,7 @@ use uuid::Uuid;
 
 mod admin;
 mod caddies;
+mod cards;
 mod economy;
 mod magic_box;
 mod mail;

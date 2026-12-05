@@ -488,6 +488,99 @@ impl CatalogRecord {
     }
 }
 
+/// U.S. `Card.iff` record width.
+pub const CLIENT_CARD_RECORD_BYTES: usize = 336;
+/// Rarity byte in a U.S. `Card.iff` record.
+pub const CLIENT_CARD_RARITY_OFFSET: usize = 0x98;
+/// Book volume (`u16`) in a U.S. `Card.iff` record.
+pub const CLIENT_CARD_VOLUME_OFFSET: usize = 330;
+
+/// What a card is, from the six bits under its group (SuperSS `Card::CARD_SUB_TYPE`,
+/// `Projeto IOCP/TYPE/data_iff.h:682-689`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CardKind {
+    /// Character card.
+    Character,
+    /// Caddie card.
+    Caddie,
+    /// Special (timed or instant effect) card.
+    Special,
+    /// Card pack or ticket.
+    Pack,
+    /// Card box.
+    BoxPack,
+    /// NPC card.
+    Npc,
+}
+
+impl CardKind {
+    /// Decodes the kind from a card type id, `(id & !0xFC00_0000) >> 22`.
+    #[must_use]
+    pub const fn from_type_id(type_id: ItemTypeId) -> Option<Self> {
+        match (type_id.get() & !0xfc00_0000) >> 22 {
+            0 => Some(Self::Character),
+            1 => Some(Self::Caddie),
+            2 => Some(Self::Special),
+            3 => Some(Self::Pack),
+            4 => Some(Self::BoxPack),
+            5 => Some(Self::Npc),
+            _ => None,
+        }
+    }
+
+    /// Whether a pack can yield this kind.
+    #[must_use]
+    pub const fn is_drawable(self) -> bool {
+        !matches!(self, Self::Pack | Self::BoxPack)
+    }
+}
+
+/// Card rarity (SuperSS `CARD_TYPE`, `Game Server/TYPE/card_type.hpp:19-24`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum CardRarity {
+    /// Normal.
+    Normal,
+    /// Rare.
+    Rare,
+    /// Super rare.
+    SuperRare,
+    /// Secret.
+    Secret,
+}
+
+/// One card's catalog facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardInfo {
+    /// Kind, from the type id.
+    pub kind: CardKind,
+    /// Rarity.
+    pub rarity: CardRarity,
+    /// Book (pack volume) the card belongs to; 0 for packs and tickets.
+    pub volume: u16,
+}
+
+fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
+    if record_width(record) != CLIENT_CARD_RECORD_BYTES {
+        return None;
+    }
+    let base = CLIENT_TYPE_ID_OFFSET + 4;
+    let rarity = match *record.opaque.get(CLIENT_CARD_RARITY_OFFSET - base)? {
+        0 => CardRarity::Normal,
+        1 => CardRarity::Rare,
+        2 => CardRarity::SuperRare,
+        3 => CardRarity::Secret,
+        _ => return None,
+    };
+    let volume = record
+        .opaque
+        .get(CLIENT_CARD_VOLUME_OFFSET - base..CLIENT_CARD_VOLUME_OFFSET - base + 2)?;
+    Some(CardInfo {
+        kind: CardKind::from_type_id(type_id)?,
+        rarity,
+        volume: u16::from_le_bytes([volume[0], volume[1]]),
+    })
+}
+
 #[derive(Debug)]
 struct CatalogInner {
     records: BTreeMap<CatalogKind, BTreeMap<u32, CatalogRecord>>,
@@ -794,6 +887,37 @@ impl Catalog {
             *slot = u16::from_le_bytes([*bytes.get(2 * index)?, *bytes.get(2 * index + 1)?]);
         }
         Some(slots)
+    }
+
+    /// Returns what kind of card `type_id` is, its rarity and the book it belongs to.
+    ///
+    /// Only the U.S. `Card.iff` layout is read (336-byte records, measured against the shipped
+    /// U.S. 851 table): the rarity byte sits right after the 152-byte shared base and the book
+    /// volume 330 bytes in, matching SuperSS-Dev's field order for `Card` (`Projeto IOCP/TYPE/
+    /// data_iff.h:680-705`) once its wider Japanese base and trailing flags are accounted for.
+    /// The kind comes from the type id itself (`UTIL/iff.cpp:515-517`).
+    #[must_use]
+    pub fn card(&self, type_id: ItemTypeId) -> Option<CardInfo> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::Card, type_id)?;
+        card_info(type_id, record)
+    }
+
+    /// Every card in the catalog that can be drawn from a pack: the playable kinds, never packs.
+    pub fn drawable_cards(&self) -> impl Iterator<Item = (ItemTypeId, CardInfo)> + '_ {
+        let table = if self.0.manifest_version == CLIENT_MANIFEST_VERSION {
+            self.0.records.get(&CatalogKind::Card)
+        } else {
+            None
+        };
+        table.into_iter().flat_map(|records| {
+            records.values().filter_map(|record| {
+                let info = card_info(record.type_id, record)?;
+                info.kind.is_drawable().then_some((record.type_id, info))
+            })
+        })
     }
 
     /// Returns the Pang price of raising `stat` from `level` to `level + 1`.

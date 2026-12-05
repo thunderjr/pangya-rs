@@ -21,6 +21,7 @@ mod social;
 mod us852_achievement;
 mod us852_bootstrap;
 mod us852_caddie;
+mod us852_card;
 mod us852_character;
 mod us852_inventory;
 mod us852_mail;
@@ -149,6 +150,10 @@ pub use us852_caddie::{
     MAX_RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_FAILED, RetailCaddieHolidayNotice,
     RetailCaddieHolidayPaid, RetailCaddieHolidayPay, RetailMagicBoxExchange,
     RetailMagicBoxIngredient, RetailMagicBoxResult,
+};
+pub use us852_card::{
+    MAX_RETAIL_CARD_ENTRIES, RetailCard, RetailCardInventory, RetailCardMarker, RetailCardPackOpen,
+    RetailCardPackOpened, RetailEquippedCards,
 };
 pub use us852_character::{
     RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES, RETAIL_MASTERY_CARD_FAILED,

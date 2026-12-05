@@ -63,7 +63,7 @@ const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short
 /// product deadlines, so a missing expected packet fails deterministically instead of hanging.
 /// Frames the retail bootstrap emits before the client is in the lobby.
-const RETAIL_BOOTSTRAP_FRAMES: usize = 13;
+const RETAIL_BOOTSTRAP_FRAMES: usize = 16;
 
 const E2E_RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -6494,13 +6494,17 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
         opcodes,
         vec![
             0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x021d, 0x021e,
-            0x0095, 0x0096
+            0x0138, 0x0136, 0x0137, 0x0095, 0x0096
         ]
     );
     // This catalog ships no Achievement.iff and the player has no quests yet: each list is one
     // packet with nothing pending (PacketDoc `server/021d.ksy`, `021e.ksy`).
     assert_eq!(seen[9].1, vec![0; 12]);
     assert_eq!(seen[10].1, vec![0; 12]);
+    // Card Holic (issue #5): no cards owned, so an empty inventory and an empty equipped list.
+    assert_eq!(seen[11].1, vec![0, 0, 0, 0, 0, 0]);
+    assert!(seen[12].1.is_empty());
+    assert_eq!(seen[13].1, vec![0, 0]);
 
     // The three control frames are progress ticks 0..2.
     for (index, expected) in [0_u8, 1, 2].into_iter().enumerate() {
@@ -11886,6 +11890,286 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
         .await
         .expect("left");
     assert_eq!(left, 1);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+const CARD_PACK_ONE: u32 = 0x7cc0_0000;
+const CARD_GOLD_TICKET: u32 = 0x7cc0_0001;
+/// The volume-1 cards, by rarity; the volume-2 card can only come from a ticket.
+const CARDS_BOOK_ONE: [u32; 4] = [0x7c00_0000, 0x7c00_0001, 0x7c00_0002, 0x7c00_0003];
+const CARD_BOOK_TWO: u32 = 0x7c40_0000;
+
+/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
+/// (one of each rarity) and one book-two caddie card, laid out as the U.S. `Card.iff` is: 336-byte
+/// records, rarity at 0x98, volume at 330.
+fn card_catalog(tag: &str) -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-cards-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let card = |type_id: u32, rarity: u8, volume: u16| {
+        let mut row = record(type_id, pangya_data::CLIENT_CARD_RECORD_BYTES);
+        row[pangya_data::CLIENT_CARD_RARITY_OFFSET] = rarity;
+        row[pangya_data::CLIENT_CARD_VOLUME_OFFSET..pangya_data::CLIENT_CARD_VOLUME_OFFSET + 2]
+            .copy_from_slice(&volume.to_le_bytes());
+        row
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        16,
+        &[record(0x1000_0000, 16)],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut consumable = record(0x1800_0000, 208);
+    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&100_u32.to_le_bytes());
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    let mut cards = vec![
+        card(CARD_PACK_ONE, 0, 0),
+        card(CARD_GOLD_TICKET, 0, 0),
+        card(CARD_BOOK_TWO, 0, 2),
+    ];
+    for (rarity, type_id) in CARDS_BOOK_ONE.into_iter().enumerate() {
+        cards.push(card(type_id, u8::try_from(rarity).expect("rarity"), 1));
+    }
+    manifest += &stat_client_table(
+        &base,
+        "card.bin",
+        "card",
+        pangya_data::CLIENT_CARD_RECORD_BYTES,
+        &cards,
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("card catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Issue #5: the Card Holic inventory arrives at login, and opening a pack consumes it, draws
+/// three distinct cards from its book, persists them and answers `0x0154`; a replayed frame
+/// returns the same draw, a ticket yields one card, and a pack the player does not hold fails
+/// with SuperSS's single code.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
+    let owner = create_account(&pool, "CardOwner", 0, 0x1000_0000).await;
+    let mut pack_ids = Vec::new();
+    for (key, type_id) in [
+        ("e2e.card.pack", CARD_PACK_ONE),
+        ("e2e.card.ticket", CARD_GOLD_TICKET),
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, 1, 'card') RETURNING id",
+        )
+        .bind(owner.account.id.get())
+        .bind(i64::from(type_id))
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .expect("card row");
+        pack_ids.push(u32::try_from(id).expect("id"));
+    }
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            card_catalog("packs"),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("card service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        owner.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"CardOwner".to_vec(),
+            user_id: u32::try_from(owner.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut card_holic = None;
+    let mut warehouse = Vec::new();
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        match opcode {
+            0x0138 => card_holic = Some(body),
+            0x0073 => warehouse = body,
+            _ => {}
+        }
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+    let card_holic = card_holic.expect("0x0138 at login");
+    assert_eq!(
+        u16::from_le_bytes([card_holic[4], card_holic[5]]),
+        2,
+        "both packs listed"
+    );
+    for (index, (id, type_id)) in pack_ids
+        .iter()
+        .zip([CARD_PACK_ONE, CARD_GOLD_TICKET])
+        .enumerate()
+    {
+        let entry = &card_holic[6 + index * 58..6 + (index + 1) * 58];
+        assert_eq!(&entry[0..4], &id.to_le_bytes());
+        assert_eq!(&entry[4..8], &type_id.to_le_bytes());
+        assert_eq!(&entry[20..24], &1_u32.to_le_bytes());
+    }
+    assert!(
+        !warehouse
+            .windows(4)
+            .any(|bytes| bytes == CARD_PACK_ONE.to_le_bytes()),
+        "cards are not listed in the warehouse"
+    );
+
+    let open = |type_id: u32, id: u32| {
+        let mut body = type_id.to_le_bytes().to_vec();
+        body.extend_from_slice(&id.to_le_bytes());
+        body
+    };
+    send_packet(
+        &mut stream,
+        key,
+        3,
+        0x00ca,
+        &open(CARD_PACK_ONE, pack_ids[0]),
+    )
+    .await;
+    let (opcode, opened) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0154);
+    assert_eq!(opened.len(), 4 + 59 + 3 * 62, "pack record and three cards");
+    assert_eq!(&opened[0..4], &[0; 4]);
+    assert_eq!(&opened[4..8], &pack_ids[0].to_le_bytes());
+    assert_eq!(opened[4 + 58], 3);
+    let drawn: Vec<u32> = (0..3)
+        .map(|index| {
+            let at = 63 + index * 62 + 4;
+            u32::from_le_bytes(opened[at..at + 4].try_into().expect("card id"))
+        })
+        .collect();
+    assert!(
+        drawn.iter().all(|card| CARDS_BOOK_ONE.contains(card)),
+        "book one only: {drawn:08x?}"
+    );
+    let mut distinct = drawn.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "a pack never repeats a card");
+
+    // The client resends the same frame: the same draw, nothing opened twice.
+    send_packet(
+        &mut stream,
+        key,
+        3,
+        0x00ca,
+        &open(CARD_PACK_ONE, pack_ids[0]),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0154, opened.clone())
+    );
+    let owned: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT item_type_id, quantity FROM inventory_items \
+         WHERE account_id = $1 AND inventory_class = 'card' ORDER BY id",
+    )
+    .bind(owner.account.id.get())
+    .fetch_all(&pool)
+    .await
+    .expect("cards");
+    assert_eq!(
+        owned.len(),
+        4,
+        "ticket plus three drawn cards; the pack is used up"
+    );
+    assert_eq!(owned[0], (i64::from(CARD_GOLD_TICKET), 1));
+
+    // A pack that is gone, or a row that is not the named pack, fails with code 1.
+    send_packet(
+        &mut stream,
+        key,
+        4,
+        0x00ca,
+        &open(CARD_PACK_ONE, pack_ids[0]),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0154, 1_u32.to_le_bytes().to_vec())
+    );
+    send_packet(
+        &mut stream,
+        key,
+        5,
+        0x00ca,
+        &open(CARD_PACK_ONE, pack_ids[1]),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0154, 1_u32.to_le_bytes().to_vec())
+    );
+
+    // A ticket draws one card from every book.
+    send_packet(
+        &mut stream,
+        key,
+        6,
+        0x00ca,
+        &open(CARD_GOLD_TICKET, pack_ids[1]),
+    )
+    .await;
+    let (opcode, ticket) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, ticket.len()), (0x0154, 4 + 59 + 62));
+    let card = u32::from_le_bytes(ticket[67..71].try_into().expect("card id"));
+    assert!(CARDS_BOOK_ONE.contains(&card) || card == CARD_BOOK_TWO);
 
     drop(stream);
     shutdown.cancel();
