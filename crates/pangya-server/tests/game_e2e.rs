@@ -15933,6 +15933,10 @@ fn grand_prix_catalog() -> Catalog {
         row[88..92].copy_from_slice(&1_u32.to_le_bytes());
         row[140..144].copy_from_slice(&6_u32.to_le_bytes());
         row[148] = 1;
+        // AI class 1, and every finisher earns two tickets back.
+        row[172..176].copy_from_slice(&1_u32.to_le_bytes());
+        row[180..184].copy_from_slice(&GP_TICKET.to_le_bytes());
+        row[200..204].copy_from_slice(&2_u32.to_le_bytes());
         row[292..296].copy_from_slice(&requires.to_le_bytes());
         row[296..300].copy_from_slice(&u32::from(requires != 0).to_le_bytes());
         row
@@ -15947,6 +15951,21 @@ fn grand_prix_catalog() -> Catalog {
             event(0x200, 0x100, b"Rookie Cup II"),
         ],
     );
+    // Three class-1 AI golfers: `active, id, name[36], better, character, class`.
+    let golfer = |id: u32| {
+        let mut row = vec![0_u8; pangya_data::CLIENT_GRAND_PRIX_AI_RECORD_BYTES];
+        row[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        row[4..8].copy_from_slice(&id.to_le_bytes());
+        row[52..56].copy_from_slice(&1_u32.to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "grand_prix_ai.bin",
+        "grand_prix_ai_optional_data",
+        pangya_data::CLIENT_GRAND_PRIX_AI_RECORD_BYTES,
+        &[golfer(1), golfer(2), golfer(3)],
+    );
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("Grand Prix catalog");
@@ -15959,8 +15978,9 @@ const GP_TICKET: u32 = 0x1a00_0264;
 /// Issue #16: a Rookie Grand Prix is playable. Entry is refused while the player holds no ticket
 /// (`0x06700009`) or the event is locked behind an uncleared one (`0x0670000A`); with a
 /// ticket, `0x0179` opens a one-seat room carrying the event (`0x0049`), and starting it spends
-/// the ticket (`0x0216`), acknowledges the start (`0x0253 {0}`) and sends the empty AI field
-/// (`0x0256`) after the roster. Finishing the card records the clear (`0x025A`), which unlocks
+/// the ticket (`0x0216`), acknowledges the start (`0x0253 {0}`) and sends the drawn AI field
+/// (`0x0256`) after the roster. Finishing the card shows the podium (`0x0258`), pays the event's
+/// reward (`0x0216`) and records the clear (`0x025A`), which unlocks
 /// the second event and is listed when the lobby next opens (`0x0250`); `0x017A` leaves with
 /// `0x0254`.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -16087,7 +16107,11 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         seen.push(opcode);
     }
     assert_eq!(seen, started, "start sequence");
-    assert_eq!(acknowledged, vec![words(&[0]), vec![0; 6]]);
+    assert_eq!(acknowledged[0], words(&[0]));
+    // The AI field: three golfers, each with its one 40-byte hole.
+    let field = &acknowledged[1];
+    assert_eq!(field[..6], [0, 0, 0, 0, 3, 0]);
+    assert_eq!(field.len(), 6 + 3 * (4 + 1 + 40));
     let remaining: i64 = sqlx::query_scalar(
         "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
     )
@@ -16141,11 +16165,30 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         [0x0065, 0x0066],
         "hole finished, card settled"
     );
+    // Then the podium, the event's reward and the clear, in SuperSS's order.
+    let tail: Vec<u16> = opcodes
+        .iter()
+        .copied()
+        .filter(|opcode| matches!(opcode, 0x0258 | 0x0216 | 0x025a))
+        .collect();
     assert_eq!(
-        finished.last(),
-        Some(&(0x025a, words(&[0, 0x100, 1]))),
-        "the clear is recorded last: {opcodes:x?}"
+        tail,
+        [0x0258, 0x0216, 0x025a],
+        "finish frames: {opcodes:x?}"
     );
+    let (_, clear) = finished.last().expect("clear");
+    let position = u32::from_le_bytes(clear[8..12].try_into().expect("position"));
+    assert_eq!(clear[..8], words(&[0, 0x100]));
+    assert!((1..=4).contains(&position), "ranked among three golfers");
+    let tickets: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    )
+    .bind(account_id)
+    .bind(i64::from(GP_TICKET))
+    .fetch_one(&pool)
+    .await
+    .expect("tickets");
+    assert_eq!(tickets, 3, "one spent, two earned back");
 
     // Leaving the room answers 0x0254 after the room-left frame; the lobby then lists the clear
     // and the second event opens.
@@ -16162,11 +16205,7 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
     send_packet(&mut stream, key, 13, 0x0176, &[]).await;
     let (opcode, lobby) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0250);
-    assert_eq!(
-        lobby[8..20],
-        words(&[1, 0x100, 1]),
-        "one clear, first place"
-    );
+    assert_eq!(lobby[8..20], words(&[1, 0x100, position]), "one clear");
     send_packet(&mut stream, key, 14, 0x0179, &0x200_u32.to_le_bytes()).await;
     assert_eq!(
         receive_packet(&mut stream, key).await.0,

@@ -10,6 +10,7 @@ mod boxes;
 mod caddies;
 mod cards;
 mod club_sets;
+mod grand_prix;
 pub mod lobby;
 mod locker;
 mod mail;
@@ -55,7 +56,6 @@ use std::{
 use chrono::{Datelike as _, Timelike as _};
 use futures_util::{SinkExt as _, StreamExt as _};
 use pangya_data::{Catalog, GrandPrixEvent};
-use pangya_domain::SaleShopPurchase;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
@@ -76,6 +76,7 @@ use pangya_domain::{
     StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_domain::{BoxOpen, MailAttachment};
+use pangya_domain::{GrandPrixFinish, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
@@ -189,7 +190,8 @@ use pangya_protocol::{
     GRAND_PRIX_ROOM_REFUSED, RETAIL_GRAND_PRIX_ENTER_LOBBY, RETAIL_GRAND_PRIX_LEAVE_LOBBY,
     RETAIL_GRAND_PRIX_LEAVE_ROOM, RetailGrandPrixBots, RetailGrandPrixClearUpdated,
     RetailGrandPrixEnterRoom, RetailGrandPrixLobbyJoined, RetailGrandPrixLobbyLeft,
-    RetailGrandPrixRoomLeft, RetailGrandPrixRoomRefused, grand_prix_average_score,
+    RetailGrandPrixPodium, RetailGrandPrixPodiumEntry, RetailGrandPrixRoomLeft,
+    RetailGrandPrixRoomRefused, grand_prix_average_score,
 };
 use pangya_protocol::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
@@ -870,7 +872,7 @@ enum AbortResolution {
 }
 
 /// Everything a retail connection remembers about the hole it is in.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ConnectionMatchContext {
     stroke: Option<ConnectionStrokeContext>,
     /// One-based hole currently loading/playing in a retail card.
@@ -897,6 +899,30 @@ struct ConnectionMatchContext {
     /// A settled match whose achievement counters wait for the same `0x0006` as
     /// [`Self::settled`], so the client-reported counters join the server's in one batch.
     pending_achievements: Option<PendingAchievements>,
+    /// The Grand Prix this connection's match is, with its drawn AI field, from start to
+    /// finish.
+    grand_prix: Option<GrandPrixMatch>,
+}
+
+/// A Grand Prix match in play: its event and the AI field drawn for it.
+#[derive(Clone, Debug)]
+struct GrandPrixMatch {
+    event: GrandPrixEvent,
+    match_id: MatchId,
+    field: Vec<grand_prix::GrandPrixBot>,
+}
+
+impl GrandPrixMatch {
+    /// The field as the client is told it (`0x0256`).
+    fn announcement(&self) -> RetailGrandPrixBots {
+        RetailGrandPrixBots {
+            bots: self
+                .field
+                .iter()
+                .map(|golfer| (golfer.id, golfer.holes.clone()))
+                .collect(),
+        }
+    }
 }
 
 /// A settled match's achievement inputs, held until the client's `0x0006`.
@@ -6099,6 +6125,14 @@ where
                             begin.config().hole_mode(),
                         )
                         .await;
+                    match_context.grand_prix = self
+                        .draw_retail_grand_prix_field(
+                            connection_id,
+                            &roster,
+                            begin.match_id(),
+                            begin.config(),
+                        )
+                        .await;
                     match_context.atmosphere = Some(
                         self.send_retail_hole_intro(
                             framed,
@@ -6113,10 +6147,10 @@ where
                                 natural_wind: self.retail_natural_wind(connection_id).await,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
-                                grand_prix: self
-                                    .retail_room_grand_prix(connection_id)
-                                    .await
-                                    .is_some(),
+                                grand_prix: match_context
+                                    .grand_prix
+                                    .as_ref()
+                                    .map(GrandPrixMatch::announcement),
                             },
                         )
                         .await?,
@@ -6197,9 +6231,11 @@ where
                 }
                 // Settlement is acknowledged by the retail hole-finished frame the command
                 // handler sends, so the synthetic result/balance pair is redundant.
-                RoomEvent::SoloCommitted(_) => {
-                    self.record_retail_grand_prix_finish(framed, connection_id)
-                        .await?;
+                RoomEvent::SoloCommitted(result) => {
+                    if let Some(field) = match_context.grand_prix.take() {
+                        self.finish_retail_grand_prix(framed, field, *result)
+                            .await?;
+                    }
                     return Ok(RoomEventEffect::EnterRoom);
                 }
                 RoomEvent::StrokeStarted(plan) => {
@@ -6234,7 +6270,7 @@ where
                                 natural_wind: self.retail_natural_wind(connection_id).await,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
-                                grand_prix: false,
+                                grand_prix: None,
                             },
                         )
                         .await?;
@@ -7087,53 +7123,165 @@ where
     }
 
     /// Reads the room's natural-wind switch for gameplay generation.
-    /// Records a finished Grand Prix instance as a clear (`GrandPrix::requestSaveGrandPrixClear`,
-    /// `grand_prix.cpp:1585-1621`) and tells the client when it improved on an earlier one
-    /// (`0x025A`). With no AI field the player finishes first.
-    async fn record_retail_grand_prix_finish(
+    /// Draws the AI field when the connection's room is a Grand Prix
+    /// (`GrandPrix::init_bots`, `grand_prix.cpp:1053-1354`), scaled to the players' average
+    /// score and played over the same holes, in the same order, as the player's card.
+    async fn draw_retail_grand_prix_field(
+        &self,
+        connection_id: PlayerConnectionId,
+        roster: &[MemberSnapshot],
+        match_id: MatchId,
+        config: MatchPlan,
+    ) -> Option<GrandPrixMatch> {
+        let room = self.retail_room_grand_prix(connection_id).await?;
+        let event = self.catalog.grand_prix_event(room.event_type_id)?;
+        let mut averages = 0.0_f32;
+        for member in roster {
+            averages += self.retail_average_score(member.account_id()).await;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a room holds at most thirty players"
+        )]
+        let room_average = averages / roster.len().max(1) as f32;
+        let course_id = config.course_id().get();
+        let holes = Self::retail_hole_order(course_id, config.hole_count(), config.hole_mode());
+        let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::from_rng(OsRng).ok()?;
+        let field = grand_prix::simulate_field(
+            &event,
+            &self.catalog.grand_prix_golfers(),
+            roster.len(),
+            room_average,
+            grand_prix::FieldCard {
+                course: course_id.saturating_sub(1),
+                holes: &holes,
+                par: config.par(),
+            },
+            &mut rng,
+        );
+        Some(GrandPrixMatch {
+            event,
+            match_id,
+            field,
+        })
+    }
+
+    /// Ranks a finished Grand Prix player among the AI field and settles the finish
+    /// (`GrandPrix::requestFinishData`, `grand_prix.cpp:1548-1583`): the podium (`0x0258`),
+    /// the event's and the rank's rewards (`0x0216`), and the clear when it improved (`0x025A`).
+    async fn finish_retail_grand_prix(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
-        connection_id: PlayerConnectionId,
+        field: GrandPrixMatch,
+        result: SoloMatchResult,
     ) -> Result<(), GameRuntimeError> {
-        let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
-            .lobby
-            .route(connection_id, LobbyRoomCommand::GetState)
-            .await
-        else {
+        if field.match_id != result.match_id() {
             return Ok(());
+        }
+        let position = grand_prix::finishing_position(
+            &field.field,
+            i32::from(result.score()),
+            result.pang_reward(),
+        );
+        let account_id = result.account_id();
+        let podium = if position <= 3 {
+            let equipment = self
+                .repository
+                .load_retail_equipment(account_id)
+                .await
+                .unwrap_or_default();
+            let (part_type_ids, part_ids) = equipment
+                .character_parts
+                .map(|(_, types, ids)| (types, ids))
+                .unwrap_or(([0; CHARACTER_PARTS], [0; CHARACTER_PARTS]));
+            vec![RetailGrandPrixPodiumEntry {
+                uid: u32::try_from(account_id.get()).unwrap_or(0),
+                rank: position,
+                hair_color: equipment.character_hair_color,
+                shirt: 0,
+                part_type_ids,
+                aux_parts: equipment.character_aux_parts,
+                part_ids,
+            }]
+        } else {
+            Vec::new()
         };
-        let Some(event) = snapshot.summary().profile().grand_prix else {
-            return Ok(());
-        };
-        let Some(member) = snapshot
-            .members()
+        self.send(framed, &RetailGrandPrixPodium { entries: podium })
+            .await?;
+        // Every finisher gets the event's rewards; the rank's follow when its row exists, the
+        // table holding one per paid rank, best first (`grand_prix.cpp:1733-1820`).
+        let rank_rewards = self.catalog.grand_prix_rank_rewards(field.event.link);
+        let rank_items = usize::try_from(position - 1)
+            .ok()
+            .and_then(|index| rank_rewards.get(index))
+            .map(|reward| reward.items.clone())
+            .unwrap_or_default();
+        let rewards = field
+            .event
+            .rewards
             .iter()
-            .find(|member| member.connection_id() == connection_id)
-        else {
-            return Ok(());
-        };
-        const POSITION: u32 = 1;
-        match self
+            .map(|(type_id, quantity, _days)| (*type_id, *quantity))
+            .chain(rank_items)
+            .filter_map(|(type_id, quantity)| {
+                self.catalog
+                    .item_definition(ItemTypeId::new(type_id))
+                    .copied()
+                    .map(|definition| (definition, quantity))
+            })
+            .collect();
+        let recorded = match self
             .repository
-            .record_grand_prix_clear(member.account_id(), event.link, POSITION)
+            .record_grand_prix_finish(GrandPrixFinish {
+                account_id,
+                match_id: field.match_id,
+                event_link: field.event.link,
+                position,
+                rewards,
+            })
             .await
         {
-            Ok(true) => {
-                self.send(
-                    framed,
-                    &RetailGrandPrixClearUpdated {
-                        link: event.link,
-                        position: POSITION,
-                    },
-                )
-                .await
-            }
-            Ok(false) => Ok(()),
+            Ok(recorded) => recorded,
             Err(error) => {
-                tracing::warn!(?error, "Grand Prix clear could not be saved");
-                Ok(())
+                tracing::warn!(?error, "Grand Prix finish could not be saved");
+                return Ok(());
             }
+        };
+        tracing::info!(
+            event = field.event.type_id,
+            position,
+            rewards = recorded.granted.len(),
+            "retail Grand Prix finished"
+        );
+        if !recorded.granted.is_empty() {
+            self.send(
+                framed,
+                &RetailClubItemsUpdate {
+                    unix_time: unix_seconds(self.clock.now()),
+                    entries: recorded
+                        .granted
+                        .iter()
+                        .map(|item| RetailClubItemEntry::Item {
+                            type_id: item.item_type_id.get(),
+                            id: u32::try_from(item.inventory_id.get()).unwrap_or(0),
+                            before: item.quantity_before,
+                            after: item.quantity_after,
+                        })
+                        .collect(),
+                },
+            )
+            .await?;
         }
+        if recorded.clear_improved {
+            self.send(
+                framed,
+                &RetailGrandPrixClearUpdated {
+                    link: field.event.link,
+                    position,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// The Grand Prix the connection's room runs, if it is one.
@@ -7254,7 +7402,7 @@ where
             pangya_domain::Weather::Rain => RetailWeather::Raining,
         };
         let course = u8::try_from(course_id.saturating_sub(1)).unwrap_or(0);
-        if grand_prix {
+        if grand_prix.is_some() {
             // A Rookie instance's start is acknowledged before the framing pair
             // (`room_grand_prix.cpp:455-460`).
             self.send(framed, &RetailGrandPrixRoomRefused { code: 0 })
@@ -7270,10 +7418,9 @@ where
             .collect();
         tracing::info!(players = seats.len(), "retail match roster");
         self.send(framed, &RetailMatchStart::Roster(seats)).await?;
-        if grand_prix {
-            // The AI field follows the roster (`grand_prix.cpp:197-212`). A Rookie instance is
-            // played alone until the field is simulated, so the list is empty.
-            self.send(framed, &RetailGrandPrixBots::default()).await?;
+        if let Some(field) = &grand_prix {
+            // The AI field follows the roster (`grand_prix.cpp:197-212`).
+            self.send(framed, field).await?;
         }
         // Each player's own statistics, which the client asks for by starting the game and
         // waits on before it will finish building the hole. Sent between the roster and the
@@ -15015,7 +15162,7 @@ const fn protocol_abort_reason(reason: MatchAbortReason) -> ProtocolMatchAbortRe
 }
 
 /// Everything about the hole a retail client is about to load, other than who is in it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct RetailHoleIntro {
     course_id: u32,
     hole_count: u8,
@@ -15025,9 +15172,9 @@ struct RetailHoleIntro {
     natural_wind: bool,
     shot_timer: Duration,
     game_timer: Duration,
-    /// Set when the room is a Grand Prix: its start opens with `0x0253 {0}` and its roster is
-    /// followed by the AI field (`0x0256`).
-    grand_prix: bool,
+    /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
+    /// roster is followed by this field (`0x0256`).
+    grand_prix: Option<RetailGrandPrixBots>,
 }
 
 /// Projects the part of an authenticated player that the rest of a room is allowed to see.

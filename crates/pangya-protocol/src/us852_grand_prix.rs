@@ -178,6 +178,65 @@ impl EncodePacket for RetailGrandPrixBots {
     }
 }
 
+/// One player shown on the Grand Prix podium, SuperSS's 222-byte `RankPlayerDisplayChracter`
+/// (`Game Server/TYPE/grand_prix_type.hpp:103-117`, packed).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixPodiumEntry {
+    /// The player's account uid.
+    pub uid: u32,
+    /// Finishing rank, 1 to 3.
+    pub rank: u32,
+    /// Hair colour.
+    pub hair_color: u8,
+    /// Shirt.
+    pub shirt: u8,
+    /// Worn part catalog ids.
+    pub part_type_ids: [u32; crate::CHARACTER_PARTS],
+    /// Rings in the aux slots.
+    pub aux_parts: [u32; crate::CHARACTER_AUX_PARTS],
+    /// Worn part inventory ids.
+    pub part_ids: [u32; crate::CHARACTER_PARTS],
+}
+
+/// Server `0x0258`: the players among the top three, drawn on the results podium
+/// (`grand_prix.cpp:1718-1731`): `0:u32, count:u8`, then each entry.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailGrandPrixPodium {
+    /// The entries, best rank first.
+    pub entries: Vec<RetailGrandPrixPodiumEntry>,
+}
+
+impl EncodePacket for RetailGrandPrixPodium {
+    const OPCODE: u16 = 0x0258;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(0);
+        writer.u8(u8::try_from(self.entries.len())
+            .map_err(|_| PacketEncodeError::Overflow("Grand Prix podium"))?);
+        for entry in &self.entries {
+            writer.u32_le(entry.uid);
+            writer.u32_le(entry.rank);
+            writer.u8(entry.hair_color);
+            writer.u8(entry.shirt);
+            for id in entry.part_type_ids {
+                writer.u32_le(id);
+            }
+            for id in entry.aux_parts {
+                writer.u32_le(id);
+            }
+            for id in entry.part_ids {
+                writer.u32_le(id);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Server `0x025A`: a better Grand Prix finish was recorded (`grand_prix.cpp:1601-1610`):
 /// `0:u32, link:u32, position:u32`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,6 +356,27 @@ mod tests {
         assert_eq!(bots.len(), 4 + 2 + 4 + 1 + 40);
         let empty = encode_packet_payload(&RetailGrandPrixBots::default(), &profile).expect("none");
         assert_eq!(empty.to_vec(), vec![0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_podium_entry_is_222_bytes() {
+        let entry = RetailGrandPrixPodiumEntry {
+            uid: 7,
+            rank: 2,
+            hair_color: 1,
+            shirt: 0,
+            part_type_ids: [0; crate::CHARACTER_PARTS],
+            aux_parts: [0; crate::CHARACTER_AUX_PARTS],
+            part_ids: [0; crate::CHARACTER_PARTS],
+        };
+        let body = encode_packet_payload(
+            &RetailGrandPrixPodium {
+                entries: vec![entry],
+            },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("podium");
+        assert_eq!(body.len(), 4 + 1 + 222);
     }
 
     #[test]
