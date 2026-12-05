@@ -108,18 +108,18 @@ use pangya_protocol::{
     RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
     RetailCharacterStatusUpdate, RetailClientException, RetailClubChangeAnnounce,
     RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
-    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
-    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
-    RetailEquippedCard, RetailEquippedCards, RetailFinishHole, RetailFirstShotReady,
-    RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole,
-    RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
-    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
-    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
-    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
-    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
-    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailContinueAloneAnswer, RetailContinueAloneOffer, RetailCookieBalanceRequest,
+    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
+    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
+    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
+    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
+    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
+    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
+    RetailLockerDeposit, RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
+    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
+    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -5978,6 +5978,10 @@ where
                 // is what SuperSS does to a stalled versus player
                 // (`Game Server/GAME/versus_base.cpp:907-973`).
                 RoomEvent::TurnTimedOut => return Err(GameRuntimeError::Timeout),
+                RoomEvent::StrokeContinueOffer => {
+                    self.send(framed, &RetailContinueAloneOffer).await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::Kicked { .. } => {
                     self.send(framed, &RetailRoomLeave::to_lobby()).await?;
                     self.observer.room(GameRoomObservation::Kicked);
@@ -6437,6 +6441,8 @@ where
                 Ok(RoomEventEffect::Remain)
             }
             RoomEvent::TurnTimedOut => Err(GameRuntimeError::Timeout),
+            // The synthetic protocol has no continue-alone frame.
+            RoomEvent::StrokeContinueOffer => Ok(RoomEventEffect::Remain),
             RoomEvent::Kicked { by } => {
                 let room_id = room_id.ok_or(GameRuntimeError::Protocol)?;
                 self.send(
@@ -6598,9 +6604,9 @@ where
             RoomEvent::StrokePhase { match_id, phase } => {
                 let protocol_phase = match phase {
                     StrokeMatchPhase::Loading { .. } => Some(StrokePhaseKind::Loading),
-                    StrokeMatchPhase::AwaitAction { .. } | StrokeMatchPhase::AwaitResult { .. } => {
-                        Some(StrokePhaseKind::Playing)
-                    }
+                    StrokeMatchPhase::AwaitAction { .. }
+                    | StrokeMatchPhase::AwaitResult { .. }
+                    | StrokeMatchPhase::AwaitContinue { .. } => Some(StrokePhaseKind::Playing),
                     StrokeMatchPhase::ResultsPending => Some(StrokePhaseKind::ResultsPending),
                     StrokeMatchPhase::Open
                     | StrokeMatchPhase::Starting
@@ -7589,6 +7595,29 @@ where
                 .handle_retail_match_action(framed, identity, shots, match_context, opcode, payload)
                 .await?
         {
+            return Ok(state);
+        }
+        if state == GameState::InStrokeMatch && opcode == RetailContinueAloneAnswer::OPCODE {
+            // The room answers through its own events: the next turn, or the settlement.
+            match decode_packet_payload::<RetailContinueAloneAnswer>(
+                payload,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game,
+            ) {
+                Ok(answer) => {
+                    if let Err(error) = self
+                        .lobby
+                        .route_stroke(
+                            identity.connection_id,
+                            LobbyStrokeCommand::ContinueAlone(answer.play_on),
+                        )
+                        .await
+                    {
+                        tracing::debug!(?error, "continue-alone answer refused");
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "malformed continue-alone answer dropped"),
+            }
             return Ok(state);
         }
         if opcode == RetailMatchStatisticsReport::OPCODE
