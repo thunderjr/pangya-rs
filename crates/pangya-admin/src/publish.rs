@@ -20,7 +20,7 @@ use axum::{
     extract::{Query, State},
     response::{IntoResponse as _, Response},
 };
-use pangya_domain::{ItemSale, NewShopPublishRequest, ShopOverlay};
+use pangya_domain::{NewShopPublishRequest, ShopOverlay};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -39,7 +39,23 @@ struct DocumentOffer {
     /// Lowercase `0x`-prefixed, because that is what the script's fixtures and every
     /// hand-written catalog already use.
     type_id: String,
-    pang: u64,
+    /// In `currency`.
+    price: u64,
+    currency: &'static str,
+    listed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_new: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_hot: Option<bool>,
+    /// RFC 3339 UTC, both or neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sale_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sale_end: Option<String>,
+}
+
+fn rfc3339(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// The rendered `catalog.json`.
@@ -60,9 +76,10 @@ struct Document {
 
 /// Renders the document the client's tables should be authored from.
 ///
-/// Every catalog record whose *effective* sale — the client's own row with the overlay applied —
-/// is a Pang price becomes an offer. That is exactly the set the server will trade on, which is
-/// what makes a completed publish bring the two halves into agreement.
+/// Every catalog record the overlay makes an offer becomes one, with its currency, listing,
+/// banners and sale window (`ShopOverlay::authored_offer`). Once authored, the client draws and
+/// the server parses the same row, which is what makes a completed publish bring the two halves
+/// into agreement.
 fn render(catalog: &pangya_data::Catalog, overlay: &ShopOverlay) -> Document {
     let mut offers = Vec::new();
     let mut managed_tables = Vec::new();
@@ -75,10 +92,7 @@ fn render(catalog: &pangya_data::Catalog, overlay: &ShopOverlay) -> Document {
         let Some(definition) = record.definition().copied() else {
             continue;
         };
-        let Some(resolved) = overlay.resolve(definition) else {
-            continue;
-        };
-        let ItemSale::Pang(pang) = resolved.sale else {
+        let Some(offer) = overlay.authored_offer(definition) else {
             continue;
         };
         if !managed_tables.contains(&table) {
@@ -87,7 +101,13 @@ fn render(catalog: &pangya_data::Catalog, overlay: &ShopOverlay) -> Document {
         offers.push(DocumentOffer {
             table,
             type_id: format!("0x{:08x}", definition.type_id.get()),
-            pang,
+            price: offer.price,
+            currency: offer.currency.as_str(),
+            listed: offer.listed,
+            is_new: offer.is_new,
+            is_hot: offer.is_hot,
+            sale_start: offer.sale_window.map(|(start, _)| rfc3339(start)),
+            sale_end: offer.sale_window.map(|(_, end)| rfc3339(end)),
         });
     }
     // Deterministic ordering: the same overlay must render byte-identical bytes, or the digest
@@ -486,7 +506,13 @@ mod tests {
             offers: vec![DocumentOffer {
                 table: "Ball.iff",
                 type_id: "0x14000000".to_owned(),
-                pang: 1,
+                price: 1,
+                currency: "pang",
+                listed: true,
+                is_new: None,
+                is_hot: None,
+                sale_start: None,
+                sale_end: None,
             }],
         };
         let (first, first_digest) = serialize(&document).expect("serialize");
@@ -498,5 +524,6 @@ mod tests {
         assert!(first.contains("\"managed_tables\""));
         assert!(first.contains("\"invent_shop_metadata\":true"));
         assert!(first.contains("\"type_id\":\"0x14000000\""));
+        assert!(first.contains("\"price\":1,\"currency\":\"pang\",\"listed\":true}"));
     }
 }

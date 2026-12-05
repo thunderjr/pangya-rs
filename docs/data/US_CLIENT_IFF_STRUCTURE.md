@@ -139,19 +139,40 @@ cross-checked against the acquired U.S. tables. Constants live in `crates/pangya
 | `0x08` | 40 | `Name` | NUL-terminated |
 | `0x30` | 1 | `Rank` | Minimum level. Unmodelled by the server — see `SPEC_SHOP_COVERAGE.md` SHOP-005 |
 | `0x31` | 40 | `Icon` | Texture stem, resolved against the extracted `ui/shop_myroom/**` tree |
-| `0x5C` | 4 | `Price` | Pang. `10,000,000` marks a row that is not really for sale |
+| `0x5C` | 4 | `Price` | In the row's currency. `10,000,000` marks a row that is not really for sale |
 | `0x60` | 4 | `DiscountPrice` | Not read |
 | `0x64` | 4 | `Condition` | Not read |
-| `0x68` | 1 | `ShopFlag` | Bit `0x20` = listed in the client's shop. Other bits preserved, meaning unidentified |
-| `0x69` | 1 | `MoneyFlag` | Currency. `0` Pang; `1` and `2` occur on retail rows |
+| `0x68` | 1 | `ShopFlag` | Bit `0x01` = cash row, priced in Cookies; bit `0x20` = listed in the client's shop. Other bits preserved |
+| `0x69` | 1 | Banners | Bit `0x01` New, bit `0x02` Hot. Only `0`, `1` and `2` occur on retail rows |
 | `0x6A` | 1 | `TimeFlag` | Time-limited item marker. Not read |
 | `0x6B` | 1 | `TimeByte` | Not read |
+| `0x84` | 4 | `active_date` | `1` when the date window below applies |
+| `0x88` | 16 | start | `SYSTEMTIME` |
+| `0x98` | 16 | end | `SYSTEMTIME` |
 
+**Correction (shop platform, 2026-12-05).** `0x69` was read as the currency (`MoneyFlag`, after
+`pangbox--server/pangya/iff/item.go`) and authored as `0`. The currency is bit `0x01` of `0x68`,
+as SuperSS-Dev names it (`IFF::ShopDados::FlagShop::is_cash`,
+`Projeto IOCP/TYPE/data_iff.h:46-111`), and `0x69` holds the New/Hot banners
+(`stIconShop.is_new`, `is_hot`). Three things agree:
+- **The real client:** a `0x21` Ball row drew as Points and the same row authored to `0x20` drew
+  as Pang ([`../evidence/REAL_CLIENT_SHOP_2026-08-09.md`](../evidence/REAL_CLIENT_SHOP_2026-08-09.md)
+  lines 40-42).
+- **The pristine U.S. tables:** listed rows with `0x68 & 0x01` carry cash-shop prices. In
+  `Caddie.iff` the median is 6,600 with the bit and 80,000 without it, and every listed
+  `Mascot.iff` row has it.
+- **The banner byte:** `0x69` takes only `0`, `1` and `2`, which fits two independent banner bits
+  and not a three-valued currency.
+
+K4T names `0x69` `MoneyFlag` too, but its comments disagree with its own enum on which bits are
+New and Hot. The authoring script preserved `0x68`'s low bit, so every retail cash row it listed
+was drawn in Cookies while the server charged Pang; it now writes the bit from the offer's
+currency.
 Two traps worth stating explicitly, because this project fell into the second one:
 
-- **`0x68` carries no currency.** Currency is `MoneyFlag`, a separate byte. Reading a "currency
-  nibble" out of `ShopFlag` decodes a field that does not exist and silently unlists rows —
-  6,624 of 9,235 in the incident recorded in
+- **`0x68` has no currency nibble.** Its bits are independent flags, and the currency is the
+  single cash bit `0x01`. Reading a "currency nibble" out of `ShopFlag` and rewriting it silently
+  unlists rows: 6,624 of 9,235 in the incident recorded in
   [`../evidence/REAL_CLIENT_SHOP_FLAG_2026-08-10.md`](../evidence/REAL_CLIENT_SHOP_FLAG_2026-08-10.md).
 - **Listing and selling are different questions.** A row can be priced and purchasable by the
   protocol while the client's shop never draws it. Both halves must test bit `0x20`.
@@ -163,7 +184,8 @@ header itself does not move.
 ## Still unestablished
 
 Why the active word takes 2, 4, 5, or 101 rather than 1; the meaning of `ShopFlag` bits other
-than `0x20`, and of `MoneyFlag` values `1` and `2`; the per-family fields after `0x6C`, which is
+than `0x01` and `0x20`; whether the client hides a row outside its date window; the per-family
+fields after `0x6C`, which is
 where stack limits and durability would live; the semantics of `binding`; and the relationship
 between `pangya.iff` and `pangya_gb.iff`. **Course par is not in `Course.iff`**, which is only
 an id-to-name table, so one-hole configuration for real courses still has no source.

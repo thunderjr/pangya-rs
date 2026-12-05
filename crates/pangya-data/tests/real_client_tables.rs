@@ -305,8 +305,11 @@ fn the_shipped_client_tables_load() {
         (0x4000_001f, pangya_domain::ItemKind::Mascot),
         (0x3e00_001c, pangya_domain::ItemKind::HairStyle),
     ] {
+        // On sale in the client's shop, in whichever currency its row carries: an archive
+        // authored before the currency bit was written keeps the retail Cookie rows.
         let offer = catalog
-            .shop_offer(pangya_domain::ItemTypeId::new(type_id))
+            .item_definition(pangya_domain::ItemTypeId::new(type_id))
+            .filter(|definition| definition.price().is_some())
             .unwrap_or_else(|| panic!("{type_id:#x} is on sale"));
         assert_eq!(offer.kind, kind);
     }
