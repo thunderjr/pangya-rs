@@ -273,13 +273,14 @@ pub use us852_room::{
     RoomJoinRejection, RoomListKind, RoomPlayerFlags,
 };
 pub use us852_sale_shop::{
-    RetailSaleShopCancelEdit, RetailSaleShopClose, RetailSaleShopClosed, RetailSaleShopContents,
-    RetailSaleShopEarnings, RetailSaleShopEarningsRequest, RetailSaleShopEditCancelled,
-    RetailSaleShopEditOpened, RetailSaleShopItem, RetailSaleShopLeave, RetailSaleShopLeft,
-    RetailSaleShopName, RetailSaleShopOpenEdit, RetailSaleShopOwner, RetailSaleShopRename,
-    RetailSaleShopRenamed, RetailSaleShopStock, RetailSaleShopStockList, RetailSaleShopStocked,
-    RetailSaleShopView, RetailSaleShopViewed, RetailSaleShopVisits, RetailSaleShopVisitsRequest,
-    SALE_SHOP_ITEM_BYTES, SALE_SHOP_MAX_ITEMS, SALE_SHOP_NAME_MAX,
+    RetailSaleShopBuy, RetailSaleShopCancelEdit, RetailSaleShopClose, RetailSaleShopClosed,
+    RetailSaleShopContents, RetailSaleShopEarnings, RetailSaleShopEarningsRequest,
+    RetailSaleShopEditCancelled, RetailSaleShopEditOpened, RetailSaleShopItem, RetailSaleShopLeave,
+    RetailSaleShopLeft, RetailSaleShopName, RetailSaleShopOpenEdit, RetailSaleShopOwner,
+    RetailSaleShopRename, RetailSaleShopRenamed, RetailSaleShopSold, RetailSaleShopStock,
+    RetailSaleShopStockList, RetailSaleShopStocked, RetailSaleShopTransfer,
+    RetailSaleShopTransferBody, RetailSaleShopView, RetailSaleShopViewed, RetailSaleShopVisits,
+    RetailSaleShopVisitsRequest, SALE_SHOP_ITEM_BYTES, SALE_SHOP_MAX_ITEMS, SALE_SHOP_NAME_MAX,
 };
 pub use us852_scratchy::{
     RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,

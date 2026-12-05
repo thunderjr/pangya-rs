@@ -1317,6 +1317,42 @@ pub struct LockerPangMoved {
     pub locker_pang: u64,
 }
 
+/// Buy from a player sale shop (issue #14, client `0x007D`): the buyer pays, the seller is
+/// credited less the fee, and the units move from the seller's row to the buyer, once per
+/// operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaleShopPurchase {
+    /// Durable operation key derived from the buyer's authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// Paying account.
+    pub buyer: AccountId,
+    /// Selling account.
+    pub seller: AccountId,
+    /// The seller's row the units come from.
+    pub seller_inventory_id: InventoryItemId,
+    /// The item's catalog definition.
+    pub item: ItemDefinition,
+    /// Units bought.
+    pub quantity: u32,
+    /// Pang per unit.
+    pub unit_price: u64,
+}
+
+/// Durable result of one sale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaleShopPurchased {
+    /// The seller's row, with its units before and after.
+    pub seller_item: MailClaimedItem,
+    /// The buyer's row, with its units before and after.
+    pub buyer_item: MailClaimedItem,
+    /// Pang the buyer paid.
+    pub total: u64,
+    /// Pang the seller received.
+    pub seller_credit: u64,
+    /// Buyer's Pang afterwards.
+    pub buyer_pang: u64,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4710,6 +4746,18 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: PapelPlay,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<PapelPlayed>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Buys from a player sale shop, or exactly replays the committed sale. Too little Pang is
+    /// `InsufficientPang`; a seller row that is gone or short is `NotOwned`; a worn part is
+    /// `VersionConflict`; a unique item the buyer already owns is `Incompatible`.
+    fn buy_from_sale_shop(
+        &self,
+        _request: SaleShopPurchase,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<SaleShopPurchased>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))

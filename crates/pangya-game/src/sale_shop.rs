@@ -42,6 +42,8 @@ pub(crate) mod codes {
     pub(crate) const VIEW_FAILED: u32 = 5_200_450;
     pub(crate) const LEAVE_NO_SHOP: u32 = wire(5_200_502);
     pub(crate) const LEAVE_FAILED: u32 = 5_200_500;
+    pub(crate) const BUY_NO_SHOP: u32 = wire(5_200_552);
+    pub(crate) const BUY_FAILED: u32 = 5_200_550;
 }
 
 /// One item on sale.
@@ -92,6 +94,31 @@ pub enum SaleShopCommand {
     Visits,
     /// Pang one's shop has earned (`0x007B`).
     Earnings,
+    /// Hold units of one item for a purchase (`0x007D`), before the sale is committed.
+    Reserve {
+        /// Owner account uid.
+        owner_uid: u32,
+        /// The item as the buyer saw it, with the units wanted.
+        item: SaleShopItem,
+    },
+    /// The held units sold: credit the owner and tell the shop.
+    Settle {
+        /// Owner account uid.
+        owner_uid: u32,
+        /// The item, with the units sold.
+        item: SaleShopItem,
+        /// Pang the owner received.
+        credit: u64,
+        /// `1` item-family consumable, `3` anything else.
+        kind: u8,
+    },
+    /// The sale failed: put the held units back.
+    Release {
+        /// Owner account uid.
+        owner_uid: u32,
+        /// The item, with the units held.
+        item: SaleShopItem,
+    },
 }
 
 /// What the requester gets back.
@@ -120,6 +147,40 @@ pub enum SaleShopReply {
     Earnings(u64),
     /// The shop's stock, now open.
     Stocked(Vec<SaleShopItem>),
+    /// Units held for a purchase.
+    Reserved {
+        /// Owner account uid.
+        owner_uid: u32,
+        /// The item with the units held, at the shop's price.
+        item: SaleShopItem,
+    },
+    /// The sale or release was applied.
+    Applied,
+}
+
+/// What one member hears about a sale.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SaleShopNotice {
+    /// The shop's stock changed (`0x00ED`), to the owner and every visitor.
+    Sold {
+        /// Owner nickname.
+        owner_nickname: String,
+        /// Owner account uid.
+        owner_uid: u32,
+        /// The item, with the units sold.
+        item: SaleShopItem,
+        /// Whether the shop has nothing left.
+        sold_out: bool,
+    },
+    /// The owner's side of the sale (`0x00EC`, removed).
+    Paid {
+        /// The item, with the units sold.
+        item: SaleShopItem,
+        /// Pang received.
+        credit: u64,
+        /// `1` item-family consumable, `3` anything else.
+        kind: u8,
+    },
 }
 
 /// What the whole room hears.
@@ -175,9 +236,159 @@ pub(crate) struct ShopMember<'a> {
 pub(crate) struct SaleShops(BTreeMap<PlayerConnectionId, SaleShop>);
 
 impl SaleShops {
-    /// Applies one request. `members` resolves account uids; `lounge` and `capacity` are the
-    /// room's mode check and size.
+    /// Applies one listing request, without the sale notices. `members` resolves account uids;
+    /// `lounge` and `capacity` are the room's mode check and size.
+    #[cfg(test)]
     pub(crate) fn apply(
+        &mut self,
+        actor: &ShopActor,
+        command: SaleShopCommand,
+        lounge: bool,
+        capacity: u8,
+        members: &[ShopMember<'_>],
+    ) -> (SaleShopReply, Option<SaleShopAnnouncement>) {
+        let (reply, announcement, _) =
+            self.apply_with_notices(actor, command, lounge, capacity, members);
+        (reply, announcement)
+    }
+
+    /// As [`Self::apply`], also returning what individual members hear about a sale.
+    pub(crate) fn apply_with_notices(
+        &mut self,
+        actor: &ShopActor,
+        command: SaleShopCommand,
+        lounge: bool,
+        capacity: u8,
+        members: &[ShopMember<'_>],
+    ) -> (
+        SaleShopReply,
+        Option<SaleShopAnnouncement>,
+        Vec<(PlayerConnectionId, SaleShopNotice)>,
+    ) {
+        match command {
+            SaleShopCommand::Reserve { owner_uid, item } => (
+                self.reserve(actor, owner_uid, item, members),
+                None,
+                Vec::new(),
+            ),
+            SaleShopCommand::Settle {
+                owner_uid,
+                item,
+                credit,
+                kind,
+            } => {
+                let notices = self.settle(owner_uid, item, credit, kind, members);
+                (SaleShopReply::Applied, None, notices)
+            }
+            SaleShopCommand::Release { owner_uid, item } => {
+                self.release(owner_uid, item, members);
+                (SaleShopReply::Applied, None, Vec::new())
+            }
+            other => {
+                let (reply, announcement) =
+                    self.apply_listing(actor, other, lounge, capacity, members);
+                (reply, announcement, Vec::new())
+            }
+        }
+    }
+
+    fn owner_of<'a>(members: &'a [ShopMember<'a>], uid: u32) -> Option<&'a ShopMember<'a>> {
+        members.iter().find(|member| member.uid == uid)
+    }
+
+    /// Holds units for a purchase, as SuperSS checks them (`personal_shop.cpp:395-480`): the
+    /// shop is open, the buyer is browsing it, the item is the one listed in that slot, and
+    /// the units are in stock. A shop that runs out keeps going, as in SuperSS.
+    fn reserve(
+        &mut self,
+        actor: &ShopActor,
+        owner_uid: u32,
+        wanted: SaleShopItem,
+        members: &[ShopMember<'_>],
+    ) -> SaleShopReply {
+        let Some(shop) = Self::owner_of(members, owner_uid)
+            .and_then(|owner| self.0.get_mut(&owner.connection_id))
+        else {
+            return SaleShopReply::Refused(codes::BUY_NO_SHOP);
+        };
+        let quantity = wanted.quantity.max(1);
+        let listed = shop.items.iter().position(|item| {
+            item.slot == wanted.slot
+                && item.inventory_id == wanted.inventory_id
+                && item.item_type_id == wanted.item_type_id
+        });
+        let (true, true, Some(index)) = (
+            shop.open,
+            shop.visitors.contains(&actor.connection_id),
+            listed,
+        ) else {
+            return SaleShopReply::Refused(codes::BUY_FAILED);
+        };
+        if shop.items[index].quantity < quantity {
+            return SaleShopReply::Refused(codes::BUY_FAILED);
+        }
+        let mut held = shop.items[index];
+        held.quantity = quantity;
+        shop.items[index].quantity -= quantity;
+        if shop.items[index].quantity == 0 {
+            shop.items.remove(index);
+        }
+        SaleShopReply::Reserved {
+            owner_uid,
+            item: held,
+        }
+    }
+
+    fn settle(
+        &mut self,
+        owner_uid: u32,
+        item: SaleShopItem,
+        credit: u64,
+        kind: u8,
+        members: &[ShopMember<'_>],
+    ) -> Vec<(PlayerConnectionId, SaleShopNotice)> {
+        let Some(owner) = Self::owner_of(members, owner_uid) else {
+            return Vec::new();
+        };
+        let Some(shop) = self.0.get_mut(&owner.connection_id) else {
+            return Vec::new();
+        };
+        shop.earnings = shop.earnings.saturating_add(credit);
+        let sold = SaleShopNotice::Sold {
+            owner_nickname: owner.nickname.to_owned(),
+            owner_uid,
+            item,
+            sold_out: shop.items.is_empty(),
+        };
+        let mut notices = vec![(
+            owner.connection_id,
+            SaleShopNotice::Paid { item, credit, kind },
+        )];
+        notices.push((owner.connection_id, sold.clone()));
+        notices.extend(shop.visitors.iter().map(|visitor| (*visitor, sold.clone())));
+        notices
+    }
+
+    fn release(&mut self, owner_uid: u32, item: SaleShopItem, members: &[ShopMember<'_>]) {
+        let Some(shop) = Self::owner_of(members, owner_uid)
+            .and_then(|owner| self.0.get_mut(&owner.connection_id))
+        else {
+            return;
+        };
+        match shop
+            .items
+            .iter_mut()
+            .find(|listed| listed.slot == item.slot)
+        {
+            Some(listed) => listed.quantity = listed.quantity.saturating_add(item.quantity),
+            None => {
+                shop.items.push(item);
+                shop.items.sort_by_key(|listed| listed.slot);
+            }
+        }
+    }
+
+    fn apply_listing(
         &mut self,
         actor: &ShopActor,
         command: SaleShopCommand,
@@ -317,6 +528,10 @@ impl SaleShops {
                 Some(shop) => (SaleShopReply::Earnings(shop.earnings), None),
                 None => (Refused(codes::EARNINGS_NO_SHOP), None),
             },
+            // Handled by `apply_with_notices`.
+            SaleShopCommand::Reserve { .. }
+            | SaleShopCommand::Settle { .. }
+            | SaleShopCommand::Release { .. } => (Refused(codes::BUY_FAILED), None),
         }
     }
 
@@ -463,6 +678,133 @@ mod tests {
         assert_eq!(
             apply(&mut shops, &seller, SaleShopCommand::Close, true).0,
             SaleShopReply::Refused(codes::CLOSE_NO_SHOP)
+        );
+    }
+
+    #[test]
+    fn a_purchase_holds_units_then_settles_or_puts_them_back() {
+        let mut shops = SaleShops::default();
+        let (seller, buyer) = (actor(1), actor(2));
+        let members = [
+            ShopMember {
+                connection_id: seller.connection_id,
+                uid: seller.uid,
+                nickname: &seller.nickname,
+            },
+            ShopMember {
+                connection_id: buyer.connection_id,
+                uid: buyer.uid,
+                nickname: &buyer.nickname,
+            },
+        ];
+        let mut run =
+            |who: &ShopActor, command| shops.apply_with_notices(who, command, true, 10, &members);
+        let stocked = SaleShopItem {
+            quantity: 2,
+            ..item()
+        };
+        let _ = run(&seller, SaleShopCommand::OpenEdit);
+        let _ = run(&seller, SaleShopCommand::Stock(vec![stocked]));
+        let one = SaleShopItem {
+            quantity: 1,
+            ..item()
+        };
+        assert_eq!(
+            run(
+                &buyer,
+                SaleShopCommand::Reserve {
+                    owner_uid: 101,
+                    item: one
+                }
+            )
+            .0,
+            SaleShopReply::Refused(codes::BUY_FAILED),
+            "only a visitor buys"
+        );
+        let _ = run(&buyer, SaleShopCommand::View(101));
+        assert_eq!(
+            run(
+                &buyer,
+                SaleShopCommand::Reserve {
+                    owner_uid: 999,
+                    item: one
+                }
+            )
+            .0,
+            SaleShopReply::Refused(codes::BUY_NO_SHOP)
+        );
+        assert_eq!(
+            run(
+                &buyer,
+                SaleShopCommand::Reserve {
+                    owner_uid: 101,
+                    item: one
+                }
+            )
+            .0,
+            SaleShopReply::Reserved {
+                owner_uid: 101,
+                item: one
+            }
+        );
+        let two = SaleShopItem {
+            quantity: 2,
+            ..item()
+        };
+        assert_eq!(
+            run(
+                &buyer,
+                SaleShopCommand::Reserve {
+                    owner_uid: 101,
+                    item: two
+                }
+            )
+            .0,
+            SaleShopReply::Refused(codes::BUY_FAILED),
+            "one unit is held"
+        );
+        let _ = run(
+            &buyer,
+            SaleShopCommand::Release {
+                owner_uid: 101,
+                item: one,
+            },
+        );
+        assert!(matches!(
+            run(
+                &buyer,
+                SaleShopCommand::Reserve {
+                    owner_uid: 101,
+                    item: two
+                }
+            )
+            .0,
+            SaleShopReply::Reserved { .. }
+        ));
+        let (reply, _, notices) = run(
+            &buyer,
+            SaleShopCommand::Settle {
+                owner_uid: 101,
+                item: two,
+                credit: 950,
+                kind: 1,
+            },
+        );
+        assert_eq!(reply, SaleShopReply::Applied);
+        assert_eq!(notices.len(), 3);
+        assert!(matches!(
+            notices[0],
+            (to, SaleShopNotice::Paid { credit: 950, .. }) if to == seller.connection_id
+        ));
+        assert!(
+            notices[1..]
+                .iter()
+                .all(|(_, notice)| matches!(notice, SaleShopNotice::Sold { sold_out: true, .. }))
+        );
+        assert_eq!(notices[2].0, buyer.connection_id);
+        assert_eq!(
+            run(&seller, SaleShopCommand::Earnings).0,
+            SaleShopReply::Earnings(950)
         );
     }
 
