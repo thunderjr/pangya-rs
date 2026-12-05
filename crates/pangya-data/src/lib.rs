@@ -895,9 +895,10 @@ impl Catalog {
             let is_ball = self.contains(CatalogKind::Ball, item.item_type_id);
             let is_consumable = self.contains(CatalogKind::Consumable, item.item_type_id);
             let is_part = self.contains(CatalogKind::CharacterPart, item.item_type_id);
-            // Any catalog item may be owned: a caddie, mascot, card or other shop row from the
-            // widened families is as legitimate as a club. Only an id the catalog does not know
-            // at all is a binding fault.
+            // Any catalog item may be owned: a caddie, mascot, card, furniture, skin or set item
+            // bought from the widened shop families is as legitimate as a club. Only an id the
+            // catalog does not know at all is a binding fault. Without this, buying one of those
+            // made the buyer's next login fail with "catalog validation failed".
             if !is_club
                 && !is_ball
                 && !is_consumable
