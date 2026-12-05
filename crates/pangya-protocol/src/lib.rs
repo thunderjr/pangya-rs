@@ -24,6 +24,7 @@ mod us852_inventory;
 mod us852_mail;
 mod us852_match;
 mod us852_match_relay;
+mod us852_match_statistics;
 mod us852_quest;
 mod us852_room;
 mod writer;
@@ -131,7 +132,7 @@ pub use us852_bootstrap::{
     RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter,
     RetailCourseStatistics, RetailEquipment, RetailGameAuth, RetailInventoryClass,
     RetailInventoryItem, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
-    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
+    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };
 pub use us852_character::{
@@ -169,6 +170,7 @@ pub use us852_match_relay::{
     RetailPauseRequest, RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailShotMeterInput,
     RetailShotPowerAnnounce, RetailShotPowerRequest,
 };
+pub use us852_match_statistics::RetailMatchStatisticsReport;
 pub use us852_quest::{
     MAX_RETAIL_QUEST_IDS, RetailAcceptedQuest, RetailQuestAccept, RetailQuestAccepted,
     RetailQuestAction, RetailQuestDismiss, RetailQuestIds, RetailQuestIdsResult,
