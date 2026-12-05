@@ -3094,6 +3094,28 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.settle_club_workshop_inner(settle)))
     }
 
+    fn rank_up_club_workshop(
+        &self,
+        rank_up: pangya_domain::ClubWorkshopRankUp,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::ClubWorkshopRankUpOutcome, RepositoryError>>
+    {
+        Box::pin(self.observed(self.rank_up_club_workshop_inner(rank_up)))
+    }
+
+    fn answer_club_transform(
+        &self,
+        answer: pangya_domain::ClubSetTransformAnswer,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::ClubSetTransformOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.answer_club_transform_inner(answer)))
+    }
+
+    fn grant_club_mastery(
+        &self,
+        grant: pangya_domain::ClubMasteryGrant,
+    ) -> RepositoryFuture<'_, Result<Option<pangya_domain::ClubSetWorkshop>, RepositoryError>> {
+        Box::pin(self.observed(self.grant_club_mastery_inner(grant)))
+    }
+
     fn refresh_daily_quests(
         &self,
         account_id: AccountId,

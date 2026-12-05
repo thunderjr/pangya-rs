@@ -5654,6 +5654,103 @@ pub enum ClubWorkshopLevelUpOutcome {
     Refused,
 }
 
+/// One workshop rank-up (client `0x0167`): the set's mastery pays for the next rank and one
+/// stat point, optionally steered by cards.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubWorkshopRankUp {
+    /// Owner.
+    pub account_id: AccountId,
+    /// Exactly-once key; a later transform answer names it.
+    pub operation_id: EconomyOperationId,
+    /// The club set's inventory row.
+    pub club_id: InventoryItemId,
+    /// The cards spent, as catalog id and count; `None` for none.
+    pub cards: Option<(u32, u16)>,
+    /// The stat the rank-up raises.
+    pub stat: CharacterStat,
+    /// The rank S bonus stat, raised as well.
+    pub bonus_stat: Option<CharacterStat>,
+    /// The rank reached.
+    pub rank: i32,
+    /// The workshop level afterwards.
+    pub level: i32,
+    /// Mastery the rank costs.
+    pub mastery_cost: u32,
+    /// The workshop points and mastery the rank-up was priced against; anything else refuses.
+    pub expected: ClubSetWorkshop,
+    /// The special set a transform is offered into, if the draw offered one.
+    pub transform_type_id: Option<u32>,
+}
+
+/// Result of a workshop rank-up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubWorkshopRankUpOutcome {
+    /// Applied, or the stored result of the same operation.
+    Ranked {
+        /// The spent cards' row, if any.
+        consumed: Option<InventoryQuantityChange>,
+        /// Workshop state afterwards.
+        workshop: ClubSetWorkshop,
+    },
+    /// Not the player's club set, the state moved, not enough mastery, or the cards are short.
+    Refused,
+}
+
+/// The answer to a transform offered by a rank-up (clients `0x0168` and `0x0169`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubSetTransformAnswer {
+    /// Owner.
+    pub account_id: AccountId,
+    /// The rank-up that offered it.
+    pub rank_up: EconomyOperationId,
+    /// `true` turns the set into the offered special set.
+    pub accept: bool,
+}
+
+/// Result of a transform answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubSetTransformOutcome {
+    /// The set became the special set: the old row is gone and a new one granted.
+    Transformed {
+        /// The removed set's row.
+        removed: InventoryItemId,
+        /// Its catalog id.
+        removed_type_id: u32,
+        /// The new set's row.
+        club_id: InventoryItemId,
+        /// Its catalog id.
+        type_id: u32,
+        /// `false` when this repeats an earlier answer.
+        first: bool,
+    },
+    /// The offer was declined; the ranked set stays.
+    Declined {
+        /// The set's row.
+        club_id: InventoryItemId,
+        /// The stat the rank-up raised.
+        stat: CharacterStat,
+        /// `false` when this repeats an earlier answer.
+        first: bool,
+    },
+    /// No such offer, answered the other way, or the special set is already owned.
+    Refused,
+}
+
+/// Mastery a club set earned in one match: ten points times its `ClubSet.iff` rate per hole
+/// (SuperSS-Dev `Game::requestUpdateItemUsedGame`, `GAME/game.cpp:1435`, saved at the end,
+/// `:1632-1660`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubMasteryGrant {
+    /// Owner.
+    pub account_id: AccountId,
+    /// The match it was earned in; one grant per match and player.
+    pub match_id: MatchId,
+    /// The club set played.
+    pub club_id: InventoryItemId,
+    /// Mastery earned.
+    pub points: u32,
+}
+
 /// How a drawn workshop level-up ends (clients `0x0165` and `0x0166`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClubWorkshopSettle {
@@ -5803,6 +5900,32 @@ pub trait PlayerRepository: Send + Sync {
         _level_up: ClubWorkshopLevelUp,
     ) -> RepositoryFuture<'_, Result<ClubWorkshopLevelUpOutcome, RepositoryError>> {
         Box::pin(std::future::ready(Ok(ClubWorkshopLevelUpOutcome::Refused)))
+    }
+
+    /// Spends mastery on one workshop rank exactly once (SuperSS-Dev
+    /// `channel::requestClubSetWorkShopUpRank`, `Game Server/GAME/channel.cpp:10445-10720`).
+    fn rank_up_club_workshop(
+        &self,
+        _rank_up: ClubWorkshopRankUp,
+    ) -> RepositoryFuture<'_, Result<ClubWorkshopRankUpOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ClubWorkshopRankUpOutcome::Refused)))
+    }
+
+    /// Accepts or declines a transform a rank-up offered (SuperSS-Dev `channel.cpp:10722-10900`).
+    fn answer_club_transform(
+        &self,
+        _answer: ClubSetTransformAnswer,
+    ) -> RepositoryFuture<'_, Result<ClubSetTransformOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ClubSetTransformOutcome::Refused)))
+    }
+
+    /// Adds a match's mastery to a club set once per match and player; `None` when it was
+    /// already granted or the set is not the player's.
+    fn grant_club_mastery(
+        &self,
+        _grant: ClubMasteryGrant,
+    ) -> RepositoryFuture<'_, Result<Option<ClubSetWorkshop>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// Keeps or undoes a drawn workshop point (SuperSS-Dev `channel.cpp:10249-10443`).

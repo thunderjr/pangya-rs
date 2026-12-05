@@ -14272,6 +14272,184 @@ async fn game_retail_club_workshop_level_up_cycle(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+/// Issue #18 over the encrypted wire: a rank-up (`0x0167`) spends the set's mastery on rank 1
+/// and one accuracy point, answered by the set's workshop entry in `0x0216` and
+/// `0x0240 {0, stat, club}`; a second rank-up the mastery cannot pay is refused; and transform
+/// answers with nothing offered are refused with SuperSS-Dev's codes.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_club_workshop_rank_up(pool: PgPool) {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-rank-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    // Slots [8, 12, 7, 3, 4] add up to 34: workshop type 0 at rank 0, never transforming.
+    let mut club = record(0x1000_0000, pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES);
+    let at = pangya_data::CLIENT_PAK_CLUB_SET_STATS_OFFSET;
+    for (index, value) in [6_u16, 6, 4, 3, 3, 8, 12, 7, 3, 4].into_iter().enumerate() {
+        club[at + 2 * index..at + 2 * index + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[club],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut consumable = record(0x1a00_0001, 208);
+    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&100_u32.to_le_bytes());
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    // Rank 1 lets accuracy reach 8.
+    let mut limit = vec![0_u8; pangya_data::CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES];
+    limit[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    for (index, value) in [14_u16, 12, 8, 5, 5].into_iter().enumerate() {
+        limit[8 + 2 * index..10 + 2 * index].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "workshop_limit.bin",
+        "club_workshop_level_limit",
+        pangya_data::CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES,
+        &[limit],
+    );
+    let mut costs = vec![0_u8; pangya_data::CLIENT_CLUB_WORKSHOP_RANK_EXP_RECORD_BYTES];
+    for (index, value) in [0_u32, 1_200, 5_300, 17_600, 35_000, 90_000]
+        .into_iter()
+        .enumerate()
+    {
+        costs[4 + 4 * index..8 + 4 * index].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "workshop_rank.bin",
+        "club_workshop_rank_exp",
+        pangya_data::CLIENT_CLUB_WORKSHOP_RANK_EXP_RECORD_BYTES,
+        &[costs],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("rank catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RRankSmith", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    let club_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = 268435456",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("club row");
+    sqlx::query(
+        "INSERT INTO club_set_progress (inventory_item_id, account_id, workshop_mastery) \
+         VALUES ($1, $2, 1500)",
+    )
+    .bind(club_id)
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("mastery");
+    let wire_id = u32::try_from(club_id).expect("club id");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("rank service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RRankSmith").await;
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    let mut rank_up = 0_u32.to_le_bytes().to_vec();
+    rank_up.extend_from_slice(&0_u16.to_le_bytes());
+    rank_up.extend_from_slice(&wire_id.to_le_bytes());
+
+    send_packet(&mut stream, key, 3, 0x0167, &rank_up).await;
+    let (opcode, status) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        (le_u32_at(&status, 4), status[8]),
+        (1, 0xCC),
+        "the set alone"
+    );
+    let block = &status[8 + 1 + 4 + 4 + 4 + 12 + 25..];
+    assert_eq!(
+        (
+            u16::from_le_bytes([block[4], block[5]]),
+            le_u32_at(block, 10),
+            le_u32_at(block, 15)
+        ),
+        (1, 300, 1),
+        "one accuracy point, 300 mastery left, rank 1"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0240, words(&[0, 2, wire_id]))
+    );
+    send_packet(&mut stream, key, 4, 0x0167, &rank_up).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0240, words(&[0x0530_0350]))
+    );
+    send_packet(&mut stream, key, 5, 0x0168, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0242, words(&[0x0530_0450]))
+    );
+    send_packet(&mut stream, key, 6, 0x0169, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0243, words(&[0x0530_0400]))
+    );
+    drop(stream);
+    let (stats, mastery, rank): (Vec<i16>, i32, i32) = sqlx::query_as(
+        "SELECT workshop_stats, workshop_mastery, workshop_rank FROM club_set_progress \
+         WHERE inventory_item_id = $1",
+    )
+    .bind(club_id)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((stats, mastery, rank), (vec![0, 0, 1, 0, 0], 300, 1));
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// A `u16`-length string, as the locker's password fields are sent.
 fn locker_string(text: &[u8]) -> Vec<u8> {
     let mut bytes = u16::try_from(text.len())
