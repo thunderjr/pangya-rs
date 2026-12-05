@@ -2090,6 +2090,25 @@ impl RoomState {
         let (active_before, hole_before) = self.stroke_turn_position();
         match self.stroke.deadline_expired(deadline) {
             Ok(StrokeDeadlineOutcome::Forfeited) => {
+                // With three or more players a turn timeout forfeits the stalled player and the
+                // rest play on. SuperSS drops a stalled versus player's socket
+                // (`GAME/versus_base.cpp:908-969`), so the others see the ordinary left-game
+                // frames from its disconnect path (`GAME/versus.cpp:140-156`); send those same
+                // frames to everyone else here.
+                if let Some(timed_out) = active_before
+                    && let Some(nickname) = self
+                        .member_index(timed_out)
+                        .and_then(|index| self.members.get(index))
+                        .map(|member| member.identity.nickname.display().to_owned())
+                {
+                    self.broadcast_match_except(
+                        timed_out,
+                        RoomEvent::MatchParticipantLeft {
+                            from: timed_out,
+                            nickname,
+                        },
+                    );
+                }
                 let _announced = self.announce_stroke_continuation(active_before, hole_before);
                 RoomCloseOutcome::None
             }
@@ -4067,6 +4086,116 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn a_three_way_turn_timeout_tells_the_others_who_left_and_passes_the_turn() {
+        let members = [identity(1), identity(2), identity(3)];
+        let (mut state, mut first_events) = state(3, None);
+        let (second_tx, mut second_events) = mpsc::channel(64);
+        let (third_tx, mut third_events) = mpsc::channel(64);
+        assert!(state.join(members[1].clone(), None, second_tx).is_ok());
+        assert!(state.join(members[2].clone(), None, third_tx).is_ok());
+        for member in &members {
+            assert!(state.set_ready(member.connection_id, true).is_ok());
+        }
+        let seed = MatchSeed::new([0; 32]);
+        let (weather, wind) = deterministic_conditions(seed).unwrap_or_else(|_| unreachable!());
+        let participants: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                StrokeParticipant::new(
+                    member.account_id,
+                    StrokeRosterOrder::from_index(index).unwrap_or_else(|| unreachable!()),
+                    MatchResultKey::new(Uuid::from_u128(300 + index as u128)),
+                )
+            })
+            .collect();
+        let begin = BeginStrokeMatch::new(
+            MatchId::new(Uuid::from_u128(298)),
+            MatchResultKey::new(Uuid::from_u128(299)),
+            StrokeSeats::from_slice(&participants).unwrap_or_else(|_| unreachable!()),
+            MatchPlan::with_holes(CourseId::new(1).unwrap_or_else(|_| unreachable!()), 1, 0, 4)
+                .unwrap_or_else(|_| unreachable!()),
+            CatalogFingerprint::new([3; 32]),
+            seed,
+            weather,
+            wind,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let roster: Vec<_> = members.iter().map(|member| member.connection_id).collect();
+        let plan = StrokeStartPlan::new(
+            begin,
+            StrokeSeats::from_slice(&roster).unwrap_or_else(|_| unreachable!()),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            3,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        state
+            .prepare_stroke_start(roster[0], plan.clone())
+            .expect("prepare stroke");
+        state
+            .confirm_stroke_begin(
+                roster[0],
+                plan.begin().match_id(),
+                plan.begin().result_key(),
+            )
+            .expect("confirm stroke");
+        let loading = StrokeLoadingComplete::new(100).expect("loading");
+        let mut mark = None;
+        for connection_id in &roster {
+            if let Ok(StrokeLoadingOutcome::PersistenceRequired(required)) =
+                state.stroke_loading_complete(*connection_id, loading)
+            {
+                mark = Some(required);
+            }
+        }
+        state
+            .confirm_stroke_in_game(mark.expect("everyone loaded"))
+            .expect("in game");
+        while first_events.try_recv().is_ok() {}
+        while second_events.try_recv().is_ok() {}
+        while third_events.try_recv().is_ok() {}
+
+        let generation = state.stroke.turn_generation().expect("turn generation");
+        assert_eq!(
+            state.handle_deadline(MatchDeadlineKind::StrokeTurn(generation)),
+            RoomCloseOutcome::None,
+            "two players remain, so nothing settles"
+        );
+        let left = |event: &RoomEvent| matches!(event, RoomEvent::MatchParticipantLeft { from, .. } if *from == roster[0]);
+        let turn_to_second = |event: &RoomEvent| {
+            matches!(
+                event,
+                RoomEvent::StrokeTurn(StrokeMatchPhase::AwaitAction { active, .. })
+                    if *active == roster[1]
+            )
+        };
+        let first: Vec<_> = std::iter::from_fn(|| first_events.try_recv().ok()).collect();
+        assert!(
+            !first.iter().any(left),
+            "the stalled player is not told it left"
+        );
+        for (who, events) in [
+            (
+                "second",
+                std::iter::from_fn(|| second_events.try_recv().ok()).collect::<Vec<_>>(),
+            ),
+            (
+                "third",
+                std::iter::from_fn(|| third_events.try_recv().ok()).collect::<Vec<_>>(),
+            ),
+        ] {
+            let left_at = events.iter().position(left);
+            let turn_at = events.iter().position(turn_to_second);
+            assert!(
+                matches!((left_at, turn_at), (Some(l), Some(t)) if l < t),
+                "{who} is told who left, then the turn passes: {events:?}"
+            );
+        }
     }
 
     #[test]
