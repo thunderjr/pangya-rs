@@ -8760,6 +8760,339 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(pool: PgPool) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 3, 0)
+        .expect("three-hole course");
+    let account = create_account(&pool, "PracticeTwo", 1, 0x1000_0000).await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(2),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: None,
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail match service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"PracticeTwo".to_vec(),
+            user_id: u32::try_from(account.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    // Retail sends the one-byte sub-server ID for channel entry, and gets two frames back.
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    let (character_id, clubset_id, ball_type_id): (i64, i64, i64) = sqlx::query_as(
+        "SELECT character_id, COALESCE(club_item_id, 0), 0::bigint \
+         FROM equipment_sets WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("equipped practice items");
+
+    // Create a one-player Practice room, then start it with the TC_ALL equipment submission the
+    // retail Practice UI sends instead of enabling the ordinary Start button.
+    let mut writer = pangya_protocol::PacketWriter::default();
+    writer.u8(0);
+    writer.u32_le(30_000);
+    writer.u32_le(600_000);
+    writer.u8(1);
+    writer.u8(0x13);
+    writer.u8(3);
+    writer.u8(1);
+    writer.bytes(&[0; 5]);
+    writer.pstring(b"Three Holes", 64).expect("name");
+    writer.pstring(b"", 64).expect("password");
+    send_packet(&mut stream, key, 3, 0x0008, &writer.into_inner()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0049,
+        "room created"
+    );
+    let _census = receive_packet(&mut stream, key).await;
+
+    // Start match: the client receives the pre-match framing, then the roster and the plan.
+    // Weather and wind are not among them; upstream withholds both until every player has
+    // reported its hole loaded, and a retail client crashes mid-load when told early.
+    let mut practice_start = pangya_protocol::PacketWriter::default();
+    practice_start.u8(7);
+    practice_start.u32_le(u32::try_from(character_id).expect("character id"));
+    practice_start.u32_le(0);
+    practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
+    practice_start.u32_le(u32::try_from(ball_type_id).expect("ball type id"));
+    send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
+    for expected in [0x0230_u16, 0x0231, 0x0077] {
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            expected,
+            "match framing"
+        );
+    }
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0076,
+        "match start"
+    );
+    // The player's own statistics, which both reference servers send between the roster and
+    // the plan and which the client waits on before it finishes building the hole.
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0045,
+        "player statistics"
+    );
+    let (opcode, info) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0052, "match plan");
+    // Four header bytes, three u32 fields, eighteen holes, the seed, then eighteen collectible
+    // counts. Both eighteens are fixed-width: the client reads each array by its own size, not
+    // by how many holes the match actually has.
+    assert_eq!(info.len(), 4 + 12 + 18 * 7 + 4 + 18);
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x016a,
+        "mascot seed"
+    );
+    // The census modification that closes the start sequence.
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0048,
+        "start-of-match census update"
+    );
+
+    // Loading finished releases the withheld weather and wind, moves the hole into play, and
+    // hands the player the turn.
+    send_packet(&mut stream, key, 5, 0x0011, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
+    let (opcode, wind) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x005b, "wind");
+    // No reference server ever reports a still hole as zero wind.
+    assert!(wind.first().is_some_and(|&strength| strength >= 1));
+    let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0053, "hole intro");
+    let connection_id = u32::from_le_bytes(
+        hole_intro[..4]
+            .try_into()
+            .expect("hole intro connection ID"),
+    );
+    // `0x0053` names the opening player itself, so no `0x0063` follows it — the three rate
+    // tables do. A `0x0063` here reaches a client whose per-player scene objects do not exist
+    // yet, and it dies dereferencing one.
+    for _ in 0..3 {
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            0x0115,
+            "hole rate table"
+        );
+    }
+
+    // This U.S. 852 Practice flow waits for its own `0x0055` animation barrier. The frame does
+    // not count a stroke; sync below does.
+    let mut init_shot = vec![0, 0]; // normal-shot subtype, absent from the server announce
+    init_shot.extend_from_slice(&[0xaa; 77]);
+    send_packet(&mut stream, key, 6, 0x0012, &init_shot).await;
+    let (opcode, init_echo) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0055, "Practice Init Shot animation barrier");
+    assert_eq!(&init_echo[..4], &connection_id.to_le_bytes());
+    assert_eq!(&init_echo[4..], &[0xaa; 77]);
+
+    // Sync is the one authoritative stroke boundary and gets Practice's reduced 0x006e reply.
+    let mut shot_sync = pangya_protocol::PacketWriter::default();
+    shot_sync.u32_le(connection_id);
+    shot_sync.f32_le(12.5);
+    shot_sync.f32_le(3.0);
+    shot_sync.f32_le(-8.25);
+    shot_sync.bytes(&[2, 0, 0]); // playable, no bunker metadata
+    shot_sync.u32_le(11);
+    shot_sync.u32_le(7);
+    shot_sync.u32_le(0x100);
+    shot_sync.u32_le(0x200);
+    shot_sync.u16_le(345);
+    shot_sync.u8(0);
+    send_packet(&mut stream, key, 7, 0x001b, &shot_sync.into_inner()).await;
+    let (opcode, sync_reply) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x006e, "Practice shot sync");
+    assert_eq!(sync_reply.len(), 19);
+    assert_eq!(&sync_reply[..4], &connection_id.to_le_bytes());
+    assert_eq!(sync_reply[4], 1, "hole number");
+
+    // End Shot closes the animation and hands this flow's perpetual solo turn back.
+    send_packet(&mut stream, key, 8, 0x001c, &[]).await;
+    let (opcode, end_shot) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00cc, "Practice end shot");
+    assert_eq!(
+        end_shot,
+        [connection_id.to_le_bytes().as_slice(), &[0]].concat()
+    );
+    let (opcode, next_shot) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0063, "next Practice shot released");
+    assert_eq!(next_shot, connection_id.to_le_bytes());
+
+    // Finishing hole one answers 0x0065 alone: the next hole is introduced only once the
+    // client reports it loaded (pangbox `game/room/room.go:767-777`, `:558-565`; SuperSS
+    // `GAME/tourney_base.cpp:242-276`).
+    send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0065,
+        "hole one finished"
+    );
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(800))
+            .await
+            .is_empty(),
+        "nothing more until hole two is loaded"
+    );
+    // Hole two loads: weather, wind, the opening player and the rate tables, as on hole one.
+    send_packet(&mut stream, key, 10, 0x001a, &[0; 4]).await;
+    send_packet(&mut stream, key, 11, 0x0011, &[]).await;
+    let intro: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+        .await
+        .into_iter()
+        .map(|(opcode, _)| opcode)
+        .collect();
+    assert_eq!(
+        intro,
+        vec![0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115],
+        "hole two intro after its load"
+    );
+    // A repeated load report introduces nothing twice.
+    send_packet(&mut stream, key, 12, 0x0011, &[]).await;
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(600))
+            .await
+            .is_empty()
+    );
+    // The client asks for its first shot and gets it. Hole two and hole three then play the
+    // same way: one shot, the finish answered by 0x0065 alone, the next hole introduced only
+    // after its own 0x0011; the last finish settles the card.
+    let mut salt = 13_u8;
+    for hole in 2_u8..=3 {
+        if hole == 3 {
+            send_packet(&mut stream, key, salt, 0x0011, &[]).await;
+            salt += 1;
+            let intro: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+                .await
+                .into_iter()
+                .map(|(opcode, _)| opcode)
+                .collect();
+            assert_eq!(
+                intro,
+                vec![0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115],
+                "hole three intro after its load"
+            );
+        }
+        send_packet(&mut stream, key, salt, 0x0034, &[]).await;
+        salt += 1;
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            0x0090,
+            "first shot released"
+        );
+        let mut shot = vec![0, 0];
+        shot.extend_from_slice(&[hole; 77]);
+        send_packet(&mut stream, key, salt, 0x0012, &shot).await;
+        salt += 1;
+        assert_eq!(receive_packet(&mut stream, key).await.0, 0x0055);
+        let mut sync = pangya_protocol::PacketWriter::default();
+        sync.u32_le(connection_id);
+        sync.f32_le(1.0);
+        sync.f32_le(0.0);
+        sync.f32_le(1.0);
+        sync.bytes(&[2, 0, 0]);
+        sync.u32_le(1);
+        sync.u32_le(1);
+        sync.u32_le(0);
+        sync.u32_le(0);
+        sync.u16_le(10);
+        sync.u8(0);
+        send_packet(&mut stream, key, salt, 0x001b, &sync.into_inner()).await;
+        salt += 1;
+        let (opcode, sync_reply) = receive_packet(&mut stream, key).await;
+        assert_eq!((opcode, sync_reply[4]), (0x006e, hole));
+        send_packet(&mut stream, key, salt, 0x001c, &[]).await;
+        salt += 1;
+        assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
+        assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
+        send_packet(&mut stream, key, salt, 0x0031, &[]).await;
+        salt += 1;
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            0x0065,
+            "hole {hole} finished"
+        );
+        if hole == 2 {
+            assert!(
+                drain_available(&mut stream, key, Duration::from_millis(800))
+                    .await
+                    .is_empty(),
+                "nothing more until hole three is loaded"
+            );
+        }
+    }
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0066,
+        "card settled"
+    );
+    let strokes: i16 =
+        sqlx::query_scalar("SELECT strokes FROM match_players WHERE account_id = $1")
+            .bind(account.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("settlement");
+    assert_eq!(strokes, 3, "one stroke on each of the three holes");
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// A real client cannot start a versus room holding fewer players than its capacity, and the
 /// smallest capacity its Make Room dialog offers is two. So the only match a real client can ever
 /// begin is a two-player one, and this drives exactly that over TCP: two authenticated retail
