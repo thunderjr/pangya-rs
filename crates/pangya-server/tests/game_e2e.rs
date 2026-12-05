@@ -20,8 +20,8 @@ use pangya_domain::{
 };
 use pangya_game::{
     BoxTables, EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
-    GameService, GameTermination, LoginBonusRuntimeConfig, SoloRuntimeConfig, StrokeRuntimeConfig,
-    UnknownOpcodePolicy, deterministic_conditions,
+    GameService, GameTermination, LoginBonusRuntimeConfig, ScratchyTable, SoloRuntimeConfig,
+    StrokeRuntimeConfig, UnknownOpcodePolicy, deterministic_conditions,
 };
 use pangya_login::{
     AdvertisedGameServer, BoundedCredentialExecutor, CredentialPolicy, LoginRuntimeConfig,
@@ -13532,7 +13532,14 @@ async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
             },
             Arc::new(M2Metrics::default()),
         )
-        .expect("scratchy service"),
+        .expect("scratchy service")
+        .with_scratchy_table(
+            ScratchyTable::parse(
+                "card 0x1a0000a3\ncard 0x1a000030\n\
+                 prize 0x1800000b 20 1 1\nprize 0x18000006 20 5 1\n",
+            )
+            .expect("scratchy table"),
+        ),
     );
     let (address, shutdown, task) = start_service(service).await;
     let (mut stream, key, _) =
