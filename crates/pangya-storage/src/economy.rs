@@ -965,6 +965,14 @@ impl PgRepository {
 }
 
 impl EconomyRepository for PgRepository {
+    fn change_card_slot(
+        &self,
+        request: pangya_domain::CardSlotChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::CardSlotChanged>, EconomyError>>
+    {
+        Box::pin(self.observed(self.change_card_slot_economy(request)))
+    }
+
     fn open_card_pack(
         &self,
         request: pangya_domain::CardPackOpen,

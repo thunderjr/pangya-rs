@@ -1490,6 +1490,10 @@ impl DecodePacket for RetailEquipmentUpdate {
 ///
 /// Layout from `pangbox/server` (`game/packet/server.go` `ServerPlayerEquipmentUpdated` and its
 /// per-slot bodies), ISC licensed, including the status value it sends.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a full character block is a plain Copy value encoded once per reply"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetailEquipmentUpdated {
     /// Validation/ownership failure; status 1 retains the old durable projection.
@@ -1711,6 +1715,7 @@ impl EncodePacket for RetailEquipmentAnnounce {
                     part_uids: [0; CHARACTER_PARTS],
                     stats: [0; crate::CHARACTER_STATS],
                     mastery: 0,
+                    cards: [0; crate::CHARACTER_CARDS],
                 }
                 .encode_body(writer);
             }
@@ -3249,6 +3254,7 @@ mod tests {
                 part_uids: [0; crate::CHARACTER_PARTS],
                 stats: [0; crate::CHARACTER_STATS],
                 mastery: 0,
+                cards: [0; crate::CHARACTER_CARDS],
             },
         }
     }

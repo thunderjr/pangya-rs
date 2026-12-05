@@ -711,7 +711,15 @@ impl PgRepository {
         .await
         .map_err(repository_db_error)?
         .ok_or(RepositoryError::CorruptData)?;
-        let snapshot = player_snapshot_from_rows(
+        let card_slots: Vec<(i64, i16, i64)> = sqlx::query_as(
+            "SELECT character_id, slot, card_type_id FROM character_card_slots \
+             WHERE account_id = $1",
+        )
+        .bind(account_id.get())
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let mut snapshot = player_snapshot_from_rows(
             account_id,
             account,
             game_master,
@@ -720,6 +728,20 @@ impl PgRepository {
             inventory,
             equipment,
         )?;
+        for (character_id, slot, card_type_id) in card_slots {
+            let character = snapshot
+                .characters
+                .iter_mut()
+                .find(|character| character.id.get() == character_id)
+                .ok_or(RepositoryError::CorruptData)?;
+            let index = usize::try_from(slot)
+                .ok()
+                .and_then(|slot| slot.checked_sub(1))
+                .filter(|index| *index < pangya_domain::CHARACTER_CARD_SLOTS)
+                .ok_or(RepositoryError::CorruptData)?;
+            character.progress.cards[index] =
+                u32::try_from(card_type_id).map_err(|_| RepositoryError::CorruptData)?;
+        }
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(snapshot)
     }
@@ -3379,6 +3401,7 @@ pub(crate) fn character_progress_from_columns(
     Ok(CharacterProgress {
         stats: levels,
         mastery: u32::try_from(mastery).map_err(|_| RepositoryError::CorruptData)?,
+        cards: [0; pangya_domain::CHARACTER_CARD_SLOTS],
     })
 }
 

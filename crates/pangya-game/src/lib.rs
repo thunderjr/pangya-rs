@@ -50,14 +50,14 @@ use pangya_data::Catalog;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
-    BeginStrokeMatchOutcome, CardPackOpen, CardStack, CatalogFingerprint, CharacterId,
-    CharacterStat, CharacterStatChange, CharacterStatChangeResult, CharacterStatDirection,
-    ConsumeHandover, ConsumeItem, CourseId, EconomyCommit, EconomyError, EconomyItemSelector,
-    EconomyOperationId, EconomyRepository, EquipmentChange, HandoverRepository, InventoryClass,
-    InventoryItemId, ItemDefinition, ItemDurability, ItemKind, ItemStacking, ItemTypeId,
-    LoginBonusReward, MarkSoloInGame, MarkSoloInGameOutcome, MarkStrokeInGame,
-    MarkStrokeInGameOutcome, MascotMessageUpdate, MatchAbortReason, MatchId, MatchPlan,
-    MatchRepository, MatchResultKey, MatchSeed, MemberCard, MemberSnapshot, Nickname,
+    BeginStrokeMatchOutcome, CardPackOpen, CardSlotChange, CardSlotChangeKind, CardStack,
+    CatalogFingerprint, CharacterId, CharacterStat, CharacterStatChange, CharacterStatChangeResult,
+    CharacterStatDirection, ConsumeHandover, ConsumeItem, CourseId, EconomyCommit, EconomyError,
+    EconomyItemSelector, EconomyOperationId, EconomyRepository, EquipmentChange,
+    HandoverRepository, InventoryClass, InventoryItemId, ItemDefinition, ItemDurability, ItemKind,
+    ItemStacking, ItemTypeId, LoginBonusReward, MarkSoloInGame, MarkSoloInGameOutcome,
+    MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate, MatchAbortReason, MatchId,
+    MatchPlan, MatchRepository, MatchResultKey, MatchSeed, MemberCard, MemberSnapshot, Nickname,
     OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId, PlayerRepository, PlayerSnapshot,
     PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
     RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword, RoomProfile, RoomSettings,
@@ -86,31 +86,33 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailCaddie, RetailCard, RetailCardInventory, RetailCardMarker, RetailCardPackOpen,
-    RetailCardPackOpened, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
-    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCaddie, RetailCard, RetailCardInventory, RetailCardItemChange, RetailCardMarker,
+    RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip, RetailCardPatcherEquipResult,
+    RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest, RetailCardSlotUpdate,
+    RetailChannel, RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter,
+    RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
     RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
     RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
     RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
     RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCookieBalanceRequest,
     RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
-    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCards,
-    RetailFinishHole, RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest,
-    RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression, RetailHoleWeather,
-    RetailHoleWind, RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign,
-    RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress, RetailLobbyEquipmentUpdate,
-    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
-    RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
-    RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
-    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
-    RetailMatchStatisticsReport, RetailMessageServerList, RetailMessageServerListRequest,
-    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
-    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
-    RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
-    RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
-    RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerLeftNotice,
-    RetailPlayerQuitGame, RetailPlayerStartHole, RetailPlayerStatistics,
+    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
+    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
+    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
+    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
+    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
+    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailLoginBonusClaimRequest,
+    RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant, RetailLoginBonusRequest,
+    RetailLoginBonusStatus, RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed,
+    RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer,
+    RetailMatchStart, RetailMatchStatisticsReport, RetailMessageServerList,
+    RetailMessageServerListRequest, RetailMultiplayerJoined, RetailMultiplayerLeft,
+    RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture, RetailMyRoomInventoryRequest,
+    RetailMyRoomLayout, RetailNewSessionKey, RetailNewSessionKeyRequest, RetailPangBalance,
+    RetailPangRate, RetailPangSpent, RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData,
+    RetailPlayerHistoryEntries, RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo,
+    RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailPlayerStartHole, RetailPlayerStatistics,
     RetailPlayerStatisticsReport, RetailPointBalance, RetailPracticeShotSync,
     RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem, RetailPurchaseRequest,
     RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened, RetailRateTable,
@@ -2778,6 +2780,8 @@ where
                                         | <RetailCharacterStatUpgrade as DecodePacket>::OPCODE
                                         | <RetailCharacterStatDowngrade as DecodePacket>::OPCODE
                                         | <RetailCharacterMasteryCardApply as DecodePacket>::OPCODE
+                                        | <RetailCardPatcherEquip as DecodePacket>::OPCODE
+                                        | <RetailCardRemove as DecodePacket>::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -8793,6 +8797,7 @@ where
                     part_uids: durable_uids,
                     stats: character.progress.stats,
                     mastery: character.progress.mastery,
+                    cards: character.progress.cards,
                 }))
             }
             RetailEquipmentRequested::Caddie(item_id) => {
@@ -9320,6 +9325,140 @@ where
     ///
     /// Every refusal is a status code in the request's own response, never a disconnect: the
     /// client shows SuperSS-Dev's codes as a failed upgrade and stays usable.
+    /// The card in the slot a `0x018C` names, for its reply; `None` when none can be read.
+    async fn removed_card(
+        &self,
+        account_id: AccountId,
+        request: RetailCardSlotRequest,
+    ) -> Option<u32> {
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let character = snapshot
+            .characters
+            .iter()
+            .find(|character| character.id.get() == i64::from(request.character_id))?;
+        let index = usize::try_from(request.slot).ok()?.checked_sub(1)?;
+        character.progress.cards.get(index).copied()
+    }
+
+    /// Validates and applies one card slot change (client `0x018A`, `0x018B`, `0x018C`) and, on
+    /// success, sends SuperSS's `0x0216` slot update first. Returns the reply status: zero, or
+    /// the handler's generic refusal (SuperSS `GAME/channel.cpp:7927-7931`, `:8170-8174`,
+    /// `:8389-8393`).
+    ///
+    /// Slots follow SuperSS (`GAME/channel.cpp:7778-7847`, `:8036`): 1–4 take character cards,
+    /// 5–8 caddie cards and 9–12 NPC cards; slots 4 and 8 need the Club Patcher (`0x018B`), and
+    /// only they do.
+    async fn change_retail_card_slot(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        action: CardSlotAction,
+        request: RetailCardSlotRequest,
+        operation_id: EconomyOperationId,
+    ) -> Result<u32, GameRuntimeError> {
+        let refused = action.refusal();
+        let Ok(slot) = u8::try_from(request.slot) else {
+            return Ok(refused);
+        };
+        let (Ok(character_id), Ok(item_id)) = (
+            CharacterId::new(i64::from(request.character_id)),
+            InventoryItemId::new(i64::from(request.item_id)),
+        ) else {
+            return Ok(refused);
+        };
+        let kind = match action {
+            CardSlotAction::Equip | CardSlotAction::PatcherEquip => {
+                let card_type = ItemTypeId::new(request.item_type_id);
+                let fits = self.catalog.card(card_type).is_some_and(|card| {
+                    matches!(
+                        (card.kind, slot),
+                        (pangya_data::CardKind::Character, 1..=4)
+                            | (pangya_data::CardKind::Caddie, 5..=8)
+                            | (pangya_data::CardKind::Npc, 9..=12)
+                    )
+                });
+                let patcher = action == CardSlotAction::PatcherEquip;
+                if !fits || matches!(slot, 4 | 8) != patcher {
+                    return Ok(refused);
+                }
+                CardSlotChangeKind::Equip {
+                    card_inventory_id: item_id,
+                    card_type_id: card_type,
+                    tool_type_id: patcher.then_some(ItemTypeId::new(CLUB_PATCHER_TYPE_ID)),
+                }
+            }
+            CardSlotAction::Remove => {
+                if !(1..=12).contains(&slot) {
+                    return Ok(refused);
+                }
+                CardSlotChangeKind::Remove {
+                    tool_inventory_id: item_id,
+                    tool_type_id: ItemTypeId::new(request.item_type_id),
+                }
+            }
+        };
+        let changed = match self
+            .repository
+            .change_card_slot(CardSlotChange {
+                account_id,
+                operation_id,
+                character_id,
+                character_type_id: ItemTypeId::new(request.character_type_id),
+                slot,
+                kind,
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(changed) | EconomyCommit::Replayed(changed)) => changed,
+            Err(error) => {
+                tracing::debug!(?error, slot, "card slot change refused");
+                return Ok(refused);
+            }
+        };
+        let row = |stack: CardStack, before: u32| RetailCardItemChange {
+            item_type_id: stack.item_type_id.get(),
+            inventory_id: u32::try_from(stack.inventory_id.get()).unwrap_or(0),
+            quantity_before: before,
+            quantity_after: stack.quantity,
+        };
+        // SuperSS lists the card that left (or the remover), the patcher, then the slot item
+        // (`GAME/channel.cpp:7871-7907`, `:8334-8377`).
+        let mut items = Vec::with_capacity(2);
+        let card_now = if action == CardSlotAction::Remove {
+            if let Some(tool) = changed.tool {
+                items.push(row(tool, tool.quantity.saturating_add(1)));
+            }
+            items.push(row(changed.card, 0));
+            0
+        } else {
+            items.push(row(changed.card, 1));
+            if let Some(tool) = changed.tool {
+                items.push(row(tool, tool.quantity.saturating_add(1)));
+            }
+            changed.card_type_id.get()
+        };
+        let unix_time = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        self.send(
+            framed,
+            &RetailCardSlotUpdate {
+                unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                items,
+                character_type_id: request.character_type_id,
+                character_id: request.character_id,
+                card_type_id: card_now,
+                slot,
+            },
+        )
+        .await?;
+        Ok(0)
+    }
+
     async fn handle_retail_character_mastery(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -9357,20 +9496,92 @@ where
                     payload,
                     profile,
                     ServiceKind::Game,
-                );
-                let card_iff_id = request.as_ref().map_or(0, |value| value.card_iff_id);
-                tracing::debug!(
-                    decoded = request.is_ok(),
-                    card_iff_id,
-                    "retail mastery card apply refused"
-                );
-                // Applying a card needs owned, equippable cards (issue #5); until they exist the
-                // request receives SuperSS-Dev's generic refusal and nothing changes.
+                )
+                .map(|value| RetailCardSlotRequest {
+                    character_type_id: value.character_iff_id,
+                    character_id: value.character_uid,
+                    item_type_id: value.card_iff_id,
+                    item_id: value.card_uid,
+                    slot: value.card_slot,
+                });
+                let card_iff_id = request.as_ref().map_or(0, |value| value.item_type_id);
+                let status = match request {
+                    Ok(request) => {
+                        self.change_retail_card_slot(
+                            framed,
+                            account_id,
+                            CardSlotAction::Equip,
+                            request,
+                            card_slot_operation_id(account_id, opcode, payload, operation),
+                        )
+                        .await?
+                    }
+                    Err(_) => RETAIL_MASTERY_CARD_FAILED,
+                };
                 self.send(
                     framed,
                     &RetailCharacterMasteryCardApplyResult {
-                        status: RETAIL_MASTERY_CARD_FAILED,
+                        status,
                         card_iff_id,
+                    },
+                )
+                .await
+            }
+            <RetailCardPatcherEquip as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailCardPatcherEquip>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map(|value| value.0);
+                let card_type_id = request.as_ref().map_or(0, |value| value.item_type_id);
+                let status = match request {
+                    Ok(request) => {
+                        self.change_retail_card_slot(
+                            framed,
+                            account_id,
+                            CardSlotAction::PatcherEquip,
+                            request,
+                            card_slot_operation_id(account_id, opcode, payload, operation),
+                        )
+                        .await?
+                    }
+                    Err(_) => RETAIL_CARD_PATCHER_FAILED,
+                };
+                self.send(
+                    framed,
+                    &RetailCardPatcherEquipResult {
+                        status,
+                        card_type_id,
+                    },
+                )
+                .await
+            }
+            <RetailCardRemove as DecodePacket>::OPCODE => {
+                let request =
+                    decode_packet_payload::<RetailCardRemove>(payload, profile, ServiceKind::Game)
+                        .map(|value| value.0);
+                let (status, card_type_id) = match request {
+                    Ok(request) => {
+                        let removed = self.removed_card(account_id, request).await.unwrap_or(0);
+                        let status = self
+                            .change_retail_card_slot(
+                                framed,
+                                account_id,
+                                CardSlotAction::Remove,
+                                request,
+                                card_slot_operation_id(account_id, opcode, payload, operation),
+                            )
+                            .await?;
+                        (status, removed)
+                    }
+                    Err(_) => (RETAIL_CARD_REMOVE_FAILED, 0),
+                };
+                self.send(
+                    framed,
+                    &RetailCardRemoveResult {
+                        status,
+                        card_type_id,
                     },
                 )
                 .await
@@ -11061,6 +11272,7 @@ where
                         .unwrap_or([0; CHARACTER_PARTS]),
                     stats: character.progress.stats,
                     mastery: character.progress.mastery,
+                    cards: character.progress.cards,
                 },
                 caddie: retail_state
                     .caddie
@@ -11113,6 +11325,7 @@ where
                     part_uids,
                     stats: value.progress.stats,
                     mastery: value.progress.mastery,
+                    cards: value.progress.cards,
                 }
                 .roster_entry(),
             );
@@ -11220,7 +11433,31 @@ where
             .collect::<Result<Vec<_>, GameRuntimeError>>()?;
         self.send(framed, &RetailCardInventory { cards }).await?;
         self.send(framed, &RetailCardMarker).await?;
-        self.send(framed, &RetailEquippedCards).await?;
+        let equipped = snapshot
+            .characters
+            .iter()
+            .flat_map(|character| {
+                character
+                    .progress
+                    .cards
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, card)| **card != 0)
+                    .map(move |(index, card)| (character, index, *card))
+            })
+            .map(|(character, index, card)| {
+                let slot = u32::try_from(index + 1).map_err(|_| GameRuntimeError::Snapshot)?;
+                Ok(RetailEquippedCard {
+                    character_type_id: character.item_type_id.get(),
+                    character_id: narrow(character.id.get())?,
+                    card_type_id: card,
+                    slot,
+                    kind: card_slot_kind(slot),
+                })
+            })
+            .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        self.send(framed, &RetailEquippedCards { cards: equipped })
+            .await?;
 
         // The lobby header reads its balances from these, not from the statistics block, so
         // without them a funded account still shows zero pang and zero cookies.
@@ -11771,6 +12008,7 @@ fn retail_character_from_snapshot(
         part_uids,
         stats: character.progress.stats,
         mastery: character.progress.mastery,
+        cards: character.progress.cards,
     })
 }
 
@@ -11809,6 +12047,7 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 part_uids: [0; CHARACTER_PARTS],
                 stats: card.character_progress.stats,
                 mastery: card.character_progress.mastery,
+                cards: card.character_progress.cards,
             },
             caddie: RetailCaddie::default(),
             club_set_iff_id: card.club_set_iff_id,
@@ -11854,6 +12093,7 @@ fn retail_room_player(slot: usize, member: &MemberSnapshot) -> RetailRoomPlayer 
             part_uids: [0; CHARACTER_PARTS],
             stats: member.card().character_progress.stats,
             mastery: member.card().character_progress.mastery,
+            cards: member.card().character_progress.cards,
         },
     }
 }
@@ -12044,6 +12284,62 @@ fn retail_item_use_operation_id(
 /// Scoped like a retail purchase: an exact encrypted-frame replay on this transport derives the
 /// same key and replays the durable result; a later identical request carries a new client salt
 /// and is a new removal.
+/// The card kind number a slot holds: character cards in 1–4, caddie cards in 5–8, NPC cards in
+/// 9–12 (SuperSS `GAME/channel.cpp:7788-7847`; `Projeto IOCP/TYPE/data_iff.h:682-689`).
+const fn card_slot_kind(slot: u32) -> u32 {
+    match slot {
+        1..=4 => 0,
+        5..=8 => 1,
+        _ => 5,
+    }
+}
+
+/// The Club Patcher, which slots 4 and 8 use up (SuperSS `CLUB_PATCHER_TYPEID`,
+/// `Game Server/TYPE/pangya_game_st.h:54`).
+const CLUB_PATCHER_TYPE_ID: u32 = 0x1a00_018f;
+/// `0x0272` generic refusal (SuperSS `GAME/channel.cpp:8170-8174`).
+const RETAIL_CARD_PATCHER_FAILED: u32 = 0x0520_0800;
+/// `0x0273` generic refusal (SuperSS `GAME/channel.cpp:8389-8393`).
+const RETAIL_CARD_REMOVE_FAILED: u32 = 0x0520_0850;
+
+/// Which card slot command a request is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CardSlotAction {
+    Equip,
+    PatcherEquip,
+    Remove,
+}
+
+impl CardSlotAction {
+    const fn refusal(self) -> u32 {
+        match self {
+            Self::Equip => RETAIL_MASTERY_CARD_FAILED,
+            Self::PatcherEquip => RETAIL_CARD_PATCHER_FAILED,
+            Self::Remove => RETAIL_CARD_REMOVE_FAILED,
+        }
+    }
+}
+
+/// Derives the durable key of one card slot frame on this transport.
+fn card_slot_operation_id(
+    account_id: AccountId,
+    opcode: u16,
+    payload: &[u8],
+    operation: CharacterStatOperation,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-card-slot");
+    hasher.update(operation.scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(operation.sequence.to_le_bytes());
+    hasher.update(opcode.to_le_bytes());
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
 fn inventory_removal_operation_id(
     account_id: AccountId,
     opcode: u16,

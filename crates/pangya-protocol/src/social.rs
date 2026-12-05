@@ -812,6 +812,7 @@ impl EncodePacket for UserCharacterInfoResponse {
             part_uids: [0; crate::CHARACTER_PARTS],
             stats: self.stats,
             mastery: self.mastery,
+            cards: [0; crate::CHARACTER_CARDS],
         }
         .encode_body(writer);
         Ok(())
