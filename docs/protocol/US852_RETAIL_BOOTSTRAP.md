@@ -307,8 +307,11 @@ Four details that are easy to get wrong and were pinned by tests:
 
 ## Current retail match scope
 
-The retail room and match packets are routed. Versus rooms require exactly two ready players;
-the room-driven plan retains 3/6/9/18-hole cards and the selected front/back/random/shuffle
+The retail room and match packets are routed. Versus rooms start with two to four ready
+players (migration `0040` widens roster order and place to 0-3 and 1-4). Turns go round-robin in
+join order among players who have not finished the hole. A player who quits or drops forfeits,
+ranks below everyone who stayed, and the rest play on; once one player remains, they settle at
+once, as winner-by-forfeit unless they had already finished. The room-driven plan retains 3/6/9/18-hole cards and the selected front/back/random/shuffle
 ordering. The stroke aggregate advances each hole and settles the whole card once, while each
 hole emits its required `0x0053` opening-player introduction. Synthetic M5/M6 remain separate
 one-hole compatibility checkpoints; that limitation does not describe the retail path.

@@ -11,10 +11,10 @@ use std::{
 
 use pangya_domain::{
     AbortMatch, AbortStrokeMatch, AccountId, BeginSoloMatch, BeginStrokeMatch, CharacterId,
-    ChatText, CommitSoloHole, CommitStrokeMatch, MarkSoloInGame, MarkStrokeInGame,
-    MatchAbortReason, MatchId, MatchResultKey, MemberCard, MemberSnapshot, Nickname,
-    PlayerConnectionId, RoomError, RoomId, RoomName, RoomPassword, RoomSettings, RoomSnapshot,
-    RoomSummary, SoloMatchResult, StrokeMatchResult,
+    ChatText, CommitSoloHole, CommitStrokeMatch, MAX_STROKE_PLAYERS, MIN_STROKE_PLAYERS,
+    MarkSoloInGame, MarkStrokeInGame, MatchAbortReason, MatchId, MatchResultKey, MemberCard,
+    MemberSnapshot, Nickname, PlayerConnectionId, RoomError, RoomId, RoomName, RoomPassword,
+    RoomSettings, RoomSnapshot, RoomSummary, SoloMatchResult, StrokeMatchResult, StrokeSeats,
 };
 use pangya_protocol::{
     LoadingComplete, ShotAction, ShotResult, StrokeLoadingComplete, StrokeShotAction,
@@ -840,9 +840,9 @@ struct RoomState {
 #[derive(Clone, Copy)]
 struct StrokeTerminal {
     result: StrokeMatchResult,
-    roster: [PlayerConnectionId; 2],
+    roster: StrokeSeats<PlayerConnectionId>,
     generation: u64,
-    delivered: [bool; 2],
+    delivered: [bool; MAX_STROKE_PLAYERS],
 }
 
 impl RoomState {
@@ -1390,30 +1390,37 @@ impl RoomState {
         if !self.members[caller_index].owner {
             return Err(StrokeMatchError::NotOwner);
         }
-        if self.members.len() != 2 {
+        if !(MIN_STROKE_PLAYERS..=MAX_STROKE_PLAYERS).contains(&self.members.len()) {
             return Err(StrokeMatchError::NotExactlyTwo);
         }
         if self.members.iter().any(|member| !member.ready) {
             return Err(StrokeMatchError::NotReady);
         }
-        let mut order = [0_usize, 1_usize];
+        let mut order: Vec<usize> = (0..self.members.len()).collect();
         order.sort_by_key(|index| {
             let member = &self.members[*index];
             (member.joined_order, member.identity.connection_id)
         });
-        let roster = [
-            self.members[order[0]].identity.connection_id,
-            self.members[order[1]].identity.connection_id,
-        ];
-        let accounts = [
-            self.members[order[0]].identity.account_id,
-            self.members[order[1]].identity.account_id,
-        ];
+        let roster: Vec<_> = order
+            .iter()
+            .map(|index| self.members[*index].identity.connection_id)
+            .collect();
+        let accounts: Vec<_> = order
+            .iter()
+            .map(|index| self.members[*index].identity.account_id)
+            .collect();
         let participants = plan.begin().participants();
-        if accounts[0] == accounts[1]
-            || *plan.roster() != roster
-            || participants[0].account_id() != accounts[0]
-            || participants[1].account_id() != accounts[1]
+        let distinct_accounts = accounts
+            .iter()
+            .enumerate()
+            .all(|(index, account)| !accounts[..index].contains(account));
+        if !distinct_accounts
+            || plan.roster() != roster.as_slice()
+            || participants.len() != accounts.len()
+            || participants
+                .iter()
+                .zip(&accounts)
+                .any(|(participant, account)| participant.account_id() != *account)
         {
             return Err(StrokeMatchError::RosterMismatch);
         }
@@ -1505,9 +1512,15 @@ impl RoomState {
             match_id: mark.match_id(),
             phase: self.stroke.phase(),
         });
+        // With three or more players, those who left during the load forfeit before the first
+        // turn is announced, so the opening turn names someone who is actually here.
+        if !self.stroke.departures_end_match() {
+            let _continuing = self.stroke.forfeit_departed()?;
+        }
         self.broadcast_match(RoomEvent::StrokeTurn(self.stroke.phase()));
-        // Someone left during the load: they forfeit now that the hole is entered, and the
-        // remaining participant settles exactly as for a mid-hole disconnect.
+        // Someone left during the load and only one participant remains: the departed forfeit
+        // now that the hole is entered, and the survivor settles exactly as for a mid-hole
+        // disconnect.
         if let Some(commit) = self.stroke.forfeit_departed()? {
             self.deadlines.clear_stroke();
             let _delivered = self.request_stroke_settlement(commit, None);
@@ -1626,12 +1639,7 @@ impl RoomState {
         caller: PlayerConnectionId,
     ) -> Result<StrokeHoleOutOutcome, StrokeMatchError> {
         self.stroke_participant(caller)?;
-        let active_before = active_participant(self.stroke.phase());
-        let hole_before = match self.stroke.phase() {
-            StrokeMatchPhase::AwaitAction { hole, .. }
-            | StrokeMatchPhase::AwaitResult { hole, .. } => Some(hole),
-            _ => None,
-        };
+        let (active_before, hole_before) = self.stroke_turn_position();
         let outcome = self.stroke.hole_out(caller)?;
         match outcome {
             StrokeHoleOutOutcome::Settlement(commit) => {
@@ -1647,47 +1655,72 @@ impl RoomState {
             // even though the client must receive a fresh 0x0053 introduction rather than a
             // stale 0x0063 handover.
             StrokeHoleOutOutcome::Waiting => {
-                let hole_changed = match (hole_before, self.stroke.phase()) {
-                    (Some(before), StrokeMatchPhase::AwaitAction { hole, .. }) => hole != before,
-                    _ => false,
-                };
-                let active_after = active_participant(self.stroke.phase());
-                let turn_changed = active_after != active_before;
-                // A hole reset is an ordered match event even when seat one already held the
-                // previous turn. Keeping this decision explicit prevents callers from collapsing
-                // the reset into a same-player 0x0063 handover.
-                if turn_changed || hole_changed {
-                    let plan = self
-                        .stroke
-                        .start_plan()
-                        .ok_or(StrokeMatchError::InvalidPhase)?;
-                    let generation = self
-                        .stroke
-                        .turn_generation()
-                        .ok_or(StrokeMatchError::Invariant)?;
-                    self.deadlines.stroke_turn =
-                        Some((Instant::now() + plan.turn_timeout(), generation));
-                    self.broadcast_match(RoomEvent::StrokeTurn(self.stroke.phase()));
-                }
+                self.announce_stroke_continuation(active_before, hole_before)?;
             }
             StrokeHoleOutOutcome::Duplicate => {}
         }
         Ok(outcome)
     }
 
+    /// The participant holding the turn and the hole in play, captured before a transition.
+    fn stroke_turn_position(&self) -> (Option<PlayerConnectionId>, Option<u8>) {
+        let phase = self.stroke.phase();
+        let hole = match phase {
+            StrokeMatchPhase::AwaitAction { hole, .. }
+            | StrokeMatchPhase::AwaitResult { hole, .. } => Some(hole),
+            _ => None,
+        };
+        (active_participant(phase), hole)
+    }
+
+    /// Restarts the turn deadline and announces the turn after a transition that left the match
+    /// running, when either the turn or the hole changed.
+    fn announce_stroke_continuation(
+        &mut self,
+        active_before: Option<PlayerConnectionId>,
+        hole_before: Option<u8>,
+    ) -> Result<(), StrokeMatchError> {
+        let hole_changed = match (hole_before, self.stroke.phase()) {
+            (Some(before), StrokeMatchPhase::AwaitAction { hole, .. }) => hole != before,
+            _ => false,
+        };
+        let active_after = active_participant(self.stroke.phase());
+        let turn_changed = active_after != active_before;
+        // A hole reset is an ordered match event even when seat one already held the
+        // previous turn. Keeping this decision explicit prevents callers from collapsing
+        // the reset into a same-player 0x0063 handover.
+        if turn_changed || hole_changed {
+            let plan = self
+                .stroke
+                .start_plan()
+                .ok_or(StrokeMatchError::InvalidPhase)?;
+            let generation = self
+                .stroke
+                .turn_generation()
+                .ok_or(StrokeMatchError::Invariant)?;
+            self.deadlines.stroke_turn = Some((Instant::now() + plan.turn_timeout(), generation));
+            self.broadcast_match(RoomEvent::StrokeTurn(self.stroke.phase()));
+        }
+        Ok(())
+    }
+
     fn stroke_give_up(
         &mut self,
         caller: PlayerConnectionId,
-    ) -> Result<CommitStrokeMatch, StrokeMatchError> {
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
         self.stroke_participant(caller)?;
-        let commit = self.stroke.give_up(caller)?;
+        let (active_before, hole_before) = self.stroke_turn_position();
+        let Some(commit) = self.stroke.give_up(caller)? else {
+            self.announce_stroke_continuation(active_before, hole_before)?;
+            return Ok(None);
+        };
         self.deadlines.clear_stroke();
         let _delivered = self.request_stroke_settlement(commit, None);
         self.broadcast_match(RoomEvent::StrokePhase {
             match_id: commit.match_id(),
             phase: self.stroke.phase(),
         });
-        Ok(commit)
+        Ok(Some(commit))
     }
 
     async fn apply_stroke_commit(
@@ -1708,12 +1741,11 @@ impl RoomState {
             } else {
                 let roster = self
                     .stroke
-                    .roster()
-                    .copied()
+                    .roster_seats()
                     .ok_or(StrokeMatchError::InvalidPhase)?;
                 let generation = self.stroke.game_generation().unwrap_or(0);
                 let committed = self.stroke.apply_commit(result)?;
-                (roster, committed, generation, [false; 2])
+                (roster, committed, generation, [false; MAX_STROKE_PLAYERS])
             };
         self.pending_stroke_persistence = None;
         self.stroke_persistence_recipient = None;
@@ -1779,8 +1811,7 @@ impl RoomState {
     ) -> Result<(), StrokeMatchError> {
         let roster = self
             .stroke
-            .roster()
-            .copied()
+            .roster_seats()
             .ok_or(StrokeMatchError::InvalidPhase)?;
         if self.stroke.pending_abort().is_none() {
             let prepared = self
@@ -1913,6 +1944,7 @@ impl RoomState {
                 .member_index(caller)
                 .and_then(|index| self.members.get(index))
                 .map(|member| member.identity.nickname.display().to_owned());
+            let (active_before, hole_before) = self.stroke_turn_position();
             let outcome = self.stroke.disconnect(caller);
             // Every reference tells the others who left an in-progress game: pangbox broadcasts
             // `ServerPlayerQuitGame` (`game/room/room.go:965-967`), SuperSS sends `0x0061` and a
@@ -1922,6 +1954,7 @@ impl RoomState {
                 Some(nickname),
                 Ok(
                     StrokeDeadlineOutcome::Settlement(_)
+                    | StrokeDeadlineOutcome::Forfeited
                     | StrokeDeadlineOutcome::Departed
                     | StrokeDeadlineOutcome::InGameRequired(_),
                 ),
@@ -1937,6 +1970,10 @@ impl RoomState {
             }
             match outcome {
                 Ok(StrokeDeadlineOutcome::Departed) => RoomCloseOutcome::None,
+                Ok(StrokeDeadlineOutcome::Forfeited) => {
+                    let _announced = self.announce_stroke_continuation(active_before, hole_before);
+                    RoomCloseOutcome::None
+                }
                 Ok(StrokeDeadlineOutcome::InGameRequired(mark)) => {
                     self.deadlines.stroke_loading = None;
                     self.deliver_to_one_remaining(caller, RoomEvent::StrokeInGameRequested(mark));
@@ -2050,7 +2087,31 @@ impl RoomState {
     }
 
     fn handle_stroke_deadline(&mut self, deadline: StrokeDeadline) -> RoomCloseOutcome {
+        let (active_before, hole_before) = self.stroke_turn_position();
         match self.stroke.deadline_expired(deadline) {
+            Ok(StrokeDeadlineOutcome::Forfeited) => {
+                // With three or more players a turn timeout forfeits the stalled player and the
+                // rest play on. SuperSS drops a stalled versus player's socket
+                // (`GAME/versus_base.cpp:908-969`), so the others see the ordinary left-game
+                // frames from its disconnect path (`GAME/versus.cpp:140-156`); send those same
+                // frames to everyone else here.
+                if let Some(timed_out) = active_before
+                    && let Some(nickname) = self
+                        .member_index(timed_out)
+                        .and_then(|index| self.members.get(index))
+                        .map(|member| member.identity.nickname.display().to_owned())
+                {
+                    self.broadcast_match_except(
+                        timed_out,
+                        RoomEvent::MatchParticipantLeft {
+                            from: timed_out,
+                            nickname,
+                        },
+                    );
+                }
+                let _announced = self.announce_stroke_continuation(active_before, hole_before);
+                RoomCloseOutcome::None
+            }
             Ok(StrokeDeadlineOutcome::Settlement(commit)) => {
                 self.deadlines.clear_stroke();
                 let _delivered = self.request_stroke_settlement(commit, None);
@@ -2125,7 +2186,7 @@ impl RoomState {
         }
     }
 
-    fn broadcast_connections(&self, roster: &[PlayerConnectionId; 2], event: RoomEvent) {
+    fn broadcast_connections(&self, roster: &[PlayerConnectionId], event: RoomEvent) {
         for connection_id in roster {
             if let Some(index) = self.member_index(*connection_id)
                 && let Some(member) = self.members.get(index)
@@ -2336,7 +2397,7 @@ enum RoomCommand {
     },
     StrokeGiveUp {
         caller: PlayerConnectionId,
-        reply: oneshot::Sender<Result<CommitStrokeMatch, StrokeMatchError>>,
+        reply: oneshot::Sender<Result<Option<CommitStrokeMatch>, StrokeMatchError>>,
     },
     ApplyStrokeCommit {
         result: StrokeMatchResult,
@@ -2997,11 +3058,12 @@ impl RoomHandle {
         receive.await.map_err(|_| StrokeMatchError::Closed)?
     }
 
-    /// Applies any participant's give-up and returns automatic settlement.
+    /// Applies any participant's give-up and returns automatic settlement, or `None` while
+    /// two or more others play on.
     pub async fn stroke_give_up(
         &self,
         caller: PlayerConnectionId,
-    ) -> Result<CommitStrokeMatch, StrokeMatchError> {
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
         let (reply, receive) = oneshot::channel();
         self.send_stroke(RoomCommand::StrokeGiveUp { caller, reply })?;
         receive.await.map_err(|_| StrokeMatchError::Closed)?
@@ -3871,6 +3933,8 @@ mod tests {
         let commit = state
             .stroke
             .give_up(first.connection_id)
+            .ok()
+            .flatten()
             .expect("settlement");
         let result = persisted_stroke(commit);
         state
@@ -3932,6 +3996,8 @@ mod tests {
         let commit = state
             .stroke
             .give_up(first.connection_id)
+            .ok()
+            .flatten()
             .expect("settlement");
         let result = persisted_stroke(commit);
         let delivery = TerminalDelivery {
@@ -3979,7 +4045,7 @@ mod tests {
     }
 
     fn playing_stroke_room(state: &mut RoomState, plan: &StrokeStartPlan) {
-        let roster = *plan.roster();
+        let roster = plan.roster_seats();
         state
             .prepare_stroke_start(roster[0], plan.clone())
             .expect("prepare stroke");
@@ -4020,6 +4086,116 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn a_three_way_turn_timeout_tells_the_others_who_left_and_passes_the_turn() {
+        let members = [identity(1), identity(2), identity(3)];
+        let (mut state, mut first_events) = state(3, None);
+        let (second_tx, mut second_events) = mpsc::channel(64);
+        let (third_tx, mut third_events) = mpsc::channel(64);
+        assert!(state.join(members[1].clone(), None, second_tx).is_ok());
+        assert!(state.join(members[2].clone(), None, third_tx).is_ok());
+        for member in &members {
+            assert!(state.set_ready(member.connection_id, true).is_ok());
+        }
+        let seed = MatchSeed::new([0; 32]);
+        let (weather, wind) = deterministic_conditions(seed).unwrap_or_else(|_| unreachable!());
+        let participants: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                StrokeParticipant::new(
+                    member.account_id,
+                    StrokeRosterOrder::from_index(index).unwrap_or_else(|| unreachable!()),
+                    MatchResultKey::new(Uuid::from_u128(300 + index as u128)),
+                )
+            })
+            .collect();
+        let begin = BeginStrokeMatch::new(
+            MatchId::new(Uuid::from_u128(298)),
+            MatchResultKey::new(Uuid::from_u128(299)),
+            StrokeSeats::from_slice(&participants).unwrap_or_else(|_| unreachable!()),
+            MatchPlan::with_holes(CourseId::new(1).unwrap_or_else(|_| unreachable!()), 1, 0, 4)
+                .unwrap_or_else(|_| unreachable!()),
+            CatalogFingerprint::new([3; 32]),
+            seed,
+            weather,
+            wind,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let roster: Vec<_> = members.iter().map(|member| member.connection_id).collect();
+        let plan = StrokeStartPlan::new(
+            begin,
+            StrokeSeats::from_slice(&roster).unwrap_or_else(|_| unreachable!()),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            3,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        state
+            .prepare_stroke_start(roster[0], plan.clone())
+            .expect("prepare stroke");
+        state
+            .confirm_stroke_begin(
+                roster[0],
+                plan.begin().match_id(),
+                plan.begin().result_key(),
+            )
+            .expect("confirm stroke");
+        let loading = StrokeLoadingComplete::new(100).expect("loading");
+        let mut mark = None;
+        for connection_id in &roster {
+            if let Ok(StrokeLoadingOutcome::PersistenceRequired(required)) =
+                state.stroke_loading_complete(*connection_id, loading)
+            {
+                mark = Some(required);
+            }
+        }
+        state
+            .confirm_stroke_in_game(mark.expect("everyone loaded"))
+            .expect("in game");
+        while first_events.try_recv().is_ok() {}
+        while second_events.try_recv().is_ok() {}
+        while third_events.try_recv().is_ok() {}
+
+        let generation = state.stroke.turn_generation().expect("turn generation");
+        assert_eq!(
+            state.handle_deadline(MatchDeadlineKind::StrokeTurn(generation)),
+            RoomCloseOutcome::None,
+            "two players remain, so nothing settles"
+        );
+        let left = |event: &RoomEvent| matches!(event, RoomEvent::MatchParticipantLeft { from, .. } if *from == roster[0]);
+        let turn_to_second = |event: &RoomEvent| {
+            matches!(
+                event,
+                RoomEvent::StrokeTurn(StrokeMatchPhase::AwaitAction { active, .. })
+                    if *active == roster[1]
+            )
+        };
+        let first: Vec<_> = std::iter::from_fn(|| first_events.try_recv().ok()).collect();
+        assert!(
+            !first.iter().any(left),
+            "the stalled player is not told it left"
+        );
+        for (who, events) in [
+            (
+                "second",
+                std::iter::from_fn(|| second_events.try_recv().ok()).collect::<Vec<_>>(),
+            ),
+            (
+                "third",
+                std::iter::from_fn(|| third_events.try_recv().ok()).collect::<Vec<_>>(),
+            ),
+        ] {
+            let left_at = events.iter().position(left);
+            let turn_at = events.iter().position(turn_to_second);
+            assert!(
+                matches!((left_at, turn_at), (Some(l), Some(t)) if l < t),
+                "{who} is told who left, then the turn passes: {events:?}"
+            );
+        }
     }
 
     #[test]
@@ -4754,7 +4930,9 @@ mod tests {
         let commit = handle
             .stroke_give_up(first.connection_id)
             .await
-            .unwrap_or_else(|_| unreachable!());
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
         let owner_events: Vec<_> = std::iter::from_fn(|| owner_rx.try_recv().ok()).collect();
         let second_events: Vec<_> = std::iter::from_fn(|| second_rx.try_recv().ok()).collect();
         assert!(
@@ -4866,6 +5044,8 @@ mod tests {
         let commit = state
             .stroke
             .give_up(first.connection_id)
+            .ok()
+            .flatten()
             .expect("settlement");
         let persisted = persisted_stroke(commit);
         let apply = tokio::spawn(async move { state.apply_stroke_commit(persisted).await });
@@ -4939,6 +5119,8 @@ mod tests {
         while owner_tx.try_send(RoomEvent::Closed).is_ok() {}
         let commit = fallback
             .stroke_give_up(first.connection_id)
+            .ok()
+            .flatten()
             .expect("give-up settlement");
         assert!(
             !owner_cancel.is_cancelled(),
@@ -4989,6 +5171,8 @@ mod tests {
         while second_tx.try_send(RoomEvent::Closed).is_ok() {}
         let commit = retained
             .stroke_give_up(first.connection_id)
+            .ok()
+            .flatten()
             .expect("give-up settlement");
         assert!(!owner_cancel.is_cancelled());
         assert!(!second_cancel.is_cancelled());
