@@ -1003,6 +1003,41 @@ pub struct InventoryRemovalResult {
     pub quantity_after: u32,
 }
 
+/// Open one owned card pack: remove one unit and add the server-drawn cards, once per operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CardPackOpen {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// Inventory row of the pack.
+    pub pack_inventory_id: InventoryItemId,
+    /// Catalog id the client named for the pack; must match the row.
+    pub pack_type_id: ItemTypeId,
+    /// Cards the server drew, in draw order.
+    pub cards: Vec<ItemTypeId>,
+}
+
+/// One card inventory row as an operation left it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardStack {
+    /// Inventory row (gone when `quantity` is zero).
+    pub inventory_id: InventoryItemId,
+    /// Catalog id.
+    pub item_type_id: ItemTypeId,
+    /// Units on the row afterwards.
+    pub quantity: u32,
+}
+
+/// Durable result of opening one card pack.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CardPackOpened {
+    /// The pack row after one unit was used.
+    pub pack: CardStack,
+    /// One row per drawn card, in draw order.
+    pub cards: Vec<CardStack>,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4225,6 +4260,17 @@ pub trait EconomyRepository: Send + Sync {
         _operation_id: EconomyOperationId,
     ) -> RepositoryFuture<'_, Result<Option<CharacterStatChangeResult>, EconomyError>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Opens one owned card pack, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn open_card_pack(
+        &self,
+        _request: CardPackOpen,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<CardPackOpened>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
     }
 
     /// Removes owned inventory the client asked to discard or delete, or exactly replays the
