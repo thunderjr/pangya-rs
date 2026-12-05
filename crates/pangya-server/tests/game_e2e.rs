@@ -48,6 +48,7 @@ use pangya_protocol::{
     UserInfoRequest, Weather as ProtocolWeather, Whisper, WhisperRefusalResponse, WhisperResponse,
     decode_packet_payload, encode_packet_payload,
 };
+
 use pangya_storage::{MIGRATOR, PgRepository};
 use sqlx::PgPool;
 use tokio::{
@@ -58,6 +59,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
+
+#[path = "game_e2e/locker.rs"]
+mod locker;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short

@@ -972,6 +972,52 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.play_papel_economy(request)))
     }
 
+    fn locker_state(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::LockerState, EconomyError>> {
+        Box::pin(self.observed(self.locker_state_inner(account_id)))
+    }
+
+    fn set_locker_password(
+        &self,
+        account_id: AccountId,
+        password: pangya_domain::LockerPassword,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(self.observed(self.set_locker_password_inner(account_id, password)))
+    }
+
+    fn set_locker_entry_mode(
+        &self,
+        account_id: AccountId,
+        mode: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(self.observed(self.set_locker_entry_mode_inner(account_id, mode)))
+    }
+
+    fn move_locker_pang(
+        &self,
+        request: pangya_domain::LockerPangMove,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::LockerPangMoved>, EconomyError>>
+    {
+        Box::pin(self.observed(self.move_locker_pang_inner(request)))
+    }
+
+    fn locker_items(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::LockerItem>, EconomyError>> {
+        Box::pin(self.observed(self.locker_items_inner(account_id)))
+    }
+
+    fn move_locker_items(
+        &self,
+        request: pangya_domain::LockerItemMove,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<Vec<pangya_domain::LockerItem>>, EconomyError>>
+    {
+        Box::pin(self.observed(self.move_locker_items_inner(request)))
+    }
+
     fn open_box(
         &self,
         request: pangya_domain::BoxOpen,

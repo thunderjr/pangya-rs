@@ -27,6 +27,7 @@ mod us852_character;
 mod us852_club;
 mod us852_effects;
 mod us852_inventory;
+mod us852_locker;
 mod us852_mail;
 mod us852_match;
 mod us852_match_relay;
@@ -195,6 +196,17 @@ pub use us852_inventory::{
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
     RetailRentalDelete, RetailRentalExtend, RetailRentalRequest, RetailRentalResult,
 };
+pub use us852_locker::{
+    LOCKER_ITEM_BYTES, LOCKER_MAX_ITEMS_PER_MOVE, LOCKER_PASSWORD_MAX, LOCKER_TRADE_ITEM_BYTES,
+    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerDeposit,
+    RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
+    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
+    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
+    RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
+    RetailLockerWithdrawn,
+};
 pub use us852_mail::{
     MAX_RETAIL_MAIL_DELETES, MAX_RETAIL_MAIL_MESSAGE_BYTES, MAX_RETAIL_MAIL_SEND_ITEMS,
     RETAIL_MAIL_ITEM_BYTES, RETAIL_MAIL_RECORD_BYTES, RetailItemStatusChange,
@@ -236,21 +248,20 @@ pub use us852_room::{
     RetailDailyQuestState, RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot,
     RetailEquipmentUpdate, RetailEquipmentUpdated, RetailGiftPurchaseRequest,
     RetailGiftPurchaseResponse, RetailHoleProgression, RetailInventorySlotAssign,
-    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
-    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailMascotMessageResult,
-    RetailMascotMessageUpdate, RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter,
-    RetailMyRoomEntered, RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout,
-    RetailPangSpent, RetailPlayerInfo, RetailPracticeStart, RetailPurchaseItem,
-    RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened,
-    RetailRoom, RetailRoomCensus, RetailRoomCreate, RetailRoomEquipmentUpdate,
-    RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest, RetailRoomInformationResponse,
-    RetailRoomInformationUser, RetailRoomInvite, RetailRoomInviteInfo,
-    RetailRoomInviteInfoResponse, RetailRoomInviteNotification, RetailRoomInviteResponse,
-    RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick, RetailRoomLeave, RetailRoomList,
-    RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange, RetailRoomSettingsUpdate,
-    RetailRoomState, RetailRoomStatus, RetailRoomType, RetailShopJoin, RetailShopJoined,
-    RetailSlotAssignItem, RetailTeam, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailUccUploadKeyRefusal, RoomCensusKind, RoomJoinRejection, RoomListKind, RoomPlayerFlags,
+    RetailLobbyEquipmentUpdate, RetailMascotMessageResult, RetailMascotMessageUpdate,
+    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
+    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailPangSpent,
+    RetailPlayerInfo, RetailPracticeStart, RetailPurchaseItem, RetailPurchaseRequest,
+    RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened, RetailRoom, RetailRoomCensus,
+    RetailRoomCreate, RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket,
+    RetailRoomInformationRequest, RetailRoomInformationResponse, RetailRoomInformationUser,
+    RetailRoomInvite, RetailRoomInviteInfo, RetailRoomInviteInfoResponse,
+    RetailRoomInviteNotification, RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult,
+    RetailRoomKick, RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync,
+    RetailRoomSettingChange, RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus,
+    RetailRoomType, RetailShopJoin, RetailShopJoined, RetailSlotAssignItem, RetailTeam,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailUccUploadKeyRefusal, RoomCensusKind,
+    RoomJoinRejection, RoomListKind, RoomPlayerFlags,
 };
 pub use us852_scratchy::{
     RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,
