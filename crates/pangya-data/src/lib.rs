@@ -300,6 +300,15 @@ pub const CLIENT_PAK_COURSE_HOLE_PARS_OFFSET: usize = 384;
 /// `iff::COURSE` type ids are `0x28000000` plus the zero-based wire course ordinal.
 const COURSE_TYPE_ID_BASE: u32 = 0x2800_0000;
 
+/// Record width of the PAK `SetItem.iff`: SuperSS-Dev's `IFF::SetItem` after a 168-byte base,
+/// `packege { qntd, item_typeid[10], item_qntd[10] }` then `c[5]` and `point`
+/// (`Projeto IOCP/TYPE/data_iff.h`, `struct SetItem`).
+pub const CLIENT_PAK_SET_ITEM_RECORD_BYTES: usize = 244;
+/// PAK `SetItem.iff`: `packege.item_typeid[10]`, followed by `item_qntd[10]` as `u16`s.
+pub const CLIENT_PAK_SET_ITEM_CONTENTS_OFFSET: usize = 0xac;
+/// Content slots in a set.
+pub const SET_ITEM_CONTENT_SLOTS: usize = 10;
+
 /// One achievement definition read from `Achievement.iff`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AchievementDefinition {
@@ -1011,6 +1020,31 @@ impl Catalog {
             .then_some(pars)
     }
 
+    /// The contents of a set as `(catalog id, quantity)`, in slot order, from the PAK
+    /// `SetItem.iff` (SuperSS-Dev `item_manager::getItemOfSetItem`,
+    /// `Game Server/GAME/item_manager.cpp`). A zero quantity is the table's "one of it". `None`
+    /// for a row that is absent or of another width.
+    #[must_use]
+    pub fn set_item_contents(&self, type_id: ItemTypeId) -> Option<Vec<(u32, u32)>> {
+        let record = self.record(CatalogKind::SetItem, type_id)?;
+        if record_width(record) != CLIENT_PAK_SET_ITEM_RECORD_BYTES {
+            return None;
+        }
+        let start = CLIENT_PAK_SET_ITEM_CONTENTS_OFFSET.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+        let row: &[u8] = &record.opaque;
+        let mut contents = Vec::new();
+        for slot in 0..SET_ITEM_CONTENT_SLOTS {
+            let at = start + 4 * slot;
+            let id = u32::from_le_bytes(row.get(at..at + 4)?.try_into().ok()?);
+            let at = start + 4 * SET_ITEM_CONTENT_SLOTS + 2 * slot;
+            let quantity = u16::from_le_bytes(row.get(at..at + 2)?.try_into().ok()?);
+            if id != 0 {
+                contents.push((id, u32::from(quantity)));
+            }
+        }
+        Some(contents)
+    }
+
     /// Every achievement with at least one objective, in catalog order.
     ///
     /// SuperSS-Dev creates one achievement per `Achievement.iff` row for every player
@@ -1422,15 +1456,18 @@ pub fn parse_iff_bytes(
 /// Only identity, sellability and price are taken from the table. Durability and part
 /// compatibility have not been located in these records, so they are stated conservatively
 /// rather than guessed: nothing is durable and every part is compatible with any character.
-/// Characters and courses are not sellable items and yield no definition.
+/// Courses are not items and yield no definition; a character yields a unique one, sold into
+/// the `characters` table rather than inventory.
 fn client_definition(
     kind: CatalogKind,
     type_id: ItemTypeId,
     record: &[u8],
 ) -> Result<Option<ItemDefinition>, CatalogError> {
     let item_kind = match kind {
-        CatalogKind::Character
-        | CatalogKind::Course
+        // A character is sold in the client's shop like any item (Character.iff carries the
+        // same price and listed bit); buying one creates a `characters` row, not inventory.
+        CatalogKind::Character => ItemKind::Character,
+        CatalogKind::Course
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
         | CatalogKind::QuestStuff
@@ -2204,11 +2241,18 @@ mod tests {
             ItemSale::NotSold
         );
 
-        // Characters and courses are not purchasable items in any table.
+        // A course is not an item; a character is sold like one, as a unique row.
         assert!(
-            client_definition(CatalogKind::Character, ItemTypeId::new(1), &record)
+            client_definition(CatalogKind::Course, ItemTypeId::new(1), &record)
                 .expect("parses")
                 .is_none()
+        );
+        let character = client_definition(CatalogKind::Character, ItemTypeId::new(1), &record)
+            .expect("parses")
+            .expect("a character definition");
+        assert_eq!(
+            (character.kind, character.stacking),
+            (ItemKind::Character, ItemStacking::Unique)
         );
     }
 

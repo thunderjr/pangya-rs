@@ -12628,3 +12628,263 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// A client-schema catalog that sells a character (Max, `0x04000004`, 10,000 pang) and a set
+/// (`0x24400016`, 1 pang: one part and five consumables), at the PAK's real Character.iff
+/// (396), SetItem.iff (244) and Part.iff (544) widths.
+fn bundle_shop_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-bundles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let priced = |type_id: u32, size: usize, price: u32| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        if size > pangya_data::CLIENT_PRICED_RECORD_BYTES {
+            record[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+                .copy_from_slice(&price.to_le_bytes());
+            record[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        }
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        396,
+        &[
+            priced(0x0400_0000, 396, 10_000),
+            priced(0x0400_0004, 396, 10_000),
+        ],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        16,
+        &[priced(0x1000_0000, 16, 0)],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[priced(0x1400_0000, 16, 0)]);
+    manifest += &stat_client_table(
+        &base,
+        "item.bin",
+        "consumable",
+        208,
+        &[priced(0x1a00_0001, 208, 100)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "part.bin",
+        "character_part",
+        pangya_data::CLIENT_PAK_PART_RECORD_BYTES,
+        &[priced(
+            0x0800_6046,
+            pangya_data::CLIENT_PAK_PART_RECORD_BYTES,
+            500,
+        )],
+    );
+    let mut set = priced(
+        0x2440_0016,
+        pangya_data::CLIENT_PAK_SET_ITEM_RECORD_BYTES,
+        1,
+    );
+    let at = pangya_data::CLIENT_PAK_SET_ITEM_CONTENTS_OFFSET;
+    set[at - 4..at].copy_from_slice(&2_u32.to_le_bytes());
+    set[at..at + 4].copy_from_slice(&0x0800_6046_u32.to_le_bytes());
+    set[at + 4..at + 8].copy_from_slice(&0x1a00_0001_u32.to_le_bytes());
+    let quantities = at + 4 * pangya_data::SET_ITEM_CONTENT_SLOTS;
+    set[quantities + 2..quantities + 4].copy_from_slice(&5_u16.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "set_item.bin",
+        "set_item",
+        pangya_data::CLIENT_PAK_SET_ITEM_RECORD_BYTES,
+        &[set],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("bundle catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Logs a retail client in and returns the stream with its bootstrap frames by opcode.
+async fn retail_login_frames(
+    pool: &PgPool,
+    address: std::net::SocketAddr,
+    account_id: AccountId,
+    username: &str,
+) -> (TcpStream, u8, Vec<(u16, Vec<u8>)>) {
+    let token = issue_token(pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: username.as_bytes().to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut frames = Vec::new();
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        frames.push(receive_packet(&mut stream, key).await);
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+    (stream, key, frames)
+}
+
+fn shop_line(item_type_id: u32, price: u32) -> Vec<u8> {
+    let mut purchase = pangya_protocol::PacketWriter::default();
+    purchase.u8(0);
+    purchase.u16_le(1);
+    purchase.u32_le(u32::MAX);
+    purchase.u32_le(item_type_id);
+    purchase.u16_le(0);
+    purchase.u16_le(0xffff);
+    purchase.u32_le(1);
+    purchase.u32_le(price);
+    purchase.u32_le(0);
+    purchase.u32_le(0);
+    purchase.into_inner()
+}
+
+/// The owner's first real session: the shop's characters and sets were refused. Over the
+/// encrypted wire a character is bought into `characters` and a set into its contents, each
+/// answered like any purchase (`0x00c8`, `0x0096`, `0x00aa` naming every granted row, `0x0068`);
+/// buying either again is refused unchanged; and a relog shows both.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_shop_sells_characters_and_sets(pool: PgPool) {
+    let buyer = create_account(&pool, "RBundleBuyer", 0, 0x1000_0000).await;
+    let account_id = buyer.account.id;
+    sqlx::query("UPDATE profiles SET pang = 10001 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            bundle_shop_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("bundle shop service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        retail_login_frames(&pool, address, account_id, "RBundleBuyer").await;
+
+    // The character: 10,000 pang, one new characters row named in 0x00aa.
+    send_packet(&mut stream, key, 3, 0x001d, &shop_line(0x0400_0004, 10_000)).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(
+        (le_u32_at(&spent, 0), le_u32_at(&spent, 8)),
+        (1, 10_000),
+        "remaining then spent"
+    );
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0096);
+    let (opcode, slots) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00aa);
+    let max_id: i64 =
+        sqlx::query_scalar("SELECT id FROM characters WHERE account_id = $1 AND item_type_id = $2")
+            .bind(account_id.get())
+            .bind(0x0400_0004_i64)
+            .fetch_one(&pool)
+            .await
+            .expect("bought character");
+    assert_eq!(u16::from_le_bytes([slots[0], slots[1]]), 1);
+    assert_eq!(
+        (le_u32_at(&slots, 2), le_u32_at(&slots, 6)),
+        (0x0400_0004, u32::try_from(max_id).expect("id"))
+    );
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, le_u32_at(&result, 0)), (0x0068, 0));
+
+    // The set: one pang for a part and five consumables, both rows in one 0x00aa.
+    send_packet(&mut stream, key, 4, 0x001d, &shop_line(0x2440_0016, 1)).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00c8);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0096);
+    let (opcode, slots) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00aa);
+    assert_eq!(u16::from_le_bytes([slots[0], slots[1]]), 2);
+    let entry = 4 + 4 + 2 + 1 + 2 + 16 + 9;
+    assert_eq!(le_u32_at(&slots, 2), 0x0800_6046);
+    assert_eq!(le_u32_at(&slots, 2 + entry), 0x1a00_0001);
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, le_u32_at(&result, 0)), (0x0068, 0));
+    let (pang, parts, stack): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT pang FROM profiles WHERE account_id = $1), \
+                (SELECT count(*) FROM inventory_items WHERE account_id = $1 AND item_type_id = $2), \
+                (SELECT COALESCE(sum(quantity), 0)::bigint FROM inventory_items \
+                 WHERE account_id = $1 AND item_type_id = $3)",
+    )
+    .bind(account_id.get())
+    .bind(0x0800_6046_i64)
+    .bind(0x1a00_0001_i64)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((pang, parts), (0, 1));
+    assert!(stack >= 5, "the five consumables landed: {stack}");
+
+    // Buying the character again is refused unchanged.
+    sqlx::query("UPDATE profiles SET pang = 20000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("refund");
+    send_packet(&mut stream, key, 5, 0x001d, &shop_line(0x0400_0004, 10_000)).await;
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_ne!(le_u32_at(&refused, 0), 0);
+    drop(stream);
+
+    // A relog shows both characters in the roster and the set's part in the inventory.
+    let (_stream, _, frames) =
+        retail_login_frames(&pool, address, account_id, "RBundleBuyer").await;
+    let roster = &frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0070)
+        .expect("roster")
+        .1;
+    assert_eq!(
+        u16::from_le_bytes([roster[2], roster[3]]),
+        2,
+        "two characters"
+    );
+    let inventory = &frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0073)
+        .expect("inventory")
+        .1;
+    assert!(
+        inventory
+            .windows(4)
+            .any(|window| window == 0x0800_6046_u32.to_le_bytes()),
+        "the set's part is in the inventory"
+    );
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

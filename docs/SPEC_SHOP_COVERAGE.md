@@ -61,7 +61,7 @@ The client ships **57** IFF tables. The catalog parses **14**.
 
 | Family | Table | Rows | Status |
 |---|---|---:|---|
-| character | `Character.iff` | 14 | 🟡 parsed, **not sellable** — see SHOP-001 |
+| character | `Character.iff` | 14 | ✅ sold into `characters` — see SHOP-001 |
 | club set | `ClubSet.iff` | 83 | ✅ |
 | ball | `Ball.iff` | 87 | ✅ |
 | consumable | `Item.iff` | 388 | ✅ |
@@ -74,7 +74,7 @@ The client ships **57** IFF tables. The catalog parses **14**.
 | furniture | `Furniture.iff` | 29 | 🔬 |
 | skin | `Skin.iff` | 289 | 🔬 |
 | hair style | `HairStyle.iff` | 110 | 🔬 |
-| set item | `SetItem.iff` | 595 | 🔬 |
+| set item | `SetItem.iff` | 595 | ✅ sold as its contents (PAK width) |
 
 **9,235** rows are currently authored as sellable. The eight lower families were added because
 three of the client's six shop tabs — Caddie, Mascot, Decoration — had no server catalog behind
@@ -83,7 +83,13 @@ displayed the items perfectly happily.
 
 ## Requirements
 
-### SHOP-001 — characters must be purchasable ⛔
+### SHOP-001 — characters must be purchasable ✅ (resolved)
+
+Resolved as a sibling command: `PlayerRepository::purchase_shop_bundle` (migration 0046,
+`shop_bundle_purchases`) creates the `characters` row (acquisition key `shop.<operation>`), debits
+the price and records the result under the retail operation id, so a replay returns it. Set items
+use the same command, expanding into their `SetItem.iff` contents and skipping unique contents
+already owned. The text below is the original analysis.
 
 `inventory_class_text` returns `EconomyError::Invalid` for `ItemKind::Character`
 (`crates/pangya-storage/src/economy.rs`), and `ck_inventory_class` excludes it. This is not an

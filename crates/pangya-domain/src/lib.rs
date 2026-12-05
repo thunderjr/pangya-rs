@@ -5203,6 +5203,69 @@ pub enum MagicBoxOutcome {
     Refused,
 }
 
+/// One item a shop bundle grants: a character, an item, or a set's content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShopBundleGrant {
+    /// What to grant.
+    pub definition: ItemDefinition,
+    /// How many; one for anything unique.
+    pub quantity: u32,
+}
+
+/// A shop purchase that does not fit the single-row inventory purchase: a character (a
+/// `characters` row) or a set item (its contents). Exactly once per operation id.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShopBundlePurchase {
+    /// Buyer.
+    pub account_id: AccountId,
+    /// Exactly-once key.
+    pub operation_id: EconomyOperationId,
+    /// The catalog id the client bought.
+    pub sold: ItemTypeId,
+    /// Total pang charged.
+    pub price: u64,
+    /// What it grants, in order.
+    pub grants: Vec<ShopBundleGrant>,
+}
+
+/// One row a bundle created or grew.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShopBundleGranted {
+    /// Catalog id.
+    pub type_id: u32,
+    /// Character id or inventory id.
+    pub id: i64,
+    /// Quantity of that row afterwards.
+    pub quantity_after: u32,
+}
+
+/// Why a bundle purchase changed nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShopBundleRefusal {
+    /// The character, or every content of the set, is already owned.
+    AlreadyOwned,
+    /// The price exceeds the pang balance.
+    InsufficientPang,
+    /// A stack would pass its limit.
+    StackFull,
+    /// The bundle names something that cannot be granted.
+    Invalid,
+}
+
+/// Result of a bundle purchase.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShopBundleOutcome {
+    /// Charged and granted, or the stored result of the same operation.
+    Purchased {
+        /// The rows granted; contents already owned as unique are skipped.
+        granted: Vec<ShopBundleGranted>,
+        /// Pang balance after the purchase.
+        pang_balance: u64,
+    },
+    /// Nothing changed.
+    Refused(ShopBundleRefusal),
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -5282,6 +5345,19 @@ pub trait PlayerRepository: Send + Sync {
         _exchange: MagicBoxExchange,
     ) -> RepositoryFuture<'_, Result<MagicBoxOutcome, RepositoryError>> {
         Box::pin(std::future::ready(Ok(MagicBoxOutcome::Refused)))
+    }
+
+    /// Buys a character or a set: charges the price once and grants every bundle item in one
+    /// transaction, skipping unique items (and characters) the player already owns, as
+    /// SuperSS-Dev's shop does (`Game Server/GAME/channel.cpp:5910-5950`). A replayed operation
+    /// returns its stored result.
+    fn purchase_shop_bundle(
+        &self,
+        _purchase: ShopBundlePurchase,
+    ) -> RepositoryFuture<'_, Result<ShopBundleOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ShopBundleOutcome::Refused(
+            ShopBundleRefusal::Invalid,
+        ))))
     }
 
     /// Records one encounter, retaining at most [`MAX_RECENT_PLAYERS`] newest distinct accounts.
