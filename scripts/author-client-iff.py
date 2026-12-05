@@ -21,10 +21,16 @@ Catalog example::
       "version": 1,
       "managed_tables": ["ClubSet.iff", "Ball.iff"],
       "offers": [
-        {"table": "ClubSet.iff", "type_id": "0x10000000", "pang": 2500},
-        {"table": "Ball.iff", "type_id": "0x14000000", "pang": 25}
+        {"table": "ClubSet.iff", "type_id": "0x10000000", "price": 2500},
+        {"table": "Ball.iff", "type_id": "0x14000000", "price": 25, "currency": "cookie",
+         "is_new": true, "sale_start": "2026-12-01T00:00:00Z", "sale_end": "2027-01-01T00:00:00Z"}
       ]
     }
+
+An offer's ``price`` (``pang`` is the older name) is in its ``currency``, ``pang`` unless it says
+``cookie``. ``listed`` (default true) sets the bit the client lists a row by; ``is_new`` and
+``is_hot`` set its banners and keep the row's own when absent; ``sale_start``/``sale_end`` (UTC,
+both or neither) write its date block and keep the row's own window when absent.
 
 The selected row must already be a real client shop row. Its original non-zero shop flag is
 preserved; this tool deliberately cannot invent unknown client metadata for an unsold row.
@@ -33,6 +39,7 @@ preserved; this tool deliberately cannot invent unknown client metadata for an u
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -84,6 +91,23 @@ SHOP_LISTED_BIT = 0x20
 # what the overwhelming majority of listed Pang rows already carry, so a row cannot be listed at
 # a Pang price the client then tries to charge in another currency.
 MONEY_FLAG_PANG = 0x00
+# Bit 0 of `ShopFlag` marks a cash row, drawn and charged in Cookies (SuperSS-Dev
+# `IFF::ShopDados::FlagShop::is_cash`, `Projeto IOCP/TYPE/data_iff.h:65`). The real client confirmed
+# it: a `0x21` Ball row was a Points row and the same row authored to `0x20` drew in Pang
+# (`docs/evidence/REAL_CLIENT_SHOP_2026-08-09.md:40-42`). Across the pristine tables the rows with
+# it carry the cash shop's prices (Caddie.iff median 6,600 against 80,000 without it).
+SHOP_CASH_BIT = 0x01
+# `0x69` is the banner byte, not a currency: bit 0 New, bit 1 Hot (SuperSS-Dev
+# `FlagShop::stIconShop`). The pristine tables hold only 0, 1 and 2 there.
+BANNER_OFFSET = MONEY_FLAG_OFFSET
+BANNER_NEW = 0x01
+BANNER_HOT = 0x02
+# `IFF::DateDados` (`data_iff.h:131-137`): `active_date:u32`, then start and end `SYSTEMTIME`s.
+DATE_ACTIVE_OFFSET = 0x84
+DATE_START_OFFSET = 0x88
+DATE_END_OFFSET = 0x98
+MIN_DATED_RECORD_BYTES = DATE_END_OFFSET + 16
+CURRENCIES = ("pang", "cookie")
 SERVER_TABLE_KINDS = {
     "Character.iff": "character",
     "ClubSet.iff": "club_set",
@@ -140,8 +164,15 @@ SERVER_TABLE_KINDS = {
     # Rings (issue #25): worn in a character's five aux slots, and what the ring effect
     # activations (client 0x015D, 0x0181) are checked against. A shop table like the eight above:
     # every U.S. row ships priced at the "not sold" sentinel until an operator lists one.
-    # Twenty-seven tables, under the server's 48-file manifest bound.
     "AuxPart.iff": "aux_part",
+    # Grand Prix (client 0x0176-0x017A, issue #16): the events, their equipment conditions, rank
+    # rewards, special hole cards and the AI golfers who fill the field. Server-only tables, kept
+    # by position; shipped verbatim. Thirty-two tables, under the server's 48-file bound.
+    "GrandPrixData.iff": "grand_prix_data",
+    "GrandPrixConditionEquip.iff": "grand_prix_condition_equip",
+    "GrandPrixRankReward.iff": "grand_prix_rank_reward",
+    "GrandPrixSpecialHole.iff": "grand_prix_special_hole",
+    "GrandPrixAIOptionalData.sff": "grand_prix_ai_optional_data",
 }
 
 
@@ -154,6 +185,46 @@ class Offer:
     table: str
     type_id: int
     pang: int
+    currency: str = "pang"
+    listed: bool = True
+    is_new: bool | None = None
+    is_hot: bool | None = None
+    window: tuple[datetime.datetime, datetime.datetime] | None = None
+
+
+def parse_time(value: object, index: int) -> datetime.datetime:
+    if not isinstance(value, str):
+        raise AuthorError(f"offer {index} has an invalid sale window")
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise AuthorError(f"offer {index} has an invalid sale window") from error
+    if parsed.tzinfo is None:
+        raise AuthorError(f"offer {index} sale window needs a time zone")
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def optional_bool(raw: dict[str, object], key: str, index: int) -> bool | None:
+    value = raw.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise AuthorError(f"offer {index} {key} must be a boolean")
+    return value
+
+
+def systemtime(moment: datetime.datetime) -> bytes:
+    """A Windows ``SYSTEMTIME``: year, month, day of week (Sunday 0), day, hour, minute, second,
+    milliseconds."""
+    return struct.pack(
+        "<8H",
+        moment.year,
+        moment.month,
+        (moment.weekday() + 1) % 7,
+        moment.day,
+        moment.hour,
+        moment.minute,
+        moment.second,
+        moment.microsecond // 1000,
+    )
 
 
 def parse_type_id(value: object) -> int:
@@ -201,14 +272,37 @@ def load_catalog(path: pathlib.Path) -> tuple[list[str], list[Offer], bool]:
         if table not in managed:
             raise AuthorError(f"offer {index} names unmanaged table {table!r}")
         type_id = parse_type_id(raw.get("type_id"))
-        pang = raw.get("pang")
+        pang = raw.get("price", raw.get("pang"))
         if isinstance(pang, bool) or not isinstance(pang, int) or not 0 < pang <= MAX_PANG_PRICE:
             raise AuthorError(f"offer {index} has an invalid Pang price")
+        currency = raw.get("currency", "pang")
+        if currency not in CURRENCIES:
+            raise AuthorError(f"offer {index} has an invalid currency {currency!r}")
+        listed = optional_bool(raw, "listed", index)
+        start, end = raw.get("sale_start"), raw.get("sale_end")
+        if (start is None) != (end is None):
+            raise AuthorError(f"offer {index} has an invalid sale window")
+        window = None
+        if start is not None:
+            window = (parse_time(start, index), parse_time(end, index))
+            if window[0] >= window[1]:
+                raise AuthorError(f"offer {index} has an invalid sale window")
         key = (table, type_id)
         if key in seen:
             raise AuthorError(f"duplicate offer {table}:{type_id:#010x}")
         seen.add(key)
-        offers.append(Offer(table, type_id, pang))
+        offers.append(
+            Offer(
+                table,
+                type_id,
+                pang,
+                currency,
+                True if listed is None else listed,
+                optional_bool(raw, "is_new", index),
+                optional_bool(raw, "is_hot", index),
+                window,
+            )
+        )
 
     # Opt-in, and deliberately not the default. Without it this tool refuses to author a row the
     # client never listed, because it would be inventing metadata no evidence covers. With it,
@@ -306,22 +400,48 @@ def author_table(
                 f"{authored_flag:#04x} (original {original_flag:#04x}); "
                 "refusing to report it as an offer"
             )
+        # The price is in the offer's currency, so the cash bit has to say which: leaving a
+        # row's retail bit in place would list a Pang-priced row the client draws and charges
+        # in Cookies, which is what 1,149 listed Part.iff rows were shaped as.
+        if offer.currency == "cookie":
+            authored_flag |= SHOP_CASH_BIT
+        else:
+            authored_flag &= ~SHOP_CASH_BIT
+        # An unlisted offer is one the operator sells but does not show.
+        if not offer.listed:
+            authored_flag &= ~SHOP_LISTED_BIT
         struct.pack_into("<I", output, start + PRICE_OFFSET, offer.pang)
         output[start + SHOP_FLAG_OFFSET] = authored_flag
-        # The price written above is in Pang, so the currency byte has to say so. Leaving a
-        # row's retail MoneyFlag in place would list a 1-Pang item the client tries to charge as
-        # Points — 329 Part.iff rows and 15 Item.iff rows are shaped that way.
-        original_money = data[start + MONEY_FLAG_OFFSET]
-        output[start + MONEY_FLAG_OFFSET] = MONEY_FLAG_PANG
+        original_banner = data[start + BANNER_OFFSET]
+        banner = original_banner
+        for wanted, bit in ((offer.is_new, BANNER_NEW), (offer.is_hot, BANNER_HOT)):
+            if wanted is not None:
+                banner = banner | bit if wanted else banner & ~bit
+        output[start + BANNER_OFFSET] = banner
+        if offer.window is not None:
+            if record_size < MIN_DATED_RECORD_BYTES:
+                raise AuthorError(f"{table} records are too short to carry a sale window")
+            struct.pack_into("<I", output, start + DATE_ACTIVE_OFFSET, 1)
+            output[start + DATE_START_OFFSET : start + DATE_START_OFFSET + 16] = systemtime(
+                offer.window[0]
+            )
+            output[start + DATE_END_OFFSET : start + DATE_END_OFFSET + 16] = systemtime(
+                offer.window[1]
+            )
         report.append(
             {
                 "table": table,
                 "type_id": f"0x{offer.type_id:08x}",
                 "pang": offer.pang,
+                "currency": offer.currency,
+                "listed": offer.listed,
                 "original_shop_flag": original_flag,
                 "shop_flag": authored_flag,
-                "original_money_flag": original_money,
-                "money_flag": MONEY_FLAG_PANG,
+                "original_banner": original_banner,
+                "banner": banner,
+                "sale_window": None
+                if offer.window is None
+                else [moment.isoformat() for moment in offer.window],
             }
         )
     return bytes(output), report

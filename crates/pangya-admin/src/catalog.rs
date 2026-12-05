@@ -54,6 +54,8 @@ struct CatalogItem {
     icon: Option<String>,
     /// The price the client's tables carry, or `null` when the client does not sell it.
     client_pang: Option<u64>,
+    /// The Cookie price the client's tables carry for a cash row, `null` otherwise.
+    client_cookie: Option<u64>,
     max_stack: Option<u32>,
 }
 
@@ -122,7 +124,11 @@ pub(crate) async fn list(
                 icon: record.icon().map(str::to_owned),
                 client_pang: definition.and_then(|definition| match definition.sale {
                     ItemSale::Pang(price) => Some(price),
-                    ItemSale::NotSold => None,
+                    ItemSale::NotSold | ItemSale::Cookie(_) => None,
+                }),
+                client_cookie: definition.and_then(|definition| match definition.sale {
+                    ItemSale::Cookie(price) => Some(price),
+                    ItemSale::NotSold | ItemSale::Pang(_) => None,
                 }),
                 max_stack: definition.and_then(|definition| match definition.stacking {
                     ItemStacking::Stackable { max_stack } => Some(max_stack),
@@ -197,6 +203,11 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "character_mastery" => Ok(CatalogKind::CharacterMastery),
         "point_shop" => Ok(CatalogKind::PointShop),
         "aux_part" => Ok(CatalogKind::AuxPart),
+        "grand_prix_data" => Ok(CatalogKind::GrandPrixData),
+        "grand_prix_condition_equip" => Ok(CatalogKind::GrandPrixConditionEquip),
+        "grand_prix_rank_reward" => Ok(CatalogKind::GrandPrixRankReward),
+        "grand_prix_special_hole" => Ok(CatalogKind::GrandPrixSpecialHole),
+        "grand_prix_ai_optional_data" => Ok(CatalogKind::GrandPrixAiOptionalData),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -230,6 +241,11 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::CharacterMastery => "character_mastery",
         CatalogKind::PointShop => "point_shop",
         CatalogKind::AuxPart => "aux_part",
+        CatalogKind::GrandPrixData => "grand_prix_data",
+        CatalogKind::GrandPrixConditionEquip => "grand_prix_condition_equip",
+        CatalogKind::GrandPrixRankReward => "grand_prix_rank_reward",
+        CatalogKind::GrandPrixSpecialHole => "grand_prix_special_hole",
+        CatalogKind::GrandPrixAiOptionalData => "grand_prix_ai_optional_data",
     }
 }
 
@@ -283,6 +299,12 @@ mod tests {
             "point_shop",
             // Rings and other aux parts (#25).
             "aux_part",
+            // Grand Prix tables (#16).
+            "grand_prix_data",
+            "grand_prix_condition_equip",
+            "grand_prix_rank_reward",
+            "grand_prix_special_hole",
+            "grand_prix_ai_optional_data",
         ] {
             let kind = parse_kind(name).expect("known kind");
             assert_eq!(kind_text(kind), name);

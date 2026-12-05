@@ -48,9 +48,11 @@ impl DecodePacket for RetailGrandPrixEnterRoom {
 
 /// Server `0x0250`: the Grand Prix lobby opened (`channel.cpp:542-568`): status, the active
 /// event-type count and types (none beyond the always-on type 0), the player's cleared events
-/// (none recorded yet), then the player's average score.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// as `GrandPrixClear { typeid, position }` pairs, then the player's average score.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RetailGrandPrixLobbyJoined {
+    /// The player's clears: event link and best finishing position.
+    pub clears: Vec<(u32, u32)>,
     /// The player's average score (`UserInfo::getMediaScore`).
     pub average_score: f32,
 }
@@ -66,7 +68,14 @@ impl EncodePacket for RetailGrandPrixLobbyJoined {
         profile.require_us852()?;
         writer.u32_le(0); // OK
         writer.u32_le(0); // active event types beyond type 0
-        writer.u32_le(0); // cleared events
+        writer.u32_le(
+            u32::try_from(self.clears.len())
+                .map_err(|_| PacketEncodeError::Overflow("Grand Prix count"))?,
+        );
+        for (link, position) in &self.clears {
+            writer.u32_le(*link);
+            writer.u32_le(*position);
+        }
         writer.f32_le(self.average_score);
         Ok(())
     }
@@ -90,10 +99,12 @@ impl EncodePacket for RetailGrandPrixLobbyLeft {
     }
 }
 
-/// Server `0x0253`: a Grand Prix room refusal, the code alone (`channel.cpp:4602-4608`).
+/// Server `0x0253`: a Grand Prix room result, the code alone: a refusal (`channel.cpp:4602-4608`)
+/// or, with code zero, the go-ahead a Rookie instance is sent when its player starts it
+/// (`room_grand_prix.cpp:455-460`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetailGrandPrixRoomRefused {
-    /// Refusal code.
+    /// Refusal code, zero for success.
     pub code: u32,
 }
 
@@ -107,6 +118,166 @@ impl EncodePacket for RetailGrandPrixRoomRefused {
     ) -> Result<(), PacketEncodeError> {
         profile.require_us852()?;
         writer.u32_le(self.code);
+        Ok(())
+    }
+}
+
+/// Server `0x0256`: the AI field of a Grand Prix, sent after `0x0076` (`grand_prix.cpp:197-212`):
+/// `0:u32, count:u16`, then per AI `id:u32, holes:u8` and its holes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailGrandPrixBots {
+    /// Each AI golfer: its `GrandPrixAIOptionalData` id and its scored holes.
+    pub bots: Vec<(u32, Vec<RetailGrandPrixBotHole>)>,
+}
+
+/// One AI hole, SuperSS's 40-byte `Bot::Hole` (`Game Server/TYPE/grand_prix_type.hpp:39-58`,
+/// packed): `course:u32, hole:u32, score:i32, 0:u32, pang:u64, bonus_pang:u64, 0:u64`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixBotHole {
+    /// Course ordinal.
+    pub course: u32,
+    /// Hole number.
+    pub hole: u32,
+    /// Strokes against par.
+    pub score: i32,
+    /// Pang earned.
+    pub pang: u64,
+    /// Bonus pang earned.
+    pub bonus_pang: u64,
+}
+
+impl EncodePacket for RetailGrandPrixBots {
+    const OPCODE: u16 = 0x0256;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(0);
+        writer.u16_le(
+            u16::try_from(self.bots.len())
+                .map_err(|_| PacketEncodeError::Overflow("Grand Prix count"))?,
+        );
+        for (id, holes) in &self.bots {
+            writer.u32_le(*id);
+            writer.u8(u8::try_from(holes.len())
+                .map_err(|_| PacketEncodeError::Overflow("Grand Prix count"))?);
+            for hole in holes {
+                writer.u32_le(hole.course);
+                writer.u32_le(hole.hole);
+                writer.i32_le(hole.score);
+                writer.u32_le(0);
+                writer.u64_le(hole.pang);
+                writer.u64_le(hole.bonus_pang);
+                writer.u64_le(0);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One player shown on the Grand Prix podium, SuperSS's 222-byte `RankPlayerDisplayChracter`
+/// (`Game Server/TYPE/grand_prix_type.hpp:103-117`, packed).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixPodiumEntry {
+    /// The player's account uid.
+    pub uid: u32,
+    /// Finishing rank, 1 to 3.
+    pub rank: u32,
+    /// Hair colour.
+    pub hair_color: u8,
+    /// Shirt.
+    pub shirt: u8,
+    /// Worn part catalog ids.
+    pub part_type_ids: [u32; crate::CHARACTER_PARTS],
+    /// Rings in the aux slots.
+    pub aux_parts: [u32; crate::CHARACTER_AUX_PARTS],
+    /// Worn part inventory ids.
+    pub part_ids: [u32; crate::CHARACTER_PARTS],
+}
+
+/// Server `0x0258`: the players among the top three, drawn on the results podium
+/// (`grand_prix.cpp:1718-1731`): `0:u32, count:u8`, then each entry.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailGrandPrixPodium {
+    /// The entries, best rank first.
+    pub entries: Vec<RetailGrandPrixPodiumEntry>,
+}
+
+impl EncodePacket for RetailGrandPrixPodium {
+    const OPCODE: u16 = 0x0258;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(0);
+        writer.u8(u8::try_from(self.entries.len())
+            .map_err(|_| PacketEncodeError::Overflow("Grand Prix podium"))?);
+        for entry in &self.entries {
+            writer.u32_le(entry.uid);
+            writer.u32_le(entry.rank);
+            writer.u8(entry.hair_color);
+            writer.u8(entry.shirt);
+            for id in entry.part_type_ids {
+                writer.u32_le(id);
+            }
+            for id in entry.aux_parts {
+                writer.u32_le(id);
+            }
+            for id in entry.part_ids {
+                writer.u32_le(id);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Server `0x025A`: a better Grand Prix finish was recorded (`grand_prix.cpp:1601-1610`):
+/// `0:u32, link:u32, position:u32`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixClearUpdated {
+    /// The event's link type id.
+    pub link: u32,
+    /// The new best position.
+    pub position: u32,
+}
+
+impl EncodePacket for RetailGrandPrixClearUpdated {
+    const OPCODE: u16 = 0x025A;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(0);
+        writer.u32_le(self.link);
+        writer.u32_le(self.position);
+        Ok(())
+    }
+}
+
+/// Server `0x0254`: the player left a Grand Prix room (`channel.cpp:887-891`): `0:u32, -1:i16`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailGrandPrixRoomLeft;
+
+impl EncodePacket for RetailGrandPrixRoomLeft {
+    const OPCODE: u16 = 0x0254;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(0);
+        writer.i16_le(-1);
         Ok(())
     }
 }
@@ -137,6 +308,7 @@ mod tests {
     fn the_lobby_reply_is_empty_but_the_average() {
         let body = encode_packet_payload(
             &RetailGrandPrixLobbyJoined {
+                clears: Vec::new(),
                 average_score: 70.5,
             },
             &CompatibilityProfile::US_852,
@@ -150,6 +322,61 @@ mod tests {
                 .chain(70.5_f32.to_le_bytes())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn clears_and_bots_encode_their_records() {
+        let profile = CompatibilityProfile::US_852;
+        let lobby = encode_packet_payload(
+            &RetailGrandPrixLobbyJoined {
+                clears: vec![(0x100, 1)],
+                average_score: 0.0,
+            },
+            &profile,
+        )
+        .expect("lobby");
+        assert_eq!(lobby.len(), 4 * 3 + 8 + 4);
+        assert_eq!(lobby[8..20], [1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0]);
+        let bots = encode_packet_payload(
+            &RetailGrandPrixBots {
+                bots: vec![(
+                    7,
+                    vec![RetailGrandPrixBotHole {
+                        course: 0,
+                        hole: 1,
+                        score: -1,
+                        pang: 300,
+                        bonus_pang: 20,
+                    }],
+                )],
+            },
+            &profile,
+        )
+        .expect("bots");
+        assert_eq!(bots.len(), 4 + 2 + 4 + 1 + 40);
+        let empty = encode_packet_payload(&RetailGrandPrixBots::default(), &profile).expect("none");
+        assert_eq!(empty.to_vec(), vec![0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_podium_entry_is_222_bytes() {
+        let entry = RetailGrandPrixPodiumEntry {
+            uid: 7,
+            rank: 2,
+            hair_color: 1,
+            shirt: 0,
+            part_type_ids: [0; crate::CHARACTER_PARTS],
+            aux_parts: [0; crate::CHARACTER_AUX_PARTS],
+            part_ids: [0; crate::CHARACTER_PARTS],
+        };
+        let body = encode_packet_payload(
+            &RetailGrandPrixPodium {
+                entries: vec![entry],
+            },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("podium");
+        assert_eq!(body.len(), 4 + 1 + 222);
     }
 
     #[test]

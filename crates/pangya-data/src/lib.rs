@@ -75,6 +75,16 @@ pub const CLIENT_PRICE_OFFSET: usize = 0x5c;
 /// set of shop flags on its own; it does **not** carry a currency nibble, and reading one out of
 /// it is the mistake that once made two thirds of the shop invisible.
 pub const CLIENT_SHOP_FLAG_OFFSET: usize = 0x68;
+/// Bit of a client record's shop flag (`0x68`) marking a cash row, priced in Cookies
+/// (SuperSS-Dev `IFF::ShopDados::FlagShop::is_cash`, `Projeto IOCP/TYPE/data_iff.h:65`).
+///
+/// Measured on the pristine U.S. 851 tables: among listed rows, those with this bit carry the
+/// cash shop's prices (`Caddie.iff` median 6,600 against 80,000 without it; `Mascot.iff`
+/// carries it on every listed row), so it is the currency, not `0x69`.
+pub const CLIENT_SHOP_CASH_BIT: u8 = 0x01;
+/// Offset of a client record's banner byte: bit 0 New, bit 1 Hot (SuperSS-Dev
+/// `IFF::ShopDados::FlagShop::stIconShop`). The pristine U.S. tables hold only 0, 1 and 2 here.
+pub const CLIENT_SHOP_BANNER_OFFSET: usize = 0x69;
 /// The shop-flag bit that decides whether the client's shop UI lists a row.
 ///
 /// Measured across the pristine U.S. 851 tables: a row with this bit set is never priced at
@@ -363,6 +373,120 @@ pub const CLIENT_POINT_SHOP_RECORD_BYTES: usize = 20;
 /// (SuperSS-Dev `IFF::TikiShopDados`, `data_iff.h:118-132`).
 pub const CLIENT_TIKI_OFFSET: usize = 0x6c;
 
+/// Record width of `GrandPrixData.iff` (SuperSS-Dev `IFF::GrandPrixData`,
+/// `Projeto IOCP/TYPE/data_iff.h:1070-1133`, packed).
+pub const CLIENT_GRAND_PRIX_DATA_RECORD_BYTES: usize = 816;
+/// Record width of `GrandPrixConditionEquip.iff`: `active, typeid, item_typeid, info[512],
+/// unknown` (`data_iff.h:1054-1061`).
+pub const CLIENT_GRAND_PRIX_CONDITION_RECORD_BYTES: usize = 528;
+/// Record width of `GrandPrixRankReward.iff` (`data_iff.h:1136-1148`).
+pub const CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES: usize = 76;
+/// Record width of `GrandPrixSpecialHole.iff` (`data_iff.h:1151-1158`).
+pub const CLIENT_GRAND_PRIX_SPECIAL_HOLE_RECORD_BYTES: usize = 20;
+/// Record width of `GrandPrixAIOptionalData.sff` (`data_iff.h:1029-1051`).
+pub const CLIENT_GRAND_PRIX_AI_RECORD_BYTES: usize = 604;
+
+/// A wall-clock hour and minute from a Grand Prix row's `SYSTEMTIME`; SuperSS compares only
+/// these two (`channel.cpp:4378-4395` zeroes the date before comparing).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GrandPrixClock {
+    /// Hour, 0-23.
+    pub hour: u16,
+    /// Minute, 0-59.
+    pub minute: u16,
+}
+
+impl GrandPrixClock {
+    /// Whether the row left this time unset (SuperSS `isEmpty`).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.hour == 0 && self.minute == 0
+    }
+}
+
+/// One Grand Prix event from `GrandPrixData.iff` (SuperSS-Dev `IFF::GrandPrixData`).
+///
+/// The type id packs the event's family: bits 24-25 are 3 for a limited event and 0 for a
+/// regular one, and bits 19-23 are its tab (0 Rookie, 1 Beginner, 2 Junior, 3 Senior;
+/// `iff.cpp:564-578`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrandPrixEvent {
+    /// The event's type id.
+    pub type_id: u32,
+    /// Links the event to its rank rewards, special holes, equipment condition and clear record.
+    pub link: u32,
+    /// Server event bit that must be active; zero for always.
+    pub event_type: u32,
+    /// Seconds per hole, zero for no limit.
+    pub hole_seconds: u16,
+    /// Display name.
+    pub name: Box<str>,
+    /// Ticket item and how many entry takes, zero quantity for none.
+    pub ticket: (u32, u32),
+    /// Natural wind.
+    pub natural_wind: bool,
+    /// Short game.
+    pub short_game: bool,
+    /// The rule (artifact) applied to the room.
+    pub rule: u32,
+    /// Course ordinal.
+    pub course: u8,
+    /// Hole progression.
+    pub hole_mode: u8,
+    /// Holes played.
+    pub hole_count: u8,
+    /// Player level window, zero maximum for none.
+    pub level: (u8, u8),
+    /// Average-score window, zero maximum for none.
+    pub average_score: (u32, u32),
+    /// AI scores relative to par: best, middle and worst.
+    pub bot_scores: (i32, i32, i32),
+    /// AI class the field is drawn from.
+    pub class: u32,
+    /// Rewards every finisher gets: type id, quantity, days (zero for permanent).
+    pub rewards: Vec<(u32, u32, u32)>,
+    /// When the room opens.
+    pub open: GrandPrixClock,
+    /// When play starts.
+    pub start: GrandPrixClock,
+    /// The event that must be cleared first, when `locked`.
+    pub requires_clear: u32,
+    /// Whether `requires_clear` gates entry.
+    pub locked: bool,
+}
+
+impl GrandPrixEvent {
+    /// Bits 19-23 of the type id: 0 Rookie, 1 Beginner, 2 Junior, 3 Senior.
+    #[must_use]
+    pub const fn tab(&self) -> u32 {
+        (self.type_id & 0x00ff_ffff) >> 19
+    }
+
+    /// A regular event, as opposed to a limited one (bits 24-25).
+    #[must_use]
+    pub const fn is_regular(&self) -> bool {
+        (self.type_id & 0x0300_0000) >> 24 == 0
+    }
+
+    /// A Rookie-tab regular event: played as a private instance the player starts at will,
+    /// rather than a scheduled room (`room_grand_prix.cpp:40-44`, `:378-386`).
+    #[must_use]
+    pub const fn is_rookie_instance(&self) -> bool {
+        self.tab() == 0 && self.is_regular()
+    }
+}
+
+/// What one finishing rank of a Grand Prix earns (`GrandPrixRankReward.iff`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrandPrixRankReward {
+    /// The rank, 1 for first.
+    pub rank: u32,
+    /// Items and quantities.
+    pub items: Vec<(u32, u32)>,
+    /// Trophy item.
+    pub trophy: u32,
+}
+
 /// One legacy Tiki shop offer from `PointShop.iff`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PointShopOffer {
@@ -585,6 +709,17 @@ pub enum CatalogKind {
     PointShop,
     /// Rings and other aux parts (`AuxPart.iff`), worn in a character's five aux slots.
     AuxPart,
+    /// Grand Prix events (`GrandPrixData.iff`, issue #16): course, entry rules and rewards of
+    /// each event. Kept by position like every server-only table.
+    GrandPrixData,
+    /// Items a Grand Prix requires the player to wear (`GrandPrixConditionEquip.iff`).
+    GrandPrixConditionEquip,
+    /// Grand Prix rewards and trophies by finishing rank (`GrandPrixRankReward.iff`).
+    GrandPrixRankReward,
+    /// Fixed hole sequences of special Grand Prix cards (`GrandPrixSpecialHole.iff`).
+    GrandPrixSpecialHole,
+    /// The AI golfers who fill a Grand Prix field (`GrandPrixAIOptionalData.sff`).
+    GrandPrixAiOptionalData,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -632,9 +767,18 @@ pub struct CatalogRecord {
     character_part_slot: Option<u8>,
     name: Option<Box<str>>,
     icon: Option<Box<str>>,
+    /// The client lets this item go by mail and into a sale shop.
+    mailable: bool,
 }
 
 impl CatalogRecord {
+    /// Whether the client lets this item go by mail or into a sale shop; always `false` for
+    /// the synthetic schemas, which carry no shop flag.
+    #[must_use]
+    pub const fn mailable(&self) -> bool {
+        self.mailable
+    }
+
     /// Returns the explicit local par only for a generated Course record.
     #[must_use]
     pub const fn local_course_par(&self) -> Option<u8> {
@@ -1048,6 +1192,17 @@ impl Catalog {
             .find_map(|records| records.get(&type_id.get())?.definition())
     }
 
+    /// Whether the client lets this item go by mail or into a sale shop (shop-flag bit 1,
+    /// not withdrawn by bit 4).
+    #[must_use]
+    pub fn is_mailable(&self, type_id: ItemTypeId) -> bool {
+        self.0
+            .records
+            .values()
+            .find_map(|records| records.get(&type_id.get()))
+            .is_some_and(CatalogRecord::mailable)
+    }
+
     /// Returns the stat upgrade slots one worn part opens, in wire stat order.
     ///
     /// Only real client tables carry the array; a synthetic catalog, a part absent from the
@@ -1226,6 +1381,113 @@ impl Catalog {
             }
             Some(weights)
         })
+    }
+
+    /// The active Grand Prix event `type_id`, from `GrandPrixData.iff`
+    /// (SuperSS `findGrandPrixData` and its `active` check, `channel.cpp:4371-4376`).
+    #[must_use]
+    pub fn grand_prix_event(&self, type_id: u32) -> Option<GrandPrixEvent> {
+        let row = self
+            .positional_rows(
+                CatalogKind::GrandPrixData,
+                CLIENT_GRAND_PRIX_DATA_RECORD_BYTES,
+            )
+            .find(|row| le_u32(row, 4).ok() == Some(type_id) && le_u32(row, 0).ok() != Some(0))?;
+        let word = |offset: usize| le_u32(row, offset).ok();
+        let half = |offset: usize| Some(u16::from_le_bytes([row[offset], row[offset + 1]]));
+        let signed = |offset: usize| word(offset).map(|value| value.cast_signed());
+        let clock = |offset: usize| {
+            Some(GrandPrixClock {
+                hour: half(offset + 8)?,
+                minute: half(offset + 10)?,
+            })
+        };
+        let rewards = (0..5)
+            .filter_map(|index| {
+                let type_id = word(180 + 4 * index)?;
+                (type_id != 0).then_some((type_id, word(200 + 4 * index)?, word(220 + 4 * index)?))
+            })
+            .collect();
+        Some(GrandPrixEvent {
+            type_id,
+            link: word(8)?,
+            event_type: word(12)?,
+            hole_seconds: half(16)?,
+            name: client_text(row, 18, 64).unwrap_or_default(),
+            ticket: (word(84)?, word(88)?),
+            natural_wind: row[133] != 0,
+            short_game: row[134] != 0,
+            rule: word(136)?,
+            course: u8::try_from(word(140)?).ok()?,
+            hole_mode: u8::try_from(word(144)?).ok()?,
+            hole_count: row[148],
+            level: (row[149], row[150]),
+            average_score: (word(152)?, word(156)?),
+            bot_scores: (signed(160)?, signed(164)?, signed(168)?),
+            class: word(172)?,
+            rewards,
+            open: clock(240)?,
+            start: clock(256)?,
+            requires_clear: word(292)?,
+            locked: word(296)? != 0,
+        })
+    }
+
+    /// The items a Grand Prix requires the player to wear, any one of which admits them
+    /// (`GrandPrixConditionEquip.iff` rows whose type id is the event's link;
+    /// `channel.cpp:4410-4422`). Empty when the event has no condition.
+    #[must_use]
+    pub fn grand_prix_required_equipment(&self, link: u32) -> Vec<u32> {
+        self.positional_rows(
+            CatalogKind::GrandPrixConditionEquip,
+            CLIENT_GRAND_PRIX_CONDITION_RECORD_BYTES,
+        )
+        .filter(|row| le_u32(row, 0).ok() != Some(0) && le_u32(row, 4).ok() == Some(link))
+        .filter_map(|row| le_u32(row, 8).ok())
+        .collect()
+    }
+
+    /// Every active AI golfer as `(id, class)`, in table order
+    /// (`GrandPrixAIOptionalData.sff`; SuperSS `IFF::GrandPrixAIOptionalData`,
+    /// `data_iff.h:1029-1051`).
+    #[must_use]
+    pub fn grand_prix_golfers(&self) -> Vec<(u32, u32)> {
+        self.positional_rows(
+            CatalogKind::GrandPrixAiOptionalData,
+            CLIENT_GRAND_PRIX_AI_RECORD_BYTES,
+        )
+        .filter(|row| le_u32(row, 0).ok() != Some(0))
+        .filter_map(|row| Some((le_u32(row, 4).ok()?, le_u32(row, 52).ok()?)))
+        .collect()
+    }
+
+    /// The rank rewards of the Grand Prix linked as `link`, best rank first
+    /// (`GrandPrixRankReward.iff`; SuperSS sorts them by rank and indexes them by finishing
+    /// position, `grand_prix.cpp:55-61`).
+    #[must_use]
+    pub fn grand_prix_rank_rewards(&self, link: u32) -> Vec<GrandPrixRankReward> {
+        let mut rewards: Vec<GrandPrixRankReward> = self
+            .positional_rows(
+                CatalogKind::GrandPrixRankReward,
+                CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES,
+            )
+            .filter(|row| le_u32(row, 0).ok() != Some(0) && le_u32(row, 4).ok() == Some(link))
+            .filter_map(|row| {
+                let items = (0..5)
+                    .filter_map(|index| {
+                        let type_id = le_u32(row, 12 + 4 * index).ok()?;
+                        (type_id != 0).then_some((type_id, le_u32(row, 32 + 4 * index).ok()?))
+                    })
+                    .collect();
+                Some(GrandPrixRankReward {
+                    rank: le_u32(row, 8).ok()?,
+                    items,
+                    trophy: le_u32(row, 72).ok()?,
+                })
+            })
+            .collect();
+        rewards.sort_by_key(|reward| reward.rank);
+        rewards
     }
 
     /// The legacy Tiki shop offer for `type_id`, if `PointShop.iff` lists one.
@@ -1869,6 +2131,7 @@ pub fn parse_iff_bytes(
             // The synthetic schemas carry no name or icon field.
             name: None,
             icon: None,
+            mailable: false,
         };
         if records.insert(type_id, value).is_some() {
             return Err(CatalogError::DuplicateTypeId);
@@ -1905,7 +2168,12 @@ fn client_definition(
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
         | CatalogKind::CharacterMastery
-        | CatalogKind::PointShop => return Ok(None),
+        | CatalogKind::PointShop
+        | CatalogKind::GrandPrixData
+        | CatalogKind::GrandPrixConditionEquip
+        | CatalogKind::GrandPrixRankReward
+        | CatalogKind::GrandPrixSpecialHole
+        | CatalogKind::GrandPrixAiOptionalData => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1937,6 +2205,9 @@ fn client_definition(
     // would only make the purchase fail with nothing on screen explaining why.
     let sale = if !listed || price == u64::from(CLIENT_UNAVAILABLE_PRICE) {
         ItemSale::NotSold
+    } else if shop_flag & CLIENT_SHOP_CASH_BIT != 0 {
+        // A cash row: the client draws and charges it in Cookies.
+        ItemSale::Cookie(price)
     } else {
         ItemSale::Pang(price)
     };
@@ -1955,6 +2226,19 @@ fn client_definition(
         durability: ItemDurability::Nondurable,
         compatibility: ItemCompatibility::Any,
     }))
+}
+
+/// Bit 1 of the shop flag: the item may be mailed or sold in a sale shop (SuperSS
+/// `can_send_mail_and_personal_shop`, `Projeto IOCP/TYPE/data_iff.h:68-75`). Bit 4
+/// (`block_mail_and_personal_shop`) withdraws it.
+pub const CLIENT_SHOP_MAILABLE_BIT: u8 = 0x02;
+/// Bit 4 of the shop flag: mail and sale shops refused.
+pub const CLIENT_SHOP_MAIL_BLOCKED_BIT: u8 = 0x10;
+
+fn client_mailable(record: &[u8]) -> bool {
+    record.get(CLIENT_SHOP_FLAG_OFFSET).is_some_and(|flag| {
+        flag & CLIENT_SHOP_MAILABLE_BIT != 0 && flag & CLIENT_SHOP_MAIL_BLOCKED_BIT == 0
+    })
 }
 
 /// Reads a real client record's fixed-width display name.
@@ -2021,6 +2305,11 @@ impl CatalogKind {
                 | Self::CutInInformation
                 | Self::CharacterMastery
                 | Self::PointShop
+                | Self::GrandPrixData
+                | Self::GrandPrixConditionEquip
+                | Self::GrandPrixRankReward
+                | Self::GrandPrixSpecialHole
+                | Self::GrandPrixAiOptionalData
         )
     }
 
@@ -2051,7 +2340,12 @@ impl CatalogKind {
             | Self::ClubWorkshopRankExp
             | Self::CutInInformation
             | Self::CharacterMastery
-            | Self::PointShop => None,
+            | Self::PointShop
+            | Self::GrandPrixData
+            | Self::GrandPrixConditionEquip
+            | Self::GrandPrixRankReward
+            | Self::GrandPrixSpecialHole
+            | Self::GrandPrixAiOptionalData => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -2111,7 +2405,12 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
         | CatalogKind::CharacterMastery
-        | CatalogKind::PointShop => &[],
+        | CatalogKind::PointShop
+        | CatalogKind::GrandPrixData
+        | CatalogKind::GrandPrixConditionEquip
+        | CatalogKind::GrandPrixRankReward
+        | CatalogKind::GrandPrixSpecialHole
+        | CatalogKind::GrandPrixAiOptionalData => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2178,6 +2477,7 @@ pub fn parse_client_iff_bytes(
                     character_part_slot: None,
                     name: None,
                     icon: None,
+                    mailable: false,
                 },
             );
         }
@@ -2207,6 +2507,7 @@ pub fn parse_client_iff_bytes(
             character_part_slot: None,
             name: client_name(record),
             icon: client_icon(record),
+            mailable: client_mailable(record),
         };
         if records.insert(type_id, value).is_some() {
             return Err(CatalogError::DuplicateTypeId);
@@ -2268,7 +2569,12 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::CutInInformation
         | CatalogKind::CharacterMastery
         | CatalogKind::PointShop
-        | CatalogKind::AuxPart => return Err(CatalogError::Manifest),
+        | CatalogKind::AuxPart
+        | CatalogKind::GrandPrixData
+        | CatalogKind::GrandPrixConditionEquip
+        | CatalogKind::GrandPrixRankReward
+        | CatalogKind::GrandPrixSpecialHole
+        | CatalogKind::GrandPrixAiOptionalData => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2295,6 +2601,7 @@ fn parse_iff_bytes_for_schema(
             // The synthetic v2 schemas carry neither field.
             name: None,
             icon: None,
+            mailable: false,
         };
         parsed.insert(record.type_id.get(), record);
     }
@@ -2343,7 +2650,12 @@ fn parse_v2_definition(
         | CatalogKind::CutInInformation
         | CatalogKind::CharacterMastery
         | CatalogKind::PointShop
-        | CatalogKind::AuxPart => return Err(CatalogError::Manifest),
+        | CatalogKind::AuxPart
+        | CatalogKind::GrandPrixData
+        | CatalogKind::GrandPrixConditionEquip
+        | CatalogKind::GrandPrixRankReward
+        | CatalogKind::GrandPrixSpecialHole
+        | CatalogKind::GrandPrixAiOptionalData => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -2568,6 +2880,11 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::CharacterMastery => 25,
         CatalogKind::PointShop => 26,
         CatalogKind::AuxPart => 27,
+        CatalogKind::GrandPrixData => 28,
+        CatalogKind::GrandPrixConditionEquip => 29,
+        CatalogKind::GrandPrixRankReward => 30,
+        CatalogKind::GrandPrixSpecialHole => 31,
+        CatalogKind::GrandPrixAiOptionalData => 32,
     }
 }
 
@@ -2691,13 +3008,26 @@ mod tests {
             .copy_from_slice(&0x1000_0001_u32.to_le_bytes());
         record[CLIENT_PRICE_OFFSET..CLIENT_PRICE_OFFSET + 4]
             .copy_from_slice(&6000_u32.to_le_bytes());
-        record[CLIENT_SHOP_FLAG_OFFSET] = 33;
+        record[CLIENT_SHOP_FLAG_OFFSET] = 0x20;
         let definition =
             client_definition(CatalogKind::ClubSet, ItemTypeId::new(0x1000_0001), &record)
                 .expect("parses")
                 .expect("club sets are items");
         assert_eq!(definition.sale, ItemSale::Pang(6000));
         assert_eq!(definition.kind, ItemKind::ClubSet);
+
+        // The cash bit makes the same row a Cookie row: a real client drew a `0x21` Ball row as
+        // Points and the same row authored to `0x20` as Pang
+        // (`docs/evidence/REAL_CLIENT_SHOP_2026-08-09.md:40-42`).
+        let mut cash = record.clone();
+        cash[CLIENT_SHOP_FLAG_OFFSET] = 0x21;
+        assert_eq!(
+            client_definition(CatalogKind::ClubSet, ItemTypeId::new(1), &cash)
+                .expect("parses")
+                .expect("definition")
+                .sale,
+            ItemSale::Cookie(6000)
+        );
 
         // A zero shop flag means the client does not offer it, whatever the price says.
         let mut unsold = record.clone();
@@ -2894,6 +3224,7 @@ mod tests {
             character_part_slot: None,
             name: None,
             icon: None,
+            mailable: false,
         };
         let part = CatalogRecord {
             type_id: ItemTypeId::new(20),
@@ -2910,6 +3241,7 @@ mod tests {
             character_part_slot: Some(0),
             name: None,
             icon: None,
+            mailable: false,
         };
         let records = BTreeMap::from([
             (CatalogKind::Character, BTreeMap::from([(10, character)])),
@@ -3065,6 +3397,20 @@ mod name_tests {
             .copy_from_slice(&1234_u32.to_le_bytes());
         record[CLIENT_SHOP_FLAG_OFFSET] = 0x22;
         record
+    }
+
+    /// Issue #69: bit 1 marks an item mailable and bit 4 withdraws it, whatever bit 5 says.
+    #[test]
+    fn mailable_needs_bit_one_without_bit_four() {
+        let flagged = |flag: u8| {
+            let mut record = priced_record(b"Item");
+            record[CLIENT_SHOP_FLAG_OFFSET] = flag;
+            client_mailable(&record)
+        };
+        assert_eq!(
+            [flagged(0x22), flagged(0x02), flagged(0x20), flagged(0x32)],
+            [true, true, false, false]
+        );
     }
 
     #[test]

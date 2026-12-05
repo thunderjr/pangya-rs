@@ -3136,6 +3136,139 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.load_player_statistics_inner(account_id)))
     }
 
+    fn load_grand_prix_clears(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<(u32, u32)>, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            sqlx::query_as::<_, (i64, i32)>(
+                "SELECT event_link, best_position FROM grand_prix_clears \
+                 WHERE account_id = $1 ORDER BY event_link",
+            )
+            .bind(account_id.get())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repository_db_error)?
+            .into_iter()
+            .map(|(link, position)| {
+                Ok((
+                    u32::try_from(link).map_err(|_| RepositoryError::CorruptData)?,
+                    u32::try_from(position).map_err(|_| RepositoryError::CorruptData)?,
+                ))
+            })
+            .collect()
+        }))
+    }
+
+    fn record_grand_prix_finish(
+        &self,
+        finish: pangya_domain::GrandPrixFinish,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::GrandPrixFinishRecorded, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            let position =
+                i32::try_from(finish.position).map_err(|_| RepositoryError::CorruptData)?;
+            let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+            let first = sqlx::query(
+                "INSERT INTO grand_prix_finishes (match_id, account_id, event_link, position) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(finish.match_id.get())
+            .bind(finish.account_id.get())
+            .bind(i64::from(finish.event_link))
+            .bind(position)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?
+            .rows_affected()
+                == 1;
+            if !first {
+                transaction.commit().await.map_err(repository_db_error)?;
+                return Ok(pangya_domain::GrandPrixFinishRecorded::default());
+            }
+            let mut granted = Vec::with_capacity(finish.rewards.len());
+            for (index, (definition, quantity)) in finish.rewards.iter().enumerate() {
+                if *quantity == 0 {
+                    continue;
+                }
+                if matches!(definition.stacking, ItemStacking::Unique) {
+                    let owned: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM inventory_items \
+                         WHERE account_id = $1 AND item_type_id = $2)",
+                    )
+                    .bind(finish.account_id.get())
+                    .bind(i64::from(definition.type_id.get()))
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                    if owned {
+                        continue;
+                    }
+                }
+                let quantity = if matches!(definition.stacking, ItemStacking::Unique) {
+                    1
+                } else {
+                    *quantity
+                };
+                granted.push(
+                    crate::mail::grant_claimed_item(
+                        &mut transaction,
+                        finish.account_id,
+                        *definition,
+                        quantity,
+                        &format!("gp.{}.{index}", finish.match_id.get()),
+                    )
+                    .await?,
+                );
+            }
+            let clear_improved = sqlx::query(
+                "INSERT INTO grand_prix_clears (account_id, event_link, best_position) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (account_id, event_link) DO UPDATE \
+                 SET best_position = EXCLUDED.best_position, updated_at = now() \
+                 WHERE grand_prix_clears.best_position > EXCLUDED.best_position",
+            )
+            .bind(finish.account_id.get())
+            .bind(i64::from(finish.event_link))
+            .bind(position)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?
+            .rows_affected()
+                == 1;
+            transaction.commit().await.map_err(repository_db_error)?;
+            Ok(pangya_domain::GrandPrixFinishRecorded {
+                clear_improved,
+                granted,
+            })
+        }))
+    }
+
+    fn record_grand_prix_clear(
+        &self,
+        account_id: AccountId,
+        event_link: u32,
+        position: u32,
+    ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            let position = i32::try_from(position).map_err(|_| RepositoryError::CorruptData)?;
+            // A row is written only when it is new or better; the affected count says which.
+            let changed = sqlx::query(
+                "INSERT INTO grand_prix_clears (account_id, event_link, best_position) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (account_id, event_link) DO UPDATE \
+                 SET best_position = EXCLUDED.best_position, updated_at = now() \
+                 WHERE grand_prix_clears.best_position > EXCLUDED.best_position",
+            )
+            .bind(account_id.get())
+            .bind(i64::from(event_link))
+            .bind(position)
+            .execute(&self.pool)
+            .await
+            .map_err(repository_db_error)?;
+            Ok(changed.rows_affected() == 1)
+        }))
+    }
+
     fn exchange_magic_box(
         &self,
         account_id: AccountId,

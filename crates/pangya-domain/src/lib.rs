@@ -805,6 +805,40 @@ pub enum ItemSale {
     NotSold,
     /// Authoritative Pang unit price.
     Pang(u64),
+    /// Authoritative Cookie unit price: a row the client's shop draws as a cash item
+    /// (`0x68` bit 0, SuperSS-Dev `IFF::ShopDados::is_cash`). The server does not take Cookie
+    /// payments yet, so it refuses these.
+    Cookie(u64),
+}
+
+/// The currency a shop row is priced in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShopCurrency {
+    /// Pang, earned in play.
+    Pang,
+    /// Cookies, the cash currency.
+    Cookie,
+}
+
+impl ShopCurrency {
+    /// The overlay's text for this currency.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pang => "pang",
+            Self::Cookie => "cookie",
+        }
+    }
+
+    /// Parses the overlay's text.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pang" => Some(Self::Pang),
+            "cookie" => Some(Self::Cookie),
+            _ => None,
+        }
+    }
 }
 
 /// Closed quantity semantics.
@@ -864,8 +898,18 @@ impl ItemDefinition {
     #[must_use]
     pub const fn pang_price(self) -> Option<u64> {
         match self.sale {
-            ItemSale::NotSold => None,
+            ItemSale::NotSold | ItemSale::Cookie(_) => None,
             ItemSale::Pang(price) => Some(price),
+        }
+    }
+
+    /// Returns the price and its currency when this is sold at all.
+    #[must_use]
+    pub const fn price(self) -> Option<(ShopCurrency, u64)> {
+        match self.sale {
+            ItemSale::NotSold => None,
+            ItemSale::Pang(price) => Some((ShopCurrency::Pang, price)),
+            ItemSale::Cookie(price) => Some((ShopCurrency::Cookie, price)),
         }
     }
 }
@@ -4374,15 +4418,62 @@ impl StorageFaulted for AdminMutationError {
     }
 }
 
+/// A shop row as it will be authored into the client's tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthoredOffer {
+    /// Price, in `currency`.
+    pub price: u64,
+    /// The currency the client draws and charges.
+    pub currency: ShopCurrency,
+    /// Whether the client's shop lists the row.
+    pub listed: bool,
+    /// The New banner, `None` keeping the row's own.
+    pub is_new: Option<bool>,
+    /// The Hot banner, `None` keeping the row's own.
+    pub is_hot: Option<bool>,
+    /// The sale window, `None` keeping the row's own.
+    pub sale_window: Option<(SystemTime, SystemTime)>,
+}
+
 /// One operator override layered on top of the immutable catalog.
+///
+/// Every field is optional and `None` inherits the client's own value. Price, currency,
+/// enabled and the sale window decide what the server trades; listed and the New and Hot
+/// banners only decide what the client draws, and reach it when the shop is next authored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShopOverride {
     /// Catalog type this applies to.
     pub item_type_id: ItemTypeId,
     /// Whether the server offers it. `None` inherits the client's own shop flag.
     pub enabled: Option<bool>,
-    /// What the server charges. `None` inherits the client's own price.
+    /// What the server charges, in the row's currency. `None` inherits the client's own price.
     pub pang: Option<u64>,
+    /// The currency the price is in. `None` inherits the client's own.
+    pub currency: Option<ShopCurrency>,
+    /// The client's New banner.
+    pub is_new: Option<bool>,
+    /// The client's Hot banner.
+    pub is_hot: Option<bool>,
+    /// Whether the client's shop draws the row. An enabled, unlisted row is sold by the server
+    /// to anything that asks for it but not shown in the shop.
+    pub listed: Option<bool>,
+    /// When the row is on sale, start inclusive and end exclusive. Outside it the server
+    /// refuses the row; the client is told the same window.
+    pub sale_window: Option<(SystemTime, SystemTime)>,
+}
+
+impl ShopOverride {
+    /// Whether every field inherits, which is what "no override" means.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.pang.is_none()
+            && self.currency.is_none()
+            && self.is_new.is_none()
+            && self.is_hot.is_none()
+            && self.listed.is_none()
+            && self.sale_window.is_none()
+    }
 }
 
 /// A request to re-author the client's shop tables, as the console renders it.
@@ -4526,25 +4617,77 @@ impl ShopOverlay {
     /// unreachable.
     #[must_use]
     pub fn resolve(&self, definition: ItemDefinition) -> Option<ItemDefinition> {
+        self.resolve_at(definition, SystemTime::now())
+    }
+
+    /// What the client's shop row for `definition` should be authored as, or `None` when the
+    /// row is not an offer at all.
+    ///
+    /// Unlike [`Self::resolve`] this ignores the sale window — the window is written into the
+    /// row, so the client and server both apply it — and its currency defaults to Pang rather
+    /// than to the row's own: the console sells in Pang unless an operator names Cookies, so a
+    /// retail cash row republished without an override becomes a Pang row the server can sell.
+    #[must_use]
+    pub fn authored_offer(&self, definition: ItemDefinition) -> Option<AuthoredOffer> {
         let entry = self.get(definition.type_id);
-        let inherited_enabled = matches!(definition.sale, ItemSale::Pang(_));
+        let enabled = entry
+            .and_then(|entry| entry.enabled)
+            .unwrap_or(!matches!(definition.sale, ItemSale::NotSold));
+        if !enabled {
+            return None;
+        }
+        let price = entry
+            .and_then(|entry| entry.pang)
+            .or(definition.price().map(|(_, price)| price))?;
+        Some(AuthoredOffer {
+            price,
+            currency: entry
+                .and_then(|entry| entry.currency)
+                .unwrap_or(ShopCurrency::Pang),
+            listed: entry.and_then(|entry| entry.listed).unwrap_or(true),
+            is_new: entry.and_then(|entry| entry.is_new),
+            is_hot: entry.and_then(|entry| entry.is_hot),
+            sale_window: entry.and_then(|entry| entry.sale_window),
+        })
+    }
+
+    /// [`Self::resolve`] at `now`, so a sale window can be decided against a known time.
+    #[must_use]
+    pub fn resolve_at(
+        &self,
+        definition: ItemDefinition,
+        now: SystemTime,
+    ) -> Option<ItemDefinition> {
+        let entry = self.get(definition.type_id);
+        let inherited_enabled = !matches!(definition.sale, ItemSale::NotSold);
         let enabled = entry
             .and_then(|entry| entry.enabled)
             .unwrap_or(inherited_enabled);
         if !enabled {
             return None;
         }
-        let price = entry
-            .and_then(|entry| entry.pang)
-            .or(match definition.sale {
-                ItemSale::Pang(price) => Some(price),
-                ItemSale::NotSold => None,
-            })?;
+        if let Some((start, end)) = entry.and_then(|entry| entry.sale_window)
+            && !(start <= now && now < end)
+        {
+            return None;
+        }
+        let (inherited_currency, inherited_price) = match definition.price() {
+            Some((currency, price)) => (Some(currency), Some(price)),
+            None => (None, None),
+        };
+        let price = entry.and_then(|entry| entry.pang).or(inherited_price)?;
+        let currency = entry
+            .and_then(|entry| entry.currency)
+            .or(inherited_currency)
+            .unwrap_or(ShopCurrency::Pang);
         // A zero price here is a row the client's shop lists for free: the catalog already
         // turned unlisted and sentinel-priced rows into `NotSold`, and an override cannot store
         // zero (`ck_shop_override_pang`).
         Some(ItemDefinition {
-            sale: ItemSale::Pang(price),
+            sale: match currency {
+                ShopCurrency::Pang => ItemSale::Pang(price),
+                ShopCurrency::Cookie => ItemSale::Cookie(price),
+            },
             ..definition
         })
     }
@@ -5261,12 +5404,24 @@ pub struct MailSend {
     pub message: Vec<u8>,
     /// Pang debited from the sender.
     pub pang_cost: u64,
-    /// Items created for the recipient; only gifts carry them.
+    /// Items the recipient will claim. A gift's were bought for the recipient; a letter's
+    /// come out of the sender's inventory, one [`MailEscrow`] per attachment, in order.
     pub attachments: Vec<MailAttachment>,
+    /// The sender's rows a letter's attachments are taken from (issue #69); empty for a gift.
+    pub escrow: Vec<MailEscrow>,
+}
+
+/// One sender row a letter attachment is taken from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailEscrow {
+    /// The sender's inventory row.
+    pub inventory_id: InventoryItemId,
+    /// Units taken.
+    pub quantity: u32,
 }
 
 /// A committed mail.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MailSendCommit {
     /// New mail id.
     pub mail_id: i64,
@@ -5274,6 +5429,9 @@ pub struct MailSendCommit {
     pub sender_pang: u64,
     /// Whether this replayed an earlier commit.
     pub replayed: bool,
+    /// The sender's rows the attachments came out of, with their units before and after;
+    /// empty for a gift and on a replay.
+    pub escrowed: Vec<MailClaimedItem>,
 }
 
 /// One inventory row an attachment claim created or stacked onto.
@@ -5287,6 +5445,30 @@ pub struct MailClaimedItem {
     pub quantity_before: u32,
     /// Quantity after the claim.
     pub quantity_after: u32,
+}
+
+/// One player's finished Grand Prix match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrandPrixFinish {
+    /// The player.
+    pub account_id: AccountId,
+    /// The match, which makes the finish idempotent.
+    pub match_id: MatchId,
+    /// The event's link type id.
+    pub event_link: u32,
+    /// Finishing position among the field, 1 for first.
+    pub position: u32,
+    /// Rewards to pay: definition and quantity.
+    pub rewards: Vec<(ItemDefinition, u32)>,
+}
+
+/// What recording a Grand Prix finish changed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GrandPrixFinishRecorded {
+    /// Whether the player's clear of the event improved.
+    pub clear_improved: bool,
+    /// The rewards paid, empty on a replay.
+    pub granted: Vec<MailClaimedItem>,
 }
 
 /// An active account a retail gift may be addressed to.
@@ -6064,6 +6246,36 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(PlayerStatistics::default())))
     }
 
+    /// Loads the player's Grand Prix clears as `(event link, best position)`, ordered by link.
+    fn load_grand_prix_clears(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<(u32, u32)>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Records one finished Grand Prix match for a player, at most once per match: pays the
+    /// `rewards` (a unique item the player already owns is skipped, as SuperSS adds only what
+    /// stacks or is new, `grand_prix.cpp:1777-1795`) and keeps the better of `position` and
+    /// any earlier clear of `event_link`. A replayed finish pays nothing.
+    fn record_grand_prix_finish(
+        &self,
+        _finish: GrandPrixFinish,
+    ) -> RepositoryFuture<'_, Result<GrandPrixFinishRecorded, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(GrandPrixFinishRecorded::default())))
+    }
+
+    /// Records a Grand Prix finish, keeping the better of it and any earlier clear. Returns
+    /// whether the stored clear changed (SuperSS `PlayerInfo::updateGrandPrixClear`).
+    fn record_grand_prix_clear(
+        &self,
+        _account_id: AccountId,
+        _event_link: u32,
+        _position: u32,
+    ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
     /// Loads the player's caddies, first giving every caddie row without employment state its
     /// state: monthly (`monthly_fees` names a fee) employed for [`CADDIE_EMPLOYMENT_DAYS`] from
     /// when it was acquired, permanent otherwise. A monthly caddie on holiday is unequipped, as
@@ -6781,6 +6993,20 @@ pub struct RoomProfile {
     pub artifact_id: u32,
     /// Whether wind varies naturally.
     pub natural_wind: bool,
+    /// The Grand Prix this room runs, when it is one (issue #16).
+    pub grand_prix: Option<RoomGrandPrix>,
+}
+
+/// What a Grand Prix room tells the client about its event (SuperSS-Dev `RoomGrandPrixInfo`:
+/// `active, dados_typeid, rank_typeid, tempo`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoomGrandPrix {
+    /// The event's `GrandPrixData.iff` type id.
+    pub event_type_id: u32,
+    /// The event's link type id (rank rewards, special holes, clear record).
+    pub link: u32,
+    /// Time allowed per hole in milliseconds, zero for none.
+    pub hole_time_ms: u32,
 }
 
 /// Validated mutable room settings.
@@ -6813,6 +7039,7 @@ impl RoomSettings {
                     game_timer_ms: 600_000,
                     artifact_id: 0,
                     natural_wind: false,
+                    grand_prix: None,
                 },
             })
         } else {

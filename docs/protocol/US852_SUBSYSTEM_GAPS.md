@@ -357,6 +357,28 @@ Server-side tournament traffic that has no client trigger: `0x006c` user finish,
 winnings, `0x0040` sub 0x0c countdown / sub 0x11 completion
 (`server/0040.ksy:78-95`), `0x0257` GP trophy.
 
+**Implemented (issue #16):** `0x0250` lists the player's clears (`grand_prix_clears`,
+migration 0067) and average score. `0x0179` checks SuperSS's entry rules
+(`channel.cpp:4355-4456`): the event exists, the level floor, the required equipment, the
+average-score window, the tickets, and the clear prerequisite. A Rookie-tab regular event then
+opens as a one-seat room (semantic type `0x14`, UI family 4, master `-2`, the event's course,
+card, rule and wind, and `RoomGrandPrixInfo` in the room record). Its start spends the tickets
+(`0x0216`) and opens with `0x0253 {0}`, and `0x0256` follows the roster. The card plays on the
+solo engine, and a finish records the clear (`0x025A`). `0x017A` leaves with `0x0254`.
+
+The AI field is drawn at start (`GrandPrix::init_bots`, `crates/pangya-game/src/grand_prix.rs`)
+and sent in `0x0256`. At the finish the player is ranked among it, shown on the podium
+(`0x0258`) when in the top three, and paid the event's rewards plus the rank's (`0x0216`), once
+per match (`grand_prix_finishes`, migration 0068).
+
+Still to do:
+- Trophies (`0x025C`): their `0x2f` items are not cataloged.
+- The holes' own score ranges and wind in the AI simulation (both fixed; see the module notes).
+- Lifetime statistics for a Grand Prix card, which settles like Practice and records none.
+- Per-hole time limits and short game.
+- The scheduled Beginner, Junior and Senior rooms. These are shared and start on a clock;
+  they are refused for now with `0x0670000C`.
+
 `client/0176.ksy:2-5` documents mode-join as *sticky*: set when the GP directory
 opens, cleared only when the player leaves every event room **and** the
 directory. That is a session flag the current `0x0081`/`0x0082` multiplayer-mode

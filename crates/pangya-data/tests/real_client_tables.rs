@@ -47,6 +47,11 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("CharacterMastery.iff", "character_mastery"),
     ("PointShop.iff", "point_shop"),
     ("AuxPart.iff", "aux_part"),
+    ("GrandPrixData.iff", "grand_prix_data"),
+    ("GrandPrixConditionEquip.iff", "grand_prix_condition_equip"),
+    ("GrandPrixRankReward.iff", "grand_prix_rank_reward"),
+    ("GrandPrixSpecialHole.iff", "grand_prix_special_hole"),
+    ("GrandPrixAIOptionalData.sff", "grand_prix_ai_optional_data"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -300,13 +305,49 @@ fn the_shipped_client_tables_load() {
         (0x4000_001f, pangya_domain::ItemKind::Mascot),
         (0x3e00_001c, pangya_domain::ItemKind::HairStyle),
     ] {
+        // On sale in the client's shop, in whichever currency its row carries: an archive
+        // authored before the currency bit was written keeps the retail Cookie rows.
         let offer = catalog
-            .shop_offer(pangya_domain::ItemTypeId::new(type_id))
+            .item_definition(pangya_domain::ItemTypeId::new(type_id))
+            .filter(|definition| definition.price().is_some())
             .unwrap_or_else(|| panic!("{type_id:#x} is on sale"));
         assert_eq!(offer.kind, kind);
     }
     // Rings (issue #25): Power Ring is an aux part, and like every U.S. ring it ships at the
     // "not sold" sentinel until an operator lists it.
+    // Grand Prix (issue #16): the first Rookie event is a three-hole instance on Blue Lagoon
+    // with a one-ticket entry, and the second needs the first cleared.
+    let rookie = catalog
+        .grand_prix_event(0x100)
+        .expect("first Rookie Grand Prix");
+    assert_eq!(&*rookie.name, "Control Practice Tournament");
+    assert!(rookie.is_rookie_instance());
+    assert_eq!(
+        (rookie.course, rookie.hole_count, rookie.ticket),
+        (0, 3, (0x1a00_0264, 1))
+    );
+    assert!(!rookie.locked);
+    let second = catalog
+        .grand_prix_event(0x200)
+        .expect("second Rookie Grand Prix");
+    assert!(second.locked && second.requires_clear == rookie.link);
+    let scheduled = catalog
+        .grand_prix_event(0x0008_1901)
+        .expect("a scheduled Beginner event");
+    assert_eq!(scheduled.tab(), 1);
+    assert!(!scheduled.is_rookie_instance());
+    assert_eq!(scheduled.start.minute, 10);
+    // Its field: 990 AI golfers in nine classes, and three rank rewards on a Beginner event.
+    let golfers = catalog.grand_prix_golfers();
+    assert_eq!(golfers.len(), 990);
+    assert_eq!(golfers.iter().filter(|(_, class)| *class == 1).count(), 110);
+    let ranks = catalog.grand_prix_rank_rewards(0x0008_0100);
+    assert_eq!(
+        ranks.iter().map(|reward| reward.rank).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(ranks[0].items, [(0x1a00_0010, 400), (0x1a00_0273, 1)]);
+    assert_eq!(ranks[0].trophy, 0x2f01_0101);
     let power_ring = catalog
         .item_definition(pangya_domain::ItemTypeId::new(0x7000_0000))
         .expect("Power Ring is cataloged");
