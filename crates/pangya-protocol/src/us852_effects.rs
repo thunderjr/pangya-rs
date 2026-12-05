@@ -31,9 +31,6 @@ fn require_end(reader: &PacketReader<'_>) -> Result<(), PacketDecodeError> {
 /// Client `0x015C`, empty: the paws effect of an animal ring or paws part fired
 /// (`versus_base.cpp:2787-2808`; K4T `PLAYER_REQUEST_ANIMALHAND_EFFECT` relays it the same way).
 pub const RETAIL_PAWS_ACTIVATE: u16 = 0x015C;
-/// Client `0x00E5`: a cut-in animation (`versus_base.cpp:2183-2321`). Not answered yet: the
-/// reply needs `CutinInfomation.iff`, which the catalog does not parse.
-pub const RETAIL_CUT_IN_ACTIVATE: u16 = 0x00E5;
 /// Client `0x015D`: a ring effect (`versus_base.cpp:2323-2393`).
 pub const RETAIL_RING_ACTIVATE: u16 = 0x015D;
 /// Client `0x0181`: a two-ring set's terrain effect (`versus_base.cpp:2395-2549`).
@@ -297,6 +294,110 @@ impl EncodePacket for RetailRingSetRefused {
     }
 }
 
+/// Client `0x00E5`: a cut-in animation (`versus_base.cpp:2183-2321`): `uid:u32, condition:u32,
+/// option:u16, typeid:u32, active:u8`. `typeid` is the player's character when `active` is 1
+/// (a cut-in it wears), or the cut-in itself when `active` is 0.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCutInActivate {
+    /// The player's account uid.
+    pub uid: u32,
+    /// The shot condition that fired it.
+    pub condition: u32,
+    /// Unused option.
+    pub option: u16,
+    /// A character or cut-in catalog id.
+    pub type_id: u32,
+    /// `1` when `type_id` is the character.
+    pub active: u8,
+}
+
+impl DecodePacket for RetailCutInActivate {
+    const OPCODE: u16 = 0x00E5;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let uid = reader.u32_le()?;
+        let condition = reader.u32_le()?;
+        let option = reader.u16_le()?;
+        let type_id = reader.u32_le()?;
+        let active = reader.u8()?;
+        require_end(reader)?;
+        Ok(Self {
+            uid,
+            condition,
+            option,
+            type_id,
+            active,
+        })
+    }
+}
+
+/// Server `0x018D`: the cut-in to play (`versus_base.cpp:2276-2297`), or the sender's refusal
+/// (`:2312-2318`: `0:u8, 1:u16`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RetailCutInActivated {
+    /// `1:u8, typeid, sector, condition, img_kind[4], duration` as `u32`, then `sprite[4]` of
+    /// 40 bytes.
+    Activated {
+        /// Cut-in catalog id.
+        type_id: u32,
+        /// Screen sector.
+        sector: u32,
+        /// Shot condition.
+        condition: u32,
+        /// Each layer's animation.
+        image_kinds: [u32; 4],
+        /// Duration.
+        duration: u32,
+        /// Each layer's sprite name, NUL-padded.
+        sprites: [[u8; 40]; 4],
+    },
+    /// Refused.
+    Refused,
+}
+
+impl EncodePacket for RetailCutInActivated {
+    const OPCODE: u16 = 0x018D;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Activated {
+                type_id,
+                sector,
+                condition,
+                image_kinds,
+                duration,
+                sprites,
+            } => {
+                writer.u8(1);
+                writer.u32_le(*type_id);
+                writer.u32_le(*sector);
+                writer.u32_le(*condition);
+                for kind in image_kinds {
+                    writer.u32_le(*kind);
+                }
+                writer.u32_le(*duration);
+                for sprite in sprites {
+                    writer.bytes(sprite);
+                }
+            }
+            Self::Refused => {
+                writer.u8(0);
+                writer.u16_le(1);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +466,43 @@ mod tests {
             bytes(encode_packet_payload(&RetailRingRefused, &profile).expect("ring")),
             0x0033_0000_u32.to_le_bytes()
         );
+    }
+
+    #[test]
+    fn a_cut_in_reads_fifteen_bytes_and_answers_its_layers() {
+        let mut body = 7_u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&1_u32.to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.extend_from_slice(&0x3940_0000_u32.to_le_bytes());
+        body.push(0);
+        assert_eq!(
+            decode::<RetailCutInActivate>(&body).expect("cut-in"),
+            RetailCutInActivate {
+                uid: 7,
+                condition: 1,
+                option: 0,
+                type_id: 0x3940_0000,
+                active: 0
+            }
+        );
+        let reply = encode_packet_payload(
+            &RetailCutInActivated::Activated {
+                type_id: 0x3940_0000,
+                sector: 1,
+                condition: 1,
+                image_kinds: [0; 4],
+                duration: 6,
+                sprites: [[0; 40]; 4],
+            },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("reply");
+        assert_eq!(reply.len(), 1 + 4 * 8 + 4 * 40);
+        let refused = encode_packet_payload(
+            &RetailCutInActivated::Refused,
+            &CompatibilityProfile::US_852,
+        )
+        .expect("refusal");
+        assert_eq!(refused.to_vec(), vec![0, 1, 0]);
     }
 }

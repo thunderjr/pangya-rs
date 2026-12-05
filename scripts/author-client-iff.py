@@ -125,10 +125,13 @@ SERVER_TABLE_KINDS = {
     "CadieMagicBoxRandom.iff": "caddie_magic_box_random",
     # Club workshop tables (client 0x0164-0x016D, issue #18): stat ceilings and weights for a
     # level-up, mastery thresholds for a rank-up. Rows carry no type id; kept by position.
-    # Twenty-three tables, under the server's 24-file manifest bound.
     "ClubSetWorkShopLevelUpLimit.iff": "club_workshop_level_limit",
     "ClubSetWorkShopLevelUpProb.iff": "club_workshop_level_prob",
     "ClubSetWorkShopRankUpExp.iff": "club_workshop_rank_exp",
+    # Cut-in animations (client 0x00E5, issue #25): sprite layers and timing the server sends
+    # back in 0x018D. Its type ids repeat the cut-in skins', so the server keeps it by position.
+    # Twenty-four tables, under the server's 48-file manifest bound.
+    "CutinInfomation.iff": "cut_in_information",
 }
 
 

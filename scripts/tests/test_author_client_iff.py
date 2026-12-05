@@ -147,6 +147,7 @@ class AuthorClientIffTests(unittest.TestCase):
                 "ClubSetWorkShopLevelUpLimit.iff": 20,
                 "ClubSetWorkShopLevelUpProb.iff": 24,
                 "ClubSetWorkShopRankUpExp.iff": 28,
+                "CutinInfomation.iff": 208,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":

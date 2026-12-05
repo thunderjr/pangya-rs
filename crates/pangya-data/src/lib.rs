@@ -355,6 +355,32 @@ impl ClubSetDefinition {
     }
 }
 
+/// Record width of `CutinInfomation.iff`: `active, typeid, rare_typeid, rarity, condition,
+/// sector, character, img[4] { sprite[40], kind:u32 }, duration` (SuperSS-Dev
+/// `IFF::CutinInfomation`, `Projeto IOCP/TYPE/data_iff.h:850-877`).
+pub const CLIENT_CUT_IN_RECORD_BYTES: usize = 208;
+/// Images one cut-in layers.
+pub const CUT_IN_IMAGES: usize = 4;
+/// Width of one cut-in image's sprite name.
+pub const CUT_IN_SPRITE_BYTES: usize = 40;
+
+/// One cut-in animation from `CutinInfomation.iff`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CutInDefinition {
+    /// The cut-in's catalog id, shared with its `Skin.iff` row.
+    pub type_id: u32,
+    /// Which shots show it: bit 0 a power shot, bit 1 a double power shot.
+    pub condition: u32,
+    /// Where on screen.
+    pub sector: u32,
+    /// The character it belongs to, by index.
+    pub character: u32,
+    /// Each layer's sprite name (NUL-padded, as stored) and animation.
+    pub images: [([u8; CUT_IN_SPRITE_BYTES], u32); CUT_IN_IMAGES],
+    /// How long it stays.
+    pub duration: u32,
+}
+
 /// Record width of `ClubSetWorkShopLevelUpLimit.iff`: `tipo, rank, c[5]:u16, option:u16`.
 pub const CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES: usize = 20;
 /// Record width of `ClubSetWorkShopLevelUpProb.iff`: `tipo, c[5]:u32`.
@@ -408,8 +434,9 @@ pub const MAX_CATALOG_STACK: u32 = 10_000;
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Maximum bytes read from one synthetic IFF file.
 pub const MAX_IFF_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum manifest entries.
-pub const MAX_MANIFEST_FILES: usize = 24;
+/// Maximum manifest entries. The authored catalog ships 24 tables; the bound leaves room for the
+/// tables the remaining subsystems need.
+pub const MAX_MANIFEST_FILES: usize = 48;
 /// Maximum synthetic record size.
 pub const MAX_RECORD_SIZE: usize = 64 * 1024;
 /// Synthetic IFF header byte length: `count:u16`, `binding:u16`, `version:u32`.
@@ -480,6 +507,9 @@ pub enum CatalogKind {
     /// Club workshop rank-up mastery thresholds (`ClubSetWorkShopRankUpExp.iff`). Kept by
     /// position.
     ClubWorkshopRankExp,
+    /// Cut-in animations (`CutinInfomation.iff`). Its type ids are the cut-in skins' own, so the
+    /// table is kept by position rather than in the type-id space `Skin.iff` already owns.
+    CutInInformation,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1123,6 +1153,31 @@ impl Catalog {
         })
     }
 
+    /// The cut-in whose catalog id is `type_id`.
+    #[must_use]
+    pub fn cut_in(&self, type_id: u32) -> Option<CutInDefinition> {
+        let row = self
+            .positional_rows(CatalogKind::CutInInformation, CLIENT_CUT_IN_RECORD_BYTES)
+            .find(|row| le_u32(row, 4).ok() == Some(type_id))?;
+        let word = |at: usize| le_u32(row, at).ok();
+        let mut images = [([0; CUT_IN_SPRITE_BYTES], 0); CUT_IN_IMAGES];
+        for (index, image) in images.iter_mut().enumerate() {
+            let at = 28 + index * (CUT_IN_SPRITE_BYTES + 4);
+            image
+                .0
+                .copy_from_slice(row.get(at..at + CUT_IN_SPRITE_BYTES)?);
+            image.1 = word(at + CUT_IN_SPRITE_BYTES)?;
+        }
+        Some(CutInDefinition {
+            type_id,
+            condition: word(16)?,
+            sector: word(20)?,
+            character: word(24)?,
+            images,
+            duration: word(204)?,
+        })
+    }
+
     /// The mastery each rank-up of a workshop type needs, F through A, from
     /// `ClubSetWorkShopRankUpExp.iff`.
     #[must_use]
@@ -1691,7 +1746,8 @@ fn client_definition(
         | CatalogKind::CaddieMagicBoxRandom
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
-        | CatalogKind::ClubWorkshopRankExp => return Ok(None),
+        | CatalogKind::ClubWorkshopRankExp
+        | CatalogKind::CutInInformation => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1803,6 +1859,7 @@ impl CatalogKind {
                 | Self::ClubWorkshopLevelLimit
                 | Self::ClubWorkshopLevelProb
                 | Self::ClubWorkshopRankExp
+                | Self::CutInInformation
         )
     }
 
@@ -1830,7 +1887,8 @@ impl CatalogKind {
             | Self::CaddieMagicBoxRandom
             | Self::ClubWorkshopLevelLimit
             | Self::ClubWorkshopLevelProb
-            | Self::ClubWorkshopRankExp => None,
+            | Self::ClubWorkshopRankExp
+            | Self::CutInInformation => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -1885,7 +1943,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::CaddieMagicBoxRandom
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
-        | CatalogKind::ClubWorkshopRankExp => &[],
+        | CatalogKind::ClubWorkshopRankExp
+        | CatalogKind::CutInInformation => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2038,7 +2097,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::CaddieMagicBoxRandom
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
-        | CatalogKind::ClubWorkshopRankExp => return Err(CatalogError::Manifest),
+        | CatalogKind::ClubWorkshopRankExp
+        | CatalogKind::CutInInformation => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2109,7 +2169,8 @@ fn parse_v2_definition(
         | CatalogKind::CaddieMagicBoxRandom
         | CatalogKind::ClubWorkshopLevelLimit
         | CatalogKind::ClubWorkshopLevelProb
-        | CatalogKind::ClubWorkshopRankExp => return Err(CatalogError::Manifest),
+        | CatalogKind::ClubWorkshopRankExp
+        | CatalogKind::CutInInformation => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -2329,6 +2390,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::ClubWorkshopLevelLimit => 21,
         CatalogKind::ClubWorkshopLevelProb => 22,
         CatalogKind::ClubWorkshopRankExp => 23,
+        CatalogKind::CutInInformation => 24,
     }
 }
 

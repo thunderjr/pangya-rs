@@ -848,7 +848,7 @@ pub const RETAIL_ACCEPTED_MATCH_OPCODES: &[u16] = &[
     0x0042, // aiming arrow
     // Equipment effect activations (issue #25, `us852_effects.rs`): handled in a stroke match,
     // accepted without a reply anywhere else.
-    0x00e5, // cut-in animation; not answered until `CutinInfomation.iff` is parsed
+    0x00e5, // cut-in animation
     0x0138, // wing
     0x015c, // paws
     0x015d, // ring
