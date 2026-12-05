@@ -1134,6 +1134,13 @@ pub enum PapelPayment {
         /// Price when no coupon is owned.
         pang: u64,
     },
+    /// One of these play items, the first owned; refused as not owned when none is. Scratchy
+    /// cards pay this way and share the Papel ledger, being the same trade: one item spent,
+    /// server-drawn prizes granted.
+    Item {
+        /// Play item catalog ids, in preference order.
+        items: [ItemTypeId; 4],
+    },
 }
 
 /// Play Papel once: pay, then grant the server-drawn prizes, once per operation.
