@@ -13366,3 +13366,216 @@ async fn game_retail_club_set_stats_upgrade_to_the_catalog_ceiling(pool: PgPool)
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #18 over the encrypted wire: a workshop level-up (`0x0164`) spends its item and draws
+/// the one stat still under its `ClubSetWorkShopLevelUpLimit.iff` ceiling; a cancel (`0x0166`)
+/// gives the point back for the set's only recovery point, a second cancel is refused, a
+/// confirm (`0x0165`) keeps it, and a confirm with nothing pending is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_club_workshop_level_up_cycle(pool: PgPool) {
+    const STONE: u32 = 0x1a00_0001;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-workshop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    // Slots [8, 9, 8, 3, 3] add up to 31: workshop type 0, rank 0, one recovery point.
+    let mut club = record(0x1000_0000, pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES);
+    let at = pangya_data::CLIENT_PAK_CLUB_SET_STATS_OFFSET;
+    for (index, value) in [6_u16, 6, 4, 3, 3, 8, 9, 8, 3, 3].into_iter().enumerate() {
+        club[at + 2 * index..at + 2 * index + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    let workshop = pangya_data::CLIENT_PAK_CLUB_SET_WORKSHOP_OFFSET;
+    club[workshop + 8..workshop + 12].copy_from_slice(&1_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[club],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut consumable = record(STONE, 208);
+    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&100_u32.to_le_bytes());
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    // Only curve has room at rank 0: its ceiling is 4 against a slot of 3.
+    let mut limit = vec![0_u8; pangya_data::CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES];
+    for (index, value) in [8_u16, 9, 8, 3, 4].into_iter().enumerate() {
+        limit[8 + 2 * index..10 + 2 * index].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "workshop_limit.bin",
+        "club_workshop_level_limit",
+        pangya_data::CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES,
+        &[limit],
+    );
+    let mut prob = vec![0_u8; pangya_data::CLIENT_CLUB_WORKSHOP_PROB_RECORD_BYTES];
+    for index in 0..5 {
+        prob[4 + 4 * index..8 + 4 * index].copy_from_slice(&100_u32.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "workshop_prob.bin",
+        "club_workshop_level_prob",
+        pangya_data::CLIENT_CLUB_WORKSHOP_PROB_RECORD_BYTES,
+        &[prob],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("workshop catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RWorkshop", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    let club_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = 268435456",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("club row");
+    let stone_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'stone.workshop', 3, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(STONE))
+    .fetch_one(&pool)
+    .await
+    .expect("stones");
+    let wire_id = u32::try_from(club_id).expect("club id");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("workshop service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RWorkshop").await;
+    let mut level_up = STONE.to_le_bytes().to_vec();
+    level_up.extend_from_slice(&1_u16.to_le_bytes());
+    level_up.extend_from_slice(&wire_id.to_le_bytes());
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    // The 0xCC entry's workshop block: c[5], mastery, level, rank, recovery.
+    let workshop_block = |entry: &[u8]| -> (Vec<u16>, u32) {
+        assert_eq!(entry.len(), 8 + 1 + 72);
+        assert_eq!(entry[8], 0xCC);
+        assert_eq!(le_u32_at(entry, 13), wire_id);
+        let block = &entry[8 + 1 + 4 + 4 + 4 + 12 + 25..];
+        let stats = (0..5)
+            .map(|index| u16::from_le_bytes([block[2 * index], block[2 * index + 1]]))
+            .collect();
+        (stats, le_u32_at(block, 19))
+    };
+
+    send_packet(&mut stream, key, 3, 0x0164, &level_up).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!((spent[8], le_u32_at(&spent, 9)), (0x02, STONE));
+    assert_eq!(
+        (
+            le_u32_at(&spent, 13),
+            le_u32_at(&spent, 21),
+            le_u32_at(&spent, 25)
+        ),
+        (u32::try_from(stone_id).expect("id"), 3, 2),
+        "one of three stones spent"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023d, words(&[0, 4]))
+    );
+
+    send_packet(&mut stream, key, 4, 0x0166, &[]).await;
+    let (opcode, status) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(workshop_block(&status), (vec![0, 0, 0, 0, 0], 1));
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023f, words(&[0, wire_id]))
+    );
+
+    send_packet(&mut stream, key, 5, 0x0164, &level_up).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023d, words(&[0, 4]))
+    );
+    // The one recovery point is spent.
+    send_packet(&mut stream, key, 6, 0x0166, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023f, words(&[0x0530_0250]))
+    );
+    send_packet(&mut stream, key, 7, 0x0165, &[]).await;
+    let (opcode, status) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(workshop_block(&status), (vec![0, 0, 0, 0, 1], 1));
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023e, words(&[0, 4, wire_id]))
+    );
+    send_packet(&mut stream, key, 8, 0x0165, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023e, words(&[0x0530_0300]))
+    );
+    // Curve is at its ceiling now: no stat has room, so nothing is spent.
+    send_packet(&mut stream, key, 9, 0x0164, &level_up).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x023d, words(&[0x0530_0200]))
+    );
+    drop(stream);
+
+    let (stats, recovery, stones): (Vec<i16>, i32, i64) = sqlx::query_as(
+        "SELECT p.workshop_stats, p.workshop_recovery, i.quantity FROM club_set_progress p \
+         JOIN inventory_items i ON i.account_id = p.account_id AND i.id = $2 \
+         WHERE p.inventory_item_id = $1",
+    )
+    .bind(club_id)
+    .bind(stone_id)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((stats, recovery, stones), (vec![0, 0, 0, 0, 1], 1, 1));
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

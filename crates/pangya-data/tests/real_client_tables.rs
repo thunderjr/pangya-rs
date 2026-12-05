@@ -37,6 +37,12 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("Achievement.iff", "achievement"),
     ("CadieMagicBox.iff", "caddie_magic_box"),
     ("CadieMagicBoxRandom.iff", "caddie_magic_box_random"),
+    (
+        "ClubSetWorkShopLevelUpLimit.iff",
+        "club_workshop_level_limit",
+    ),
+    ("ClubSetWorkShopLevelUpProb.iff", "club_workshop_level_prob"),
+    ("ClubSetWorkShopRankUpExp.iff", "club_workshop_rank_exp"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -159,6 +165,19 @@ fn the_shipped_client_tables_load() {
         .club_set(pangya_domain::ItemTypeId::new(0x1000_0001))
         .expect("Air Knight 2");
     assert_eq!(second.workshop_type, 0);
+    // The club workshop tables, positional at 20, 24 and 28 bytes.
+    assert_eq!(
+        catalog.club_workshop_level_limit(0, 0),
+        Some([14, 12, 12, 5, 5])
+    );
+    assert_eq!(
+        catalog.club_workshop_level_weights(0),
+        Some([500, 200, 800, 500, 600])
+    );
+    assert_eq!(
+        catalog.club_workshop_rank_exp(3),
+        Some([0, 1200, 5300, 17600, 35000, 90000])
+    );
     // The owner's first session bought Max and the Winter Coat Set: both must be sold, and
     // every content of the set must be a catalog item.
     let max = catalog

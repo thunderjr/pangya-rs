@@ -345,6 +345,13 @@ impl ClubSetDefinition {
     }
 }
 
+/// Record width of `ClubSetWorkShopLevelUpLimit.iff`: `tipo, rank, c[5]:u16, option:u16`.
+pub const CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES: usize = 20;
+/// Record width of `ClubSetWorkShopLevelUpProb.iff`: `tipo, c[5]:u32`.
+pub const CLIENT_CLUB_WORKSHOP_PROB_RECORD_BYTES: usize = 24;
+/// Record width of `ClubSetWorkShopRankUpExp.iff`: `tipo, rank[6]:u32`.
+pub const CLIENT_CLUB_WORKSHOP_RANK_EXP_RECORD_BYTES: usize = 28;
+
 /// One achievement definition read from `Achievement.iff`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AchievementDefinition {
@@ -443,6 +450,15 @@ pub enum CatalogKind {
     /// The weighted draws a random Magic Box recipe chooses from (`CadieMagicBoxRandom.iff`),
     /// kept in table order. Optional.
     CaddieMagicBoxRandom,
+    /// Club workshop stat ceilings per workshop type and rank
+    /// (`ClubSetWorkShopLevelUpLimit.iff`). Rows have no type id; kept by position.
+    ClubWorkshopLevelLimit,
+    /// Club workshop stat weights per workshop type (`ClubSetWorkShopLevelUpProb.iff`). Kept
+    /// by position.
+    ClubWorkshopLevelProb,
+    /// Club workshop rank-up mastery thresholds (`ClubSetWorkShopRankUpExp.iff`). Kept by
+    /// position.
+    ClubWorkshopRankExp,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1014,6 +1030,72 @@ impl Catalog {
         })
     }
 
+    fn positional_rows(&self, kind: CatalogKind, width: usize) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .records
+            .get(&kind)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .map(|record| -> &[u8] { &record.opaque })
+            .filter(move |row| row.len() == width)
+    }
+
+    /// The workshop stat ceilings for a workshop type at a rank, from
+    /// `ClubSetWorkShopLevelUpLimit.iff` (SuperSS-Dev `IFF::ClubSetWorkShopLevelUpLimit`).
+    #[must_use]
+    pub fn club_workshop_level_limit(
+        &self,
+        workshop_type: u32,
+        rank: u32,
+    ) -> Option<[u16; CHARACTER_STAT_COUNT]> {
+        self.positional_rows(
+            CatalogKind::ClubWorkshopLevelLimit,
+            CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES,
+        )
+        .find(|row| le_u32(row, 0).ok() == Some(workshop_type) && le_u32(row, 4).ok() == Some(rank))
+        .map(|row| {
+            std::array::from_fn(|stat| u16::from_le_bytes([row[8 + 2 * stat], row[9 + 2 * stat]]))
+        })
+    }
+
+    /// The workshop stat weights for a workshop type, from `ClubSetWorkShopLevelUpProb.iff`.
+    #[must_use]
+    pub fn club_workshop_level_weights(
+        &self,
+        workshop_type: u32,
+    ) -> Option<[u32; CHARACTER_STAT_COUNT]> {
+        self.positional_rows(
+            CatalogKind::ClubWorkshopLevelProb,
+            CLIENT_CLUB_WORKSHOP_PROB_RECORD_BYTES,
+        )
+        .find(|row| le_u32(row, 0).ok() == Some(workshop_type))
+        .and_then(|row| {
+            let mut weights = [0; CHARACTER_STAT_COUNT];
+            for (stat, weight) in weights.iter_mut().enumerate() {
+                *weight = le_u32(row, 4 + 4 * stat).ok()?;
+            }
+            Some(weights)
+        })
+    }
+
+    /// The mastery each rank-up of a workshop type needs, F through A, from
+    /// `ClubSetWorkShopRankUpExp.iff`.
+    #[must_use]
+    pub fn club_workshop_rank_exp(&self, workshop_type: u32) -> Option<[u32; 6]> {
+        self.positional_rows(
+            CatalogKind::ClubWorkshopRankExp,
+            CLIENT_CLUB_WORKSHOP_RANK_EXP_RECORD_BYTES,
+        )
+        .find(|row| le_u32(row, 0).ok() == Some(workshop_type))
+        .and_then(|row| {
+            let mut ranks = [0; 6];
+            for (rank, value) in ranks.iter_mut().enumerate() {
+                *value = le_u32(row, 4 + 4 * rank).ok()?;
+            }
+            Some(ranks)
+        })
+    }
+
     /// Reads one quest definition from `QuestItem.iff`, in whichever layout the loaded table has.
     #[must_use]
     pub fn quest(&self, type_id: ItemTypeId) -> Option<QuestDefinition> {
@@ -1542,7 +1624,10 @@ fn client_definition(
         | CatalogKind::QuestStuff
         | CatalogKind::Achievement
         | CatalogKind::CaddieMagicBox
-        | CatalogKind::CaddieMagicBoxRandom => return Ok(None),
+        | CatalogKind::CaddieMagicBoxRandom
+        | CatalogKind::ClubWorkshopLevelLimit
+        | CatalogKind::ClubWorkshopLevelProb
+        | CatalogKind::ClubWorkshopRankExp => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1645,7 +1730,14 @@ impl CatalogKind {
     /// whose rows carry no type id. Such rows are never items.
     #[must_use]
     pub const fn is_positional(self) -> bool {
-        matches!(self, Self::CaddieMagicBox | Self::CaddieMagicBoxRandom)
+        matches!(
+            self,
+            Self::CaddieMagicBox
+                | Self::CaddieMagicBoxRandom
+                | Self::ClubWorkshopLevelLimit
+                | Self::ClubWorkshopLevelProb
+                | Self::ClubWorkshopRankExp
+        )
     }
 
     /// The client table this family is authored from, when the family is authorable at all.
@@ -1669,7 +1761,10 @@ impl CatalogKind {
             | Self::QuestStuff
             | Self::Achievement
             | Self::CaddieMagicBox
-            | Self::CaddieMagicBoxRandom => None,
+            | Self::CaddieMagicBoxRandom
+            | Self::ClubWorkshopLevelLimit
+            | Self::ClubWorkshopLevelProb
+            | Self::ClubWorkshopRankExp => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -1720,7 +1815,11 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         // Measured from the PAK table: 114 rows tagged 0x4c and 86 tagged 0x4d.
         CatalogKind::Achievement => &[0x4c, 0x4d],
         // Not type-id keyed; `parse_client_iff` reads them as plain rows.
-        CatalogKind::CaddieMagicBox | CatalogKind::CaddieMagicBoxRandom => &[],
+        CatalogKind::CaddieMagicBox
+        | CatalogKind::CaddieMagicBoxRandom
+        | CatalogKind::ClubWorkshopLevelLimit
+        | CatalogKind::ClubWorkshopLevelProb
+        | CatalogKind::ClubWorkshopRankExp => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -1768,12 +1867,10 @@ pub fn parse_client_iff_bytes(
     }
     let tags = client_family_tags(entry.kind);
     let mut records = BTreeMap::new();
-    if matches!(
-        entry.kind,
-        CatalogKind::CaddieMagicBox | CatalogKind::CaddieMagicBoxRandom
-    ) {
-        // These rows have no type id: a recipe begins with its sequence number and a draw
-        // with its box id, which repeats. Each row is kept whole under its table position.
+    if entry.kind.is_positional() {
+        // These rows have no type id: a recipe begins with its sequence number, a draw with
+        // its box id, a workshop row with its workshop type, all of which repeat. Each row is
+        // kept whole under its table position.
         for (index, record) in bytes[IFF_HEADER_BYTES..]
             .chunks_exact(entry.record_size)
             .enumerate()
@@ -1872,7 +1969,10 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::QuestStuff
         | CatalogKind::Achievement
         | CatalogKind::CaddieMagicBox
-        | CatalogKind::CaddieMagicBoxRandom => return Err(CatalogError::Manifest),
+        | CatalogKind::CaddieMagicBoxRandom
+        | CatalogKind::ClubWorkshopLevelLimit
+        | CatalogKind::ClubWorkshopLevelProb
+        | CatalogKind::ClubWorkshopRankExp => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -1940,7 +2040,10 @@ fn parse_v2_definition(
         | CatalogKind::QuestStuff
         | CatalogKind::Achievement
         | CatalogKind::CaddieMagicBox
-        | CatalogKind::CaddieMagicBoxRandom => return Err(CatalogError::Manifest),
+        | CatalogKind::CaddieMagicBoxRandom
+        | CatalogKind::ClubWorkshopLevelLimit
+        | CatalogKind::ClubWorkshopLevelProb
+        | CatalogKind::ClubWorkshopRankExp => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -2157,6 +2260,9 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::Achievement => 18,
         CatalogKind::CaddieMagicBox => 19,
         CatalogKind::CaddieMagicBoxRandom => 20,
+        CatalogKind::ClubWorkshopLevelLimit => 21,
+        CatalogKind::ClubWorkshopLevelProb => 22,
+        CatalogKind::ClubWorkshopRankExp => 23,
     }
 }
 

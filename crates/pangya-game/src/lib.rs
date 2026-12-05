@@ -172,7 +172,15 @@ use pangya_protocol::{
     RetailQuestObjective, RetailQuestStatus, RetailQuestSubmit, RetailStatusChange,
     RetailStatusUpdate,
 };
-use pangya_protocol::{RetailClubSetState, RetailClubStatRequest, RetailClubStatResult};
+use pangya_protocol::{
+    RetailClubSetState, RetailClubStatRequest, RetailClubStatResult, RetailWorkshopLevelUp,
+};
+
+/// Client `0x0165`: keep the drawn workshop point (empty body, `channel.cpp:10249`).
+const RETAIL_WORKSHOP_LEVEL_CONFIRM: u16 = 0x0165;
+/// Client `0x0166`: give the drawn workshop point back for a recovery point (empty body,
+/// `channel.cpp:10346`).
+const RETAIL_WORKSHOP_LEVEL_CANCEL: u16 = 0x0166;
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -2005,6 +2013,9 @@ where
         let mut character_stat_replays = RetailWireReplayWindow::new();
         let club_stat_scope = uuid::Uuid::new_v4();
         let mut club_stat_replays = RetailWireReplayWindow::new();
+        let workshop_scope = uuid::Uuid::new_v4();
+        let mut workshop_replays = RetailWireReplayWindow::new();
+        let mut workshop_pending = None;
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
         let mut retail_stroke_sequence = RetailStrokeSequence::default();
@@ -2855,6 +2866,59 @@ where
                                         &frame.payload,
                                         club_stat_scope,
                                         sequence,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode
+                                    == <RetailWorkshopLevelUp as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence =
+                                    workshop_replays.sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_workshop_level_up(
+                                        &mut framed,
+                                        established.account_id,
+                                        &frame.payload,
+                                        workshop_scope,
+                                        sequence,
+                                        &mut workshop_pending,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
+                                    RETAIL_WORKSHOP_LEVEL_CONFIRM | RETAIL_WORKSHOP_LEVEL_CANCEL
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                if let Err(error) = self
+                                    .handle_retail_workshop_settle(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode == RETAIL_WORKSHOP_LEVEL_CONFIRM,
+                                        &mut workshop_pending,
                                     )
                                     .await
                                 {

@@ -5329,6 +5329,70 @@ pub enum ClubStatOutcome {
     Refused,
 }
 
+/// One workshop level-up (client `0x0164`): an item or card row pays for one workshop point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubWorkshopLevelUp {
+    /// Owner.
+    pub account_id: AccountId,
+    /// Exactly-once key; a later confirm or cancel names it.
+    pub operation_id: EconomyOperationId,
+    /// The club set's inventory row.
+    pub club_id: InventoryItemId,
+    /// Catalog id of the item or card spent.
+    pub consumed_type_id: u32,
+    /// Units spent.
+    pub quantity: u16,
+    /// The stat the draw picked.
+    pub stat: CharacterStat,
+    /// The workshop points the draw saw; anything else is refused.
+    pub expected_stats: [i16; CHARACTER_STAT_COUNT],
+}
+
+/// Result of a workshop level-up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubWorkshopLevelUpOutcome {
+    /// Applied, or the stored result of the same operation.
+    Drawn {
+        /// The spent row.
+        consumed: InventoryQuantityChange,
+        /// Workshop state afterwards.
+        workshop: ClubSetWorkshop,
+    },
+    /// Not the player's club set, the points moved, or the item is missing or short.
+    Refused,
+}
+
+/// How a drawn workshop level-up ends (clients `0x0165` and `0x0166`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubWorkshopSettle {
+    /// Owner.
+    pub account_id: AccountId,
+    /// The level-up's operation id.
+    pub level_up: EconomyOperationId,
+    /// `true` keeps the point; `false` gives it back for one recovery point.
+    pub keep: bool,
+    /// Recovery points the club set may spend (`ClubSet.iff` `work_shop.total_recovery`).
+    pub recovery_limit: u32,
+}
+
+/// Result of settling a workshop level-up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubWorkshopSettleOutcome {
+    /// Settled now, or already settled the same way.
+    Settled {
+        /// The club set's inventory row.
+        club_id: InventoryItemId,
+        /// The stat the level-up drew.
+        stat: CharacterStat,
+        /// Workshop state afterwards.
+        workshop: ClubSetWorkshop,
+        /// `false` when this repeats an earlier settle.
+        first: bool,
+    },
+    /// Unknown level-up, settled the other way, or no recovery point left.
+    Refused,
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -5438,6 +5502,23 @@ pub trait PlayerRepository: Send + Sync {
         _change: ClubStatChange,
     ) -> RepositoryFuture<'_, Result<ClubStatOutcome, RepositoryError>> {
         Box::pin(std::future::ready(Ok(ClubStatOutcome::Refused)))
+    }
+
+    /// Spends an item or card on one workshop point exactly once (SuperSS-Dev
+    /// `channel::requestClubSetWorkShopUpLevel`, `Game Server/GAME/channel.cpp:10043-10247`).
+    fn level_up_club_workshop(
+        &self,
+        _level_up: ClubWorkshopLevelUp,
+    ) -> RepositoryFuture<'_, Result<ClubWorkshopLevelUpOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ClubWorkshopLevelUpOutcome::Refused)))
+    }
+
+    /// Keeps or undoes a drawn workshop point (SuperSS-Dev `channel.cpp:10249-10443`).
+    fn settle_club_workshop(
+        &self,
+        _settle: ClubWorkshopSettle,
+    ) -> RepositoryFuture<'_, Result<ClubWorkshopSettleOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ClubWorkshopSettleOutcome::Refused)))
     }
 
     /// Records one encounter, retaining at most [`MAX_RECENT_PLAYERS`] newest distinct accounts.

@@ -6939,3 +6939,151 @@ async fn club_set_stat_changes_are_exactly_once_and_priced_from_their_level(pool
         .expect("the bought set");
     assert_eq!(set.stats, [0, 0, 0, 0, 0]);
 }
+
+/// Issue #18: a workshop level-up spends its item and adds one point exactly once; a confirm
+/// keeps it, a cancel gives it back for a recovery point while any are left, and neither can
+/// follow the other.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn club_workshop_level_ups_spend_once_and_settle_one_way(pool: PgPool) {
+    use pangya_domain::{
+        CharacterStat, ClubWorkshopLevelUp, ClubWorkshopLevelUpOutcome, ClubWorkshopSettle,
+        ClubWorkshopSettleOutcome,
+    };
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("Workshop", Some("Workshop")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let club: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 268435457, 'club.workshop', 1, 'club_set') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("club");
+    let stone: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207633, 'stone.workshop', 2, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("stone");
+    let club_id = InventoryItemId::new(club).expect("id");
+    let level_up = |stat: CharacterStat, expected_stats: [i16; 5]| ClubWorkshopLevelUp {
+        account_id,
+        operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
+        club_id,
+        consumed_type_id: 436_207_633,
+        quantity: 1,
+        stat,
+        expected_stats,
+    };
+    let first = level_up(CharacterStat::Control, [0; 5]);
+    let drawn = repository
+        .level_up_club_workshop(first)
+        .await
+        .expect("level up");
+    let ClubWorkshopLevelUpOutcome::Drawn { consumed, workshop } = drawn else {
+        panic!("refused: {drawn:?}");
+    };
+    assert_eq!((consumed.before, consumed.after), (2, 1));
+    assert_eq!(workshop.stats, [0, 1, 0, 0, 0]);
+    assert_eq!(
+        repository
+            .level_up_club_workshop(first)
+            .await
+            .expect("replay"),
+        drawn
+    );
+    assert_eq!(
+        repository
+            .level_up_club_workshop(level_up(CharacterStat::Power, [0; 5]))
+            .await
+            .expect("stale"),
+        ClubWorkshopLevelUpOutcome::Refused,
+        "drawn against points the set no longer has"
+    );
+    let settle = |level_up, keep, recovery_limit| ClubWorkshopSettle {
+        account_id,
+        level_up,
+        keep,
+        recovery_limit,
+    };
+    let undone = repository
+        .settle_club_workshop(settle(first.operation_id, false, 1))
+        .await
+        .expect("cancel");
+    let ClubWorkshopSettleOutcome::Settled {
+        stat,
+        workshop,
+        first: true,
+        ..
+    } = undone
+    else {
+        panic!("not undone: {undone:?}");
+    };
+    assert_eq!(stat, CharacterStat::Control);
+    assert_eq!((workshop.stats, workshop.recovery), ([0; 5], 1));
+    assert_eq!(
+        repository
+            .settle_club_workshop(settle(first.operation_id, true, 1))
+            .await
+            .expect("keep after cancel"),
+        ClubWorkshopSettleOutcome::Refused
+    );
+    assert!(matches!(
+        repository
+            .settle_club_workshop(settle(first.operation_id, false, 1))
+            .await
+            .expect("cancel again"),
+        ClubWorkshopSettleOutcome::Settled { first: false, .. }
+    ));
+
+    // The last stone goes with its row; with the one recovery point spent, only a keep is left.
+    let second = level_up(CharacterStat::Spin, [0; 5]);
+    let ClubWorkshopLevelUpOutcome::Drawn { consumed, .. } = repository
+        .level_up_club_workshop(second)
+        .await
+        .expect("second")
+    else {
+        panic!("second refused");
+    };
+    assert_eq!((consumed.inventory_id.get(), consumed.after), (stone, 0));
+    assert_eq!(
+        repository
+            .settle_club_workshop(settle(second.operation_id, false, 1))
+            .await
+            .expect("no recovery left"),
+        ClubWorkshopSettleOutcome::Refused
+    );
+    assert!(matches!(
+        repository
+            .settle_club_workshop(settle(second.operation_id, true, 1))
+            .await
+            .expect("keep"),
+        ClubWorkshopSettleOutcome::Settled { first: true, .. }
+    ));
+    assert_eq!(
+        repository
+            .level_up_club_workshop(level_up(CharacterStat::Spin, [0, 0, 0, 1, 0]))
+            .await
+            .expect("no stone"),
+        ClubWorkshopLevelUpOutcome::Refused
+    );
+    let set = repository
+        .load_club_sets(account_id)
+        .await
+        .expect("load")
+        .into_iter()
+        .find(|set| set.inventory_id == club)
+        .expect("set");
+    assert_eq!(
+        (set.workshop.stats, set.workshop.recovery),
+        ([0, 0, 0, 1, 0], 1)
+    );
+}

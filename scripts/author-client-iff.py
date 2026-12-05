@@ -121,9 +121,14 @@ SERVER_TABLE_KINDS = {
     "Achievement.iff": "achievement",
     # Cadie's Magic Box recipes and their weighted draws (client 0x0158, issue #19). Rows carry
     # no type id; the server keeps them by position. Without them every exchange is refused.
-    # Twenty tables, under the server's 24-file manifest bound.
     "CadieMagicBox.iff": "caddie_magic_box",
     "CadieMagicBoxRandom.iff": "caddie_magic_box_random",
+    # Club workshop tables (client 0x0164-0x016D, issue #18): stat ceilings and weights for a
+    # level-up, mastery thresholds for a rank-up. Rows carry no type id; kept by position.
+    # Twenty-three tables, under the server's 24-file manifest bound.
+    "ClubSetWorkShopLevelUpLimit.iff": "club_workshop_level_limit",
+    "ClubSetWorkShopLevelUpProb.iff": "club_workshop_level_prob",
+    "ClubSetWorkShopRankUpExp.iff": "club_workshop_rank_exp",
 }
 
 
