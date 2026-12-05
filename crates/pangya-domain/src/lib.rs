@@ -596,7 +596,14 @@ pub struct CharacterProgress {
     pub stats: [u8; CHARACTER_STAT_COUNT],
     /// Unlocked character mastery slots.
     pub mastery: u32,
+    /// Card catalog id in each card slot 1–12, zero when empty: character cards in 1–4, caddie
+    /// cards in 5–8, NPC cards in 9–12 (SuperSS-Dev `CharacterInfo::card_character/caddie/NPC`,
+    /// `Projeto IOCP/TYPE/pangya_st.h:390-416`).
+    pub cards: [u32; CHARACTER_CARD_SLOTS],
 }
+
+/// Card slots on one character.
+pub const CHARACTER_CARD_SLOTS: usize = 12;
 
 /// One upgradable character stat, numbered as the wire numbers it.
 ///
@@ -1036,6 +1043,55 @@ pub struct CardPackOpened {
     pub pack: CardStack,
     /// One row per drawn card, in draw order.
     pub cards: Vec<CardStack>,
+}
+
+/// Put a card into, or take one out of, a character's card slot, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardSlotChange {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The owned character.
+    pub character_id: CharacterId,
+    /// Its catalog id, as the client named it; must match.
+    pub character_type_id: ItemTypeId,
+    /// Slot 1–12.
+    pub slot: u8,
+    /// Equip or remove.
+    pub kind: CardSlotChangeKind,
+}
+
+/// What a card slot change does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardSlotChangeKind {
+    /// Move an owned card into an empty slot, optionally using up one tool (the Club Patcher).
+    Equip {
+        /// Card inventory row.
+        card_inventory_id: InventoryItemId,
+        /// Its catalog id; must match.
+        card_type_id: ItemTypeId,
+        /// Consumable catalog id of a tool the slot needs, one of which is used up.
+        tool_type_id: Option<ItemTypeId>,
+    },
+    /// Return the slot's card to the card inventory, using up one remover item.
+    Remove {
+        /// Remover inventory row.
+        tool_inventory_id: InventoryItemId,
+        /// Its catalog id; must match.
+        tool_type_id: ItemTypeId,
+    },
+}
+
+/// Durable result of one card slot change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardSlotChanged {
+    /// The card that moved.
+    pub card_type_id: ItemTypeId,
+    /// The card row: emptied (quantity 0) on equip, the returned row on remove.
+    pub card: CardStack,
+    /// The tool row after one unit was used, when one was.
+    pub tool: Option<CardStack>,
 }
 
 /// Restore one durable club to its catalog maximum.
@@ -4403,6 +4459,17 @@ pub trait EconomyRepository: Send + Sync {
         _operation_id: EconomyOperationId,
     ) -> RepositoryFuture<'_, Result<Option<CharacterStatChangeResult>, EconomyError>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Changes one character card slot, or exactly replays the committed result. Repositories
+    /// without durable inventory refuse it without mutating.
+    fn change_card_slot(
+        &self,
+        _request: CardSlotChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<CardSlotChanged>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
     }
 
     /// Opens one owned card pack, or exactly replays the committed result. Repositories without

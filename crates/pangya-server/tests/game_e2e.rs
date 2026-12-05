@@ -11536,7 +11536,15 @@ fn card_catalog(tag: &str) -> Catalog {
     consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
         .copy_from_slice(&100_u32.to_le_bytes());
     consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
-    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    let patcher = record(0x1a00_018f, 208);
+    let remover = record(0x1a00_00c2, 208);
+    manifest += &stat_client_table(
+        &base,
+        "item.bin",
+        "consumable",
+        208,
+        &[consumable, patcher, remover],
+    );
     let mut cards = vec![
         card(CARD_PACK_ONE, 0, 0),
         card(CARD_GOLD_TICKET, 0, 0),
@@ -11765,6 +11773,253 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
     let card = u32::from_le_bytes(ticket[67..71].try_into().expect("card id"));
     assert!(CARDS_BOOK_ONE.contains(&card) || card == CARD_BOOK_TWO);
 
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Logs a retail client in and returns its bootstrap `0x0070` roster and `0x0137` bodies.
+async fn connect_retail_cards(
+    pool: &PgPool,
+    address: std::net::SocketAddr,
+    account_id: AccountId,
+    username: &str,
+) -> (TcpStream, u8, Vec<u8>, Vec<u8>) {
+    let token = issue_token(pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: username.as_bytes().to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let (mut roster, mut equipped) = (Vec::new(), Vec::new());
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        match opcode {
+            0x0070 => roster = body,
+            0x0137 => equipped = body,
+            _ => {}
+        }
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+    (stream, key, roster, equipped)
+}
+
+/// Issue #5: a card goes into a character slot from the card inventory and comes back out with a
+/// remover; slots 4 and 8 take the Club Patcher; each change answers SuperSS's `0x0216` slot
+/// update and its own result, replays exactly, and shows in the next login's `0x0137` and
+/// character block.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
+    let owner = create_account(&pool, "CardSlots", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    let (character_id, character_type): (i64, i64) = sqlx::query_as(
+        "SELECT id, item_type_id FROM characters WHERE account_id = $1 ORDER BY id LIMIT 1",
+    )
+    .bind(account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("character");
+    let insert = |type_id: u32, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account.get())
+            .bind(i64::from(type_id))
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+            u32::try_from(id).expect("id")
+        }
+    };
+    let first_card = insert(CARDS_BOOK_ONE[1], "e2e.slot.card1", 1, "card").await;
+    let second_card = insert(CARDS_BOOK_ONE[2], "e2e.slot.card2", 1, "card").await;
+    insert(0x1a00_018f, "e2e.slot.patcher", 1, "consumable").await;
+    let remover = insert(0x1a00_00c2, "e2e.slot.remover", 2, "consumable").await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            card_catalog("slots"),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("card slot service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _, equipped) =
+        connect_retail_cards(&pool, address, account, "CardSlots").await;
+    assert_eq!(equipped, vec![0, 0], "nothing equipped yet");
+
+    let character = u32::try_from(character_id).expect("character id");
+    let character_type = u32::try_from(character_type).expect("character type");
+    let request = |item_type: u32, item: u32, slot: u32| {
+        [character_type, character, item_type, item, slot]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let ok = |card: u32| {
+        let mut body = 0_u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&card.to_le_bytes());
+        body
+    };
+
+    // Equip into slot 1: the slot update, then 0x0271 success.
+    let equip = request(CARDS_BOOK_ONE[1], first_card, 1);
+    send_packet(&mut stream, key, 3, 0x018a, &equip).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        u32::from_le_bytes(update[4..8].try_into().expect("count")),
+        2
+    );
+    assert_eq!(update.len(), 8 + 2 * 50);
+    let slot_item = &update[58..108];
+    assert_eq!(slot_item[0], 0xcb);
+    assert_eq!(&slot_item[1..5], &character_type.to_le_bytes());
+    assert_eq!(&slot_item[45..49], &CARDS_BOOK_ONE[1].to_le_bytes());
+    assert_eq!(slot_item[49], 1, "the slot");
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0271, ok(CARDS_BOOK_ONE[1]))
+    );
+    // The same frame again replays; nothing moves twice.
+    send_packet(&mut stream, key, 3, 0x018a, &equip).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0271, ok(CARDS_BOOK_ONE[1]))
+    );
+
+    // Slot 4 needs the Club Patcher, so 0x018A is refused there; 0x018B uses one up.
+    let patch = request(CARDS_BOOK_ONE[2], second_card, 4);
+    send_packet(&mut stream, key, 4, 0x018a, &patch).await;
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, &refused[0..4]),
+        (0x0271, &0x0520_0750_u32.to_le_bytes()[..])
+    );
+    send_packet(&mut stream, key, 5, 0x018b, &patch).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (
+            opcode,
+            u32::from_le_bytes(update[4..8].try_into().expect("count"))
+        ),
+        (0x0216, 3)
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0272, ok(CARDS_BOOK_ONE[2]))
+    );
+
+    // Remove slot 1 with a remover: the card comes back as a new row.
+    send_packet(
+        &mut stream,
+        key,
+        6,
+        0x018c,
+        &request(0x1a00_00c2, remover, 1),
+    )
+    .await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        update[8 + 100 + 45..8 + 100 + 49],
+        [0; 4],
+        "the slot is emptied"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0273, ok(CARDS_BOOK_ONE[1]))
+    );
+    // Removing from the now-empty slot is refused.
+    send_packet(
+        &mut stream,
+        key,
+        7,
+        0x018c,
+        &request(0x1a00_00c2, remover, 1),
+    )
+    .await;
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, &refused[0..4]),
+        (0x0273, &0x0520_0850_u32.to_le_bytes()[..])
+    );
+
+    let slots: Vec<(i16, i64)> = sqlx::query_as(
+        "SELECT slot, card_type_id FROM character_card_slots WHERE character_id = $1 ORDER BY slot",
+    )
+    .bind(character_id)
+    .fetch_all(&pool)
+    .await
+    .expect("slots");
+    assert_eq!(slots, vec![(4, i64::from(CARDS_BOOK_ONE[2]))]);
+    let owned: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT item_type_id, quantity FROM inventory_items WHERE account_id = $1 \
+         AND item_type_id IN ($2, $3, $4, $5) ORDER BY item_type_id",
+    )
+    .bind(account.get())
+    .bind(i64::from(CARDS_BOOK_ONE[1]))
+    .bind(i64::from(CARDS_BOOK_ONE[2]))
+    .bind(0x1a00_018f_i64)
+    .bind(0x1a00_00c2_i64)
+    .fetch_all(&pool)
+    .await
+    .expect("rows");
+    assert_eq!(
+        owned,
+        vec![(0x1a00_00c2, 1), (i64::from(CARDS_BOOK_ONE[1]), 1)],
+        "patcher used up, one remover left, the removed card back, the slotted card gone"
+    );
+    drop(stream);
+
+    // The next login shows the slot in 0x0137 and in the character block.
+    let (stream, _, roster, equipped) =
+        connect_retail_cards(&pool, address, account, "CardSlots").await;
+    assert_eq!(u16::from_le_bytes([equipped[0], equipped[1]]), 1);
+    let entry = &equipped[2..67];
+    assert_eq!(&entry[4..8], &CARDS_BOOK_ONE[2].to_le_bytes());
+    assert_eq!(&entry[8..12], &character_type.to_le_bytes());
+    assert_eq!(&entry[12..16], &character.to_le_bytes());
+    assert_eq!(&entry[24..28], &4_u32.to_le_bytes());
+    assert_eq!(entry[64], 1);
+    let cards_at = 4 + 465;
+    assert_eq!(
+        &roster[cards_at + 12..cards_at + 16],
+        &CARDS_BOOK_ONE[2].to_le_bytes()
+    );
+    assert_eq!(&roster[cards_at..cards_at + 4], &[0; 4]);
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());

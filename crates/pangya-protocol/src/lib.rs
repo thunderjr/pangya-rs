@@ -145,8 +145,10 @@ pub use us852_bootstrap::{
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };
 pub use us852_card::{
-    MAX_RETAIL_CARD_ENTRIES, RetailCard, RetailCardInventory, RetailCardMarker, RetailCardPackOpen,
-    RetailCardPackOpened, RetailEquippedCards,
+    MAX_RETAIL_CARD_ENTRIES, RetailCard, RetailCardInventory, RetailCardItemChange,
+    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
+    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
+    RetailCardSlotUpdate, RetailEquippedCard, RetailEquippedCards,
 };
 pub use us852_character::{
     RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES, RETAIL_MASTERY_CARD_FAILED,

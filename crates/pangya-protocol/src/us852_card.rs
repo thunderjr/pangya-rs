@@ -101,13 +101,35 @@ impl EncodePacket for RetailCardMarker {
     }
 }
 
+/// One card in a character's card slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailEquippedCard {
+    /// Catalog id of the character wearing it.
+    pub character_type_id: u32,
+    /// Inventory id of that character.
+    pub character_id: u32,
+    /// Card catalog id.
+    pub card_type_id: u32,
+    /// Slot 1–12.
+    pub slot: u32,
+    /// Card kind number: 0 character, 1 caddie, 5 NPC.
+    pub kind: u32,
+}
+
 /// Equipped and timed cards, server opcode `0x0137`.
 ///
-/// Only the empty list is sent until card equipping lands: a `u16` count of zero. Each entry
-/// would be SuperSS's 65-byte `CardEquipInfo` (`pangya_game_st.h:1388-1403`, `pacote137` at
-/// `PACKET/packet_func_sv.cpp:5397-5411`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RetailEquippedCards;
+/// # Provenance
+///
+/// SuperSS `pacote137` (`PACKET/packet_func_sv.cpp:5397-5411`): `u16` count, then one 65-byte
+/// `CardEquipInfo` each (`TYPE/pangya_game_st.h:1388-1403`): id, card type id, the wearing
+/// character's type id and id, effect type and amount, slot, two `SYSTEMTIME`s, kind (`i32`) and
+/// `use_yn`. The id is written as zero, as the official server does (SuperSS comment at
+/// `GAME/channel.cpp:7858`, K4T `Data/PlayerCardEquip.cs:48-81`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailEquippedCards {
+    /// Every card in a character slot.
+    pub cards: Vec<RetailEquippedCard>,
+}
 
 impl EncodePacket for RetailEquippedCards {
     const OPCODE: u16 = 0x0137;
@@ -118,7 +140,223 @@ impl EncodePacket for RetailEquippedCards {
         profile: &CompatibilityProfile,
     ) -> Result<(), PacketEncodeError> {
         check_encode_profile(profile)?;
-        writer.u16_le(0);
+        let count = u16::try_from(self.cards.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "equipped cards",
+            actual: self.cards.len(),
+            maximum: MAX_RETAIL_CARD_ENTRIES,
+        })?;
+        writer.u16_le(count);
+        for card in &self.cards {
+            writer.u32_le(0);
+            writer.u32_le(card.card_type_id);
+            writer.u32_le(card.character_type_id);
+            writer.u32_le(card.character_id);
+            writer.u32_le(0);
+            writer.u32_le(0);
+            writer.u32_le(card.slot);
+            writer.bytes(&[0; 32]);
+            writer.u32_le(card.kind);
+            writer.u8(1);
+        }
+        Ok(())
+    }
+}
+
+/// A card slot request: client `0x018A` (equip), `0x018B` (equip with the Club Patcher) and
+/// `0x018C` (remove) all carry these five `u32`s.
+///
+/// # Provenance
+///
+/// SuperSS reads character type id, character id, card (or remover) type id, its inventory id,
+/// then the slot (`GAME/channel.cpp:7708-7715`, `:7944-7951`, `:8187-8194`); K4T reads the same
+/// 20 bytes (`Functions/CardCoreSystem.cs:62-271`). PacketDoc `client/018a.ksy` has the same
+/// widths with tentative names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardSlotRequest {
+    /// Character catalog id.
+    pub character_type_id: u32,
+    /// Character inventory id.
+    pub character_id: u32,
+    /// Card catalog id, or the remover's for `0x018C`.
+    pub item_type_id: u32,
+    /// Its inventory id.
+    pub item_id: u32,
+    /// Card slot 1–12.
+    pub slot: u32,
+}
+
+impl RetailCardSlotRequest {
+    fn decode_body(reader: &mut PacketReader<'_>) -> Result<Self, PacketDecodeError> {
+        let request = Self {
+            character_type_id: reader.u32_le()?,
+            character_id: reader.u32_le()?,
+            item_type_id: reader.u32_le()?,
+            item_id: reader.u32_le()?,
+            slot: reader.u32_le()?,
+        };
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("card slot request has trailing bytes"));
+        }
+        Ok(request)
+    }
+}
+
+/// Equip a card into a Club Patcher slot, client opcode `0x018B`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardPatcherEquip(pub RetailCardSlotRequest);
+
+impl DecodePacket for RetailCardPatcherEquip {
+    const OPCODE: u16 = 0x018b;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        RetailCardSlotRequest::decode_body(reader).map(Self)
+    }
+}
+
+/// Remove a card from a character slot, client opcode `0x018C`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardRemove(pub RetailCardSlotRequest);
+
+impl DecodePacket for RetailCardRemove {
+    const OPCODE: u16 = 0x018c;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        RetailCardSlotRequest::decode_body(reader).map(Self)
+    }
+}
+
+/// Result of `0x018B`, server opcode `0x0272`: status, then the card catalog id.
+///
+/// SuperSS sends `u32 0, u32 card` on success and the status alone on failure
+/// (`GAME/channel.cpp:8152-8174`); like this server's `0x0271`, the card id is always written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardPatcherEquipResult {
+    /// Zero, or a refusal code.
+    pub status: u32,
+    /// Card catalog id.
+    pub card_type_id: u32,
+}
+
+impl EncodePacket for RetailCardPatcherEquipResult {
+    const OPCODE: u16 = 0x0272;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.status);
+        writer.u32_le(self.card_type_id);
+        Ok(())
+    }
+}
+
+/// Result of `0x018C`, server opcode `0x0273`: status, then the removed card's catalog id
+/// (SuperSS `GAME/channel.cpp:8380-8395`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardRemoveResult {
+    /// Zero, or a refusal code.
+    pub status: u32,
+    /// Card catalog id.
+    pub card_type_id: u32,
+}
+
+impl EncodePacket for RetailCardRemoveResult {
+    const OPCODE: u16 = 0x0273;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.status);
+        writer.u32_le(self.card_type_id);
+        Ok(())
+    }
+}
+
+/// One inventory row a card slot change touched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardItemChange {
+    /// Catalog id.
+    pub item_type_id: u32,
+    /// Inventory id.
+    pub inventory_id: u32,
+    /// Units before.
+    pub quantity_before: u32,
+    /// Units after.
+    pub quantity_after: u32,
+}
+
+/// Status update for a card slot change, server opcode `0x0216`.
+///
+/// # Provenance
+///
+/// SuperSS `requestCharacterCardEquip`/`…Remove` (`GAME/channel.cpp:7871-7907`, `:8334-8377`):
+/// `u32` Unix time, `u32` count, then 50-byte items — `u8` type, `u32` type id, `u32` id, `u32`
+/// time flag, `u32` before, `u32` after, `i32` change, ten `c[5]` bytes and ten zero bytes, `u32`
+/// price, `u8` IFF type. Inventory rows are type 2; the slot itself is a type-`0xCB` item whose
+/// type id and id are the character's, whose price field carries the card catalog id (zero when
+/// removed), and whose IFF-type byte is the slot. K4T writes the same 0xCB item
+/// (`Data/PlayerTransactionData.cs:45-115`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailCardSlotUpdate {
+    /// UTC Unix time.
+    pub unix_time: u32,
+    /// Inventory rows changed, in the order SuperSS lists them.
+    pub items: Vec<RetailCardItemChange>,
+    /// Character catalog id.
+    pub character_type_id: u32,
+    /// Character inventory id.
+    pub character_id: u32,
+    /// Card now in the slot, zero when it was emptied.
+    pub card_type_id: u32,
+    /// Slot 1–12.
+    pub slot: u8,
+}
+
+impl EncodePacket for RetailCardSlotUpdate {
+    const OPCODE: u16 = 0x0216;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.unix_time);
+        writer.u32_le(u32::try_from(self.items.len() + 1).unwrap_or(u32::MAX));
+        for item in &self.items {
+            writer.u8(0x02);
+            writer.u32_le(item.item_type_id);
+            writer.u32_le(item.inventory_id);
+            writer.u32_le(0);
+            writer.u32_le(item.quantity_before);
+            writer.u32_le(item.quantity_after);
+            let change = i64::from(item.quantity_after) - i64::from(item.quantity_before);
+            writer.u32_le(i32::try_from(change).unwrap_or(0) as u32);
+            writer.bytes(&[0; 25]);
+        }
+        writer.u8(0xcb);
+        writer.u32_le(self.character_type_id);
+        writer.u32_le(self.character_id);
+        writer.bytes(&[0; 36]);
+        writer.u32_le(self.card_type_id);
+        writer.u8(self.slot);
         Ok(())
     }
 }

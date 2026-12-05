@@ -686,6 +686,7 @@ mod tests {
                 part_uids: [0; CHARACTER_PARTS],
                 stats: [0; CHARACTER_STATS],
                 mastery: 0,
+                cards: [0; crate::CHARACTER_CARDS],
             },
             caddie: RetailCaddie::default(),
             club_set_iff_id: 0x1000_0000,
@@ -1056,6 +1057,9 @@ pub struct RetailCharacter {
     pub stats: [u8; CHARACTER_STATS],
     /// Accumulated character mastery.
     pub mastery: u32,
+    /// Card catalog id in each card slot 1–12 (block offset 465: character, caddie, then NPC
+    /// cards; SuperSS-Dev `Projeto IOCP/TYPE/pangya_st.h:390-416`).
+    pub cards: [u32; CHARACTER_CARDS],
 }
 
 /// Character blocks per `0x0070` roster chunk.
@@ -1099,8 +1103,8 @@ impl RetailCharacter {
             writer.u8(stat);
         }
         writer.u32_le(self.mastery);
-        for _ in 0..CHARACTER_CARDS {
-            writer.u32_le(0);
+        for card in self.cards {
+            writer.u32_le(card);
         }
         debug_assert_eq!(writer.as_slice().len() - start, CHARACTER_BLOCK_BYTES);
     }
