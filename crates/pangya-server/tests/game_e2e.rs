@@ -13560,3 +13560,148 @@ async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #18 over the encrypted wire: a club set stat upgrade (`0x004B`) costs its
+/// `Enchant.iff` price up to the `ClubSet.iff` ceiling, a downgrade below zero is refused, both
+/// answer `0x00A5`, and a relog shows the bought level in the club's inventory entry.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_club_set_stats_upgrade_to_the_catalog_ceiling(pool: PgPool) {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-club-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    // Air Knight at the PAK's 236-byte width: power 6 with a ceiling of 7.
+    let mut club = record(0x1000_0000, pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES);
+    let at = pangya_data::CLIENT_PAK_CLUB_SET_STATS_OFFSET;
+    for (index, value) in [6_u16, 6, 4, 3, 3, 7, 9, 4, 3, 3].into_iter().enumerate() {
+        club[at + 2 * index..at + 2 * index + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[club],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut consumable = record(0x1a00_0001, 208);
+    consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&100_u32.to_le_bytes());
+    consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    let enchant = |type_id: u32, pang: u64| {
+        let mut row = record(type_id, 16);
+        row[8..16].copy_from_slice(&pang.to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "enchant.bin",
+        "enchant",
+        16,
+        &[enchant(0x3400_0000, 2_100), enchant(0x3400_0001, 2_300)],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("club catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RClubSmith", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    sqlx::query("UPDATE profiles SET pang = 5000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let club_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM inventory_items WHERE account_id = $1 AND item_type_id = 268435456",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("club row");
+    let wire_id = u32::try_from(club_id).expect("club id");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("club service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RClubSmith").await;
+    let request = |option: u8, stat: u8| {
+        let mut body = vec![option, stat];
+        body.extend_from_slice(&wire_id.to_le_bytes());
+        body
+    };
+
+    // Power 6 → 7 for 2,100 pang: the result, then the new balance.
+    send_packet(&mut stream, key, 3, 0x004b, &request(1, 0)).await;
+    let mut expected = vec![1, 1, 0];
+    expected.extend_from_slice(&wire_id.to_le_bytes());
+    expected.extend_from_slice(&2_100_u64.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00a5, expected));
+    let (opcode, balance) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0095);
+    assert!(
+        balance
+            .windows(8)
+            .any(|window| window == 2_900_u64.to_le_bytes()),
+        "the new balance: {balance:?}"
+    );
+    // Power is at its ceiling of 7; control has nothing to remove.
+    send_packet(&mut stream, key, 4, 0x004b, &request(1, 0)).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00a5, vec![0]));
+    send_packet(&mut stream, key, 5, 0x004b, &request(3, 1)).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00a5, vec![0]));
+    drop(stream);
+
+    let (_stream, _, frames) = retail_login_frames(&pool, address, account_id, "RClubSmith").await;
+    let inventory = &frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0073)
+        .expect("inventory")
+        .1;
+    let entry = inventory
+        .windows(8)
+        .position(|window| {
+            window[..4] == wire_id.to_le_bytes() && window[4..] == 0x1000_0000_u32.to_le_bytes()
+        })
+        .expect("club entry");
+    assert_eq!(
+        &inventory[entry + 12..entry + 22],
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "one bought power level"
+    );
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

@@ -6856,3 +6856,86 @@ async fn shop_bundles_grant_once_and_skip_owned_uniques(pool: PgPool) {
     .expect("state");
     assert_eq!((pang, characters), (0, 2));
 }
+
+/// Issue #18: a club set stat change applies once from the level it was priced against, a
+/// replay returns the stored result, and a downgrade is free.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn club_set_stat_changes_are_exactly_once_and_priced_from_their_level(pool: PgPool) {
+    use pangya_domain::{CharacterStat, ClubStatChange, ClubStatOutcome};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("ClubSmith", Some("ClubSmith")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    sqlx::query("UPDATE profiles SET pang = 3000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let club: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 268435457, 'club.smith', 1, 'club_set') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("club");
+    let change = |upgrade: bool, expected_level: u8, pang_cost: u64| ClubStatChange {
+        account_id,
+        operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
+        inventory_id: InventoryItemId::new(club).expect("id"),
+        stat: CharacterStat::Spin,
+        upgrade,
+        expected_level,
+        pang_cost,
+    };
+    let first = change(true, 0, 1900);
+    let applied = repository.change_club_stat(first).await.expect("up");
+    assert_eq!(
+        applied,
+        ClubStatOutcome::Changed {
+            level_after: 1,
+            pang_cost: 1900,
+            pang_balance: 1100
+        }
+    );
+    assert_eq!(
+        repository.change_club_stat(first).await.expect("replay"),
+        applied
+    );
+    assert_eq!(
+        repository
+            .change_club_stat(change(true, 0, 1900))
+            .await
+            .expect("stale"),
+        ClubStatOutcome::Refused,
+        "priced against a level the set no longer has"
+    );
+    assert_eq!(
+        repository
+            .change_club_stat(change(true, 1, 2000))
+            .await
+            .expect("short"),
+        ClubStatOutcome::Refused,
+        "not enough pang"
+    );
+    assert_eq!(
+        repository
+            .change_club_stat(change(false, 1, 0))
+            .await
+            .expect("down"),
+        ClubStatOutcome::Changed {
+            level_after: 0,
+            pang_cost: 0,
+            pang_balance: 1100
+        }
+    );
+    let sets = repository.load_club_sets(account_id).await.expect("load");
+    let set = sets
+        .iter()
+        .find(|set| set.inventory_id == club)
+        .expect("the bought set");
+    assert_eq!(set.stats, [0, 0, 0, 0, 0]);
+}

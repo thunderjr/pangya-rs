@@ -8,6 +8,7 @@
 mod achievements;
 mod caddies;
 mod cards;
+mod club_sets;
 pub mod lobby;
 mod mail;
 pub mod match_state;
@@ -178,6 +179,7 @@ use pangya_protocol::{
     RetailQuestObjective, RetailQuestStatus, RetailQuestSubmit, RetailStatusChange,
     RetailStatusUpdate,
 };
+use pangya_protocol::{RetailClubSetState, RetailClubStatRequest, RetailClubStatResult};
 use rand::{RngCore as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -2008,6 +2010,8 @@ where
         // they follow the purchase scheme: one transport scope and a bounded replay window.
         let character_stat_scope = uuid::Uuid::new_v4();
         let mut character_stat_replays = RetailWireReplayWindow::new();
+        let club_stat_scope = uuid::Uuid::new_v4();
+        let mut club_stat_replays = RetailWireReplayWindow::new();
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
         let mut retail_stroke_sequence = RetailStrokeSequence::default();
@@ -2846,6 +2850,33 @@ where
                                     .map_err(|_| GameRuntimeError::Snapshot)?;
                                 if let Some(established) = identity.as_mut() {
                                     established.card = member_card(&fresh);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode
+                                    == <RetailClubStatRequest as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence =
+                                    club_stat_replays.sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_club_stat(
+                                        &mut framed,
+                                        established.account_id,
+                                        &frame.payload,
+                                        club_stat_scope,
+                                        sequence,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode == RetailPurchaseRequest::OPCODE
@@ -11871,6 +11902,16 @@ where
             .await?;
         self.send(framed, &equipment).await?;
 
+        // Club sets carry their bought stats and workshop state in the entry (issue #18). A
+        // storage failure shows them unupgraded rather than failing the login.
+        let club_sets = self
+            .repository
+            .load_club_sets(snapshot.account.id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(?error, "club set progression could not be loaded");
+                Vec::new()
+            });
         let mut inventory = Vec::with_capacity(snapshot.inventory.len());
         for item in &snapshot.inventory {
             let class = match self
@@ -11900,11 +11941,23 @@ where
                 Some(ItemKind::Character) | None => return Err(GameRuntimeError::Catalog),
             };
             let mut writer = PacketWriter::default();
+            let club = (self
+                .catalog
+                .item_definition(item.item_type_id)
+                .map(|definition| definition.kind)
+                == Some(ItemKind::ClubSet))
+            .then(|| {
+                club_sets
+                    .iter()
+                    .find(|progress| progress.inventory_id == item.id.get())
+                    .map_or_else(RetailClubSetState::default, club_set_state)
+            });
             RetailInventoryItem {
                 item_id: narrow(item.id.get())?,
                 item_type_id: item.item_type_id.get(),
                 quantity: item.quantity,
                 class,
+                club,
             }
             .encode_body(&mut writer);
             inventory.push(writer.into_inner());
@@ -12900,6 +12953,19 @@ fn inventory_removal_operation_id(
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// A club set's progression as the inventory entry carries it.
+fn club_set_state(progress: &pangya_domain::ClubSetProgress) -> RetailClubSetState {
+    RetailClubSetState {
+        stats: progress.stats.map(u16::from),
+        workshop_flag: progress.workshop.flag,
+        workshop_stats: progress.workshop.stats,
+        mastery: progress.workshop.mastery,
+        recovery: progress.workshop.recovery,
+        level: progress.workshop.level,
+        rank: progress.workshop.rank,
+    }
 }
 
 /// Narrows a durable quest or counter id to the client's four-byte id field.
