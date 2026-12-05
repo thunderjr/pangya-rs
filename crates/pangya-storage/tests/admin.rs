@@ -689,6 +689,11 @@ async fn the_shop_overlay_round_trips_and_bumps_its_revision(pool: PgPool) {
                 item_type_id: ItemTypeId::new(0x1000_0061),
                 enabled: Some(true),
                 pang: Some(777),
+                currency: None,
+                is_new: None,
+                is_hot: None,
+                listed: None,
+                sale_window: None,
             },
             Some("enabled for testing".to_owned()),
         )
@@ -712,6 +717,11 @@ async fn the_shop_overlay_round_trips_and_bumps_its_revision(pool: PgPool) {
                 item_type_id: ItemTypeId::new(0x1000_0061),
                 enabled: Some(false),
                 pang: None,
+                currency: None,
+                is_new: None,
+                is_hot: None,
+                listed: None,
+                sale_window: None,
             },
             None,
         )
@@ -734,6 +744,11 @@ async fn the_shop_overlay_round_trips_and_bumps_its_revision(pool: PgPool) {
                     item_type_id: ItemTypeId::new(0x1000_0062),
                     enabled: None,
                     pang: None,
+                    currency: None,
+                    is_new: None,
+                    is_hot: None,
+                    listed: None,
+                    sale_window: None,
                 },
                 None,
             )
@@ -1111,5 +1126,91 @@ async fn equipment_writes_are_version_checked_and_bump_the_counter(pool: PgPool)
     assert_eq!(
         repository.delete_item(account_id, ball.id).await,
         Err(AdminMutationError::Equipped)
+    );
+}
+
+/// Shop platform: currency, banners, listing and a sale window round-trip, the window decides
+/// whether the server sells, a Cookie row is not a Pang offer, and a backwards window is refused
+/// by the schema.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_shop_overlay_carries_currency_banners_listing_and_a_window(pool: PgPool) {
+    use pangya_domain::{ItemSale, ItemTypeId, ShopCurrency, ShopOverride};
+    use std::time::{Duration, SystemTime};
+
+    let repository = PgRepository::new(pool);
+    let actor = admin(&repository, "shopfields").await;
+    // Whole seconds, so the round trip through TIMESTAMPTZ compares exactly.
+    let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let end = start + Duration::from_secs(86_400);
+    let entry = ShopOverride {
+        item_type_id: ItemTypeId::new(0x1000_0061),
+        enabled: Some(true),
+        pang: Some(300),
+        currency: Some(ShopCurrency::Cookie),
+        is_new: Some(true),
+        is_hot: Some(false),
+        listed: Some(true),
+        sale_window: Some((start, end)),
+    };
+    repository
+        .set_shop_override(actor, entry, None)
+        .await
+        .expect("set");
+    let overlay = repository.load_shop_overlay().await.expect("loaded");
+    assert_eq!(overlay.get(ItemTypeId::new(0x1000_0061)), Some(&entry));
+    let row = definition(0x1000_0061, ItemSale::Pang(6000));
+    assert_eq!(
+        overlay
+            .resolve_at(row, start + Duration::from_secs(60))
+            .map(|resolved| resolved.sale),
+        Some(ItemSale::Cookie(300)),
+        "inside the window the row sells, in Cookies"
+    );
+    assert_eq!(overlay.resolve_at(row, end), None, "the end is exclusive");
+    assert_eq!(
+        overlay.resolve_at(row, start - Duration::from_secs(1)),
+        None
+    );
+    let authored = overlay.authored_offer(row).expect("an offer");
+    assert_eq!(
+        (
+            authored.price,
+            authored.currency,
+            authored.listed,
+            authored.is_new
+        ),
+        (300, ShopCurrency::Cookie, true, Some(true))
+    );
+
+    // A banner alone is a meaningful override; a backwards window is not storable.
+    repository
+        .set_shop_override(
+            actor,
+            ShopOverride {
+                item_type_id: ItemTypeId::new(0x1000_0062),
+                enabled: None,
+                pang: None,
+                currency: None,
+                is_new: None,
+                is_hot: Some(true),
+                listed: None,
+                sale_window: None,
+            },
+            None,
+        )
+        .await
+        .expect("banner only");
+    assert!(
+        repository
+            .set_shop_override(
+                actor,
+                ShopOverride {
+                    sale_window: Some((end, start)),
+                    ..entry
+                },
+                None,
+            )
+            .await
+            .is_err()
     );
 }

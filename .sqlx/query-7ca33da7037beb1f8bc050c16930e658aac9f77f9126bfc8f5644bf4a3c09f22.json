@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, stat_control, stat_accuracy, stat_spin, stat_curve FROM characters WHERE account_id = $1 ORDER BY id LIMIT $2",
+  "query": "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, stat_control, stat_accuracy, stat_spin, stat_curve, hair_color FROM characters WHERE account_id = $1 ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -52,11 +52,15 @@
         "ordinal": 9,
         "name": "stat_curve",
         "type_info": "Int2"
+      },
+      {
+        "ordinal": 10,
+        "name": "hair_color",
+        "type_info": "Int2"
       }
     ],
     "parameters": {
       "Left": [
-        "Int8",
         "Int8"
       ]
     },
@@ -70,8 +74,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "ceb9f6b00126f2689a0c4968734bc4d84f39d586f63af367135f5a8972213c28"
+  "hash": "7ca33da7037beb1f8bc050c16930e658aac9f77f9126bfc8f5644bf4a3c09f22"
 }

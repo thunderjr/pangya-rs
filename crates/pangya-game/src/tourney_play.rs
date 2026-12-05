@@ -1,0 +1,282 @@
+//! The connection side of tournament rooms (issue #24): starting the tournament, beginning this
+//! player's own card, and putting the room's tournament events on the wire.
+//!
+//! A tournament card is played exactly like a practice card (`handle_retail_match_command`'s
+//! solo arms); this module adds what only a tournament has. See [`crate::tourney`].
+
+use super::*;
+use crate::tourney::{TourneyCommand, TourneyEvent, TourneyReply, TourneySetup};
+use pangya_protocol::{
+    RETAIL_TOURNEY_MEDALS, RETAIL_TOURNEY_NO_TEAM, RetailPlayerQuitGame, RetailShotEndAnnounce,
+    RetailShotEndLocation, RetailTourneyFinishNotice, RetailTourneyOutcome, RetailTourneyPlacard,
+    RetailTourneyPlayerState, RetailTourneyWinnings,
+};
+
+/// This connection's card in a running tournament, from the start until the results.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TourneyCard {
+    /// The settled card, kept until the results: the Pang balance after it and its
+    /// achievement inputs.
+    pub(crate) settled: Option<(u64, PendingAchievements)>,
+}
+
+impl<R> GameService<R>
+where
+    R: HandoverRepository + PlayerRepository + MatchRepository + EconomyRepository + 'static,
+{
+    /// The master's `0x000e` in a tournament room: every member begins its own card.
+    ///
+    /// SuperSS starts a `Tourney` for the whole room at once (`GAME/room.cpp:3728`) and lets
+    /// each player load and play on its own (`GAME/tourney_base.cpp:242-276`). Here the room
+    /// hands every member the shared course and seed, and each member's connection begins its
+    /// own durable card from them ([`Self::begin_tourney_card`]).
+    pub(crate) async fn start_retail_tourney(
+        &self,
+        identity: &RoomIdentity,
+        profile: pangya_domain::RoomProfile,
+    ) -> Result<GameState, GameRuntimeError> {
+        if self.config.solo_practice.is_none() {
+            return Ok(GameState::InRoom);
+        }
+        let course = self.retail_match_plan(profile)?;
+        let mut seed_bytes = [0_u8; 32];
+        OsRng.fill_bytes(&mut seed_bytes);
+        let setup = TourneySetup {
+            course,
+            seed: MatchSeed::new(seed_bytes),
+        };
+        match self
+            .lobby
+            .route(
+                identity.connection_id,
+                LobbyRoomCommand::Tourney(TourneyCommand::Start(setup)),
+            )
+            .await
+        {
+            Ok(LobbyRouteResult::Tourney(TourneyReply::Started)) => {}
+            other => tracing::debug!(?other, "retail tournament start refused"),
+        }
+        Ok(GameState::InRoom)
+    }
+
+    /// Begins this connection's own card of a tournament the master started.
+    pub(crate) async fn begin_tourney_card(
+        &self,
+        identity: &RoomIdentity,
+        setup: TourneySetup,
+        match_context: &mut ConnectionMatchContext,
+        shutdown: &CancellationToken,
+        idle_deadline: Instant,
+    ) -> Result<RoomEventEffect, GameRuntimeError> {
+        let solo = self
+            .config
+            .solo_practice
+            .ok_or(GameRuntimeError::InvalidConfig)?;
+        let (weather, wind) =
+            deterministic_conditions(setup.seed).map_err(|_| GameRuntimeError::InvalidConfig)?;
+        let begin = BeginSoloMatch::new(
+            MatchId::new(uuid::Uuid::new_v4()),
+            MatchResultKey::new(uuid::Uuid::new_v4()),
+            identity.account_id,
+            setup.course,
+            solo.catalog_fingerprint,
+            setup.seed,
+            weather,
+            wind,
+        );
+        let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
+            .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        let begin = match self
+            .lobby
+            .route_solo(identity.connection_id, LobbySoloCommand::PrepareStart(plan))
+            .await
+        {
+            Ok(LobbySoloRouteResult::Begin(begin)) => begin,
+            other => {
+                tracing::debug!(?other, "retail tournament card refused");
+                return Ok(RoomEventEffect::Remain);
+            }
+        };
+        match_context.tourney = Some(TourneyCard::default());
+        // The room answers the confirmed begin with `SoloStarted`, which introduces the course
+        // exactly as it does for a practice card.
+        self.persist_and_confirm_begin(identity.connection_id, begin, shutdown, idle_deadline)
+            .await?;
+        Ok(RoomEventEffect::Remain)
+    }
+
+    /// Relays this player's shot sync to the rest of the tournament.
+    pub(crate) async fn relay_tourney_shot_sync(
+        &self,
+        connection_id: PlayerConnectionId,
+        sync: RetailPracticeShotSync,
+    ) {
+        if let Err(error) = self
+            .lobby
+            .route(
+                connection_id,
+                LobbyRoomCommand::Tourney(TourneyCommand::ShotSync(sync)),
+            )
+            .await
+        {
+            tracing::debug!(?error, "tournament shot sync not relayed");
+        }
+    }
+
+    /// Client `0x012f`: where this player's shot came to rest. In a tournament it is told to the
+    /// whole game as `0x01f7` (SuperSS `TourneyBase::requestShotEndData`,
+    /// `GAME/tourney_base.cpp:478-509`); anywhere else it is accepted without a reply.
+    pub(crate) async fn handle_retail_shot_end_location(
+        &self,
+        connection_id: PlayerConnectionId,
+        match_context: &ConnectionMatchContext,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        if match_context.tourney.is_none() {
+            return Ok(());
+        }
+        let location = decode_packet_payload::<RetailShotEndLocation>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .map_err(|_| GameRuntimeError::Protocol)?;
+        let announce = RetailShotEndAnnounce {
+            connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+            hole: match_context.solo_hole,
+            data: location.data,
+        };
+        if let Err(error) = self
+            .lobby
+            .route(
+                connection_id,
+                LobbyRoomCommand::Tourney(TourneyCommand::ShotEnd(announce)),
+            )
+            .await
+        {
+            tracing::debug!(?error, "tournament shot end not relayed");
+        }
+        Ok(())
+    }
+
+    /// Puts one tournament event on the wire.
+    pub(crate) async fn send_tourney_event(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        connection_id: PlayerConnectionId,
+        match_context: &mut ConnectionMatchContext,
+        event: TourneyEvent,
+    ) -> Result<RoomEventEffect, GameRuntimeError> {
+        match event {
+            // Consumed by the connection loop, which owns the persistence deadlines.
+            TourneyEvent::Started(_) => {}
+            TourneyEvent::ShotSync(sync) => self.send(framed, &sync).await?,
+            TourneyEvent::ShotEnd(announce) => self.send(framed, &announce).await?,
+            TourneyEvent::Progress(progress) => self.send(framed, &progress).await?,
+            TourneyEvent::Finished {
+                connection_id,
+                nickname,
+                score,
+                pang,
+            } => {
+                self.send(
+                    framed,
+                    &RetailTourneyFinishNotice {
+                        nickname: nickname.into_bytes(),
+                        score,
+                        pang,
+                        assist: false,
+                    },
+                )
+                .await?;
+                self.send(
+                    framed,
+                    &RetailTourneyPlayerState {
+                        connection_id,
+                        outcome: RetailTourneyOutcome::Finished,
+                    },
+                )
+                .await?;
+            }
+            TourneyEvent::Quit { connection_id, .. } => {
+                // SuperSS `Tourney::deletePlayer`: `0x0061`, then `0x006c` 3
+                // (`GAME/tourney.cpp:140-152`).
+                self.send(framed, &RetailPlayerQuitGame { connection_id })
+                    .await?;
+                self.send(
+                    framed,
+                    &RetailTourneyPlayerState {
+                        connection_id,
+                        outcome: RetailTourneyOutcome::Quit,
+                    },
+                )
+                .await?;
+            }
+            TourneyEvent::Results(standings) => {
+                return self
+                    .send_tourney_results(framed, match_context, connection_id, &standings)
+                    .await;
+            }
+        }
+        Ok(RoomEventEffect::Remain)
+    }
+
+    /// Closes this player's tournament once nobody is still playing.
+    ///
+    /// SuperSS sends each finisher its item winnings (`0x00ce`) and its placard (`0x0079`)
+    /// (`GAME/tourney.cpp:1171-1200`), and the client builds the results screen from those and
+    /// the `0x006d` history; the versus standings (`0x0066`) are not part of a tournament
+    /// (`docs/protocol/US852_TOURNAMENT_MODE.md` §3.5). The Pang balance follows as SuperSS's
+    /// `0x00c8` (`GAME/tourney.cpp:1284-1359`). Trophies, medals and treasure points are not
+    /// awarded yet, so their fields are empty.
+    async fn send_tourney_results(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+        own: PlayerConnectionId,
+        standings: &[crate::tourney::TourneyStanding],
+    ) -> Result<RoomEventEffect, GameRuntimeError> {
+        let Some((pang_balance, pending)) =
+            match_context.tourney.take().and_then(|card| card.settled)
+        else {
+            return Ok(RoomEventEffect::EnterRoom);
+        };
+        let own = u32::try_from(own.get()).unwrap_or(0);
+        let experience = standings
+            .iter()
+            .find(|line| line.connection_id == own)
+            .map_or(0, |line| line.experience);
+        self.send(framed, &RetailTourneyWinnings::default()).await?;
+        self.send(
+            framed,
+            &RetailTourneyPlacard {
+                experience: u32::try_from(experience).unwrap_or(u32::MAX),
+                trophy: 0,
+                trophy_won: 0,
+                winning_team: RETAIL_TOURNEY_NO_TEAM,
+                medals: [(-1, 0); RETAIL_TOURNEY_MEDALS],
+                medal_totals: [0; 6],
+            },
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailPangSpent {
+                remaining: pang_balance,
+                spent: 0,
+            },
+        )
+        .await?;
+        self.settle_match_achievements(
+            framed,
+            pending.account_id,
+            &pending.tally,
+            pending.outcome,
+            None,
+        )
+        .await?;
+        // The client's end-of-game `0x0006` is answered as Practice answers it.
+        match_context.practice_report_due = true;
+        Ok(RoomEventEffect::EnterRoom)
+    }
+}

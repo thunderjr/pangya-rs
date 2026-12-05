@@ -66,6 +66,8 @@ mod locker;
 mod mail_items;
 #[path = "game_e2e/sale_shop.rs"]
 mod sale_shop;
+#[path = "game_e2e/tourney.rs"]
+mod tourney;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short

@@ -49,7 +49,10 @@ impl PgRepository {
         }
         let price = match request.definition.sale {
             ItemSale::Pang(price) if price > 0 => price,
-            ItemSale::NotSold | ItemSale::Pang(_) => return Err(EconomyError::Invalid),
+            // A Cookie row is not a Pang purchase; Cookie payments are not taken.
+            ItemSale::NotSold | ItemSale::Pang(_) | ItemSale::Cookie(_) => {
+                return Err(EconomyError::Invalid);
+            }
         };
         if request.quantity == 0 || matches!(request.definition.kind, ItemKind::Character) {
             return Err(EconomyError::Invalid);
