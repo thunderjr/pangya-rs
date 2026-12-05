@@ -6,7 +6,9 @@
 //! (`Game Server/GAME/channel.cpp:13606-14230`).
 
 use super::*;
-use pangya_domain::{MailAttachment, MailDetail, MailKind, MailSend, MailSummary, RepositoryError};
+use pangya_domain::{
+    MailAttachment, MailDetail, MailEscrow, MailKind, MailSend, MailSummary, RepositoryError,
+};
 use pangya_protocol::{
     RetailItemStatusChange, RetailItemStatusUpdate, RetailMailClaimRequest, RetailMailClaimResult,
     RetailMailDeleteRequest, RetailMailItem, RetailMailRead, RetailMailReadRequest,
@@ -29,6 +31,10 @@ const MAIL_NOT_FOUND: u32 = 1;
 /// Cost of a letter without attachments (SuperSS `channel.cpp:13917-13921`; PacketDoc
 /// `client/0145.ksy:12-14`).
 const LETTER_PANG_COST: u64 = 100;
+/// Pang per attached item (SuperSS `GAME/channel.cpp:13764-13900`).
+const LETTER_ITEM_PANG_COST: u64 = 500;
+/// Most units of a consumable one attachment may carry (SuperSS `channel.cpp:13764-13900`).
+const LETTER_MAX_CONSUMABLE_UNITS: u32 = 99;
 
 /// Gift statuses from SuperSS `channel::requestGiftItemShop`.
 mod gift_status {
@@ -253,10 +259,11 @@ where
     /// Sends a player letter (`0x0145`).
     ///
     /// SuperSS charges 100 Pang for a letter and 500 per attached item
-    /// (`GAME/channel.cpp:13764-13921`). Letters with attachments are refused here: moving an
-    /// owned item into a mail needs the IFF "can send by mail" flag (SuperSS checks
-    /// `can_send_mail_and_personal_shop`, `channel.cpp:13797-13799`), which this server's
-    /// catalog does not carry yet.
+    /// (`GAME/channel.cpp:13764-13921`). Up to four items may go (issue #69): balls, club sets,
+    /// consumables and parts the client marks mailable (`can_send_mail_and_personal_shop`,
+    /// `channel.cpp:13797-13799`), a consumable at most 99 units; the repository takes them out
+    /// of the sender's inventory in the same transaction, refusing equipped or worn rows, and the
+    /// sender gets the `0x0216` delta before `0x00c8` and `0x0213 {0}`.
     async fn send_retail_letter(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -279,10 +286,42 @@ where
         };
         let own_uid = u32::try_from(account_id.get()).unwrap_or(0);
         let recipient = AccountId::new(i64::from(request.recipient_uid)).ok();
+        let cost = LETTER_PANG_COST
+            + LETTER_ITEM_PANG_COST * u64::try_from(request.items.len()).unwrap_or(u64::MAX / 2);
+        let attachments: Option<Vec<(MailAttachment, MailEscrow)>> = request
+            .items
+            .iter()
+            .map(|item| {
+                let type_id = ItemTypeId::new(item.item_type_id);
+                let definition = self.catalog.item_definition(type_id)?;
+                let quantity = match definition.kind {
+                    ItemKind::Consumable => item.quantity,
+                    ItemKind::Ball | ItemKind::ClubSet | ItemKind::CharacterPart => 1,
+                    _ => return None,
+                };
+                if !self.catalog.is_mailable(type_id)
+                    || !(1..=LETTER_MAX_CONSUMABLE_UNITS).contains(&quantity)
+                {
+                    return None;
+                }
+                Some((
+                    MailAttachment {
+                        item_type_id: type_id,
+                        quantity,
+                    },
+                    MailEscrow {
+                        inventory_id: InventoryItemId::new(i64::from(item.inventory_id)).ok()?,
+                        quantity,
+                    },
+                ))
+            })
+            .collect();
         let valid = request.sender_uid == own_uid
-            && request.items.is_empty()
+            && attachments.is_some()
             && !request.message.is_empty()
-            && request.pang_cost == LETTER_PANG_COST;
+            && request.pang_cost == cost;
+        let (attachments, escrow): (Vec<_>, Vec<_>) =
+            attachments.unwrap_or_default().into_iter().unzip();
         let (Some(recipient), true) = (recipient, valid) else {
             tracing::debug!(
                 items = request.items.len(),
@@ -306,18 +345,43 @@ where
                 recipient,
                 kind: MailKind::Letter,
                 message: request.message,
-                pang_cost: LETTER_PANG_COST,
-                attachments: Vec::new(),
+                pang_cost: cost,
+                attachments,
+                escrow,
             })
             .await;
         match committed {
             Ok(commit) => {
-                // SuperSS: `0x00c8` then `0x0213 {0}` (`channel.cpp:13924-13942`).
+                // SuperSS: the `0x0216` delta, `0x00c8`, then `0x0213 {0}`
+                // (`channel.cpp:13900-13942`).
+                if !commit.escrowed.is_empty() {
+                    let unix_time = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    self.send(
+                        framed,
+                        &RetailCardItemsUpdate {
+                            unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                            items: commit
+                                .escrowed
+                                .iter()
+                                .map(|item| RetailCardItemChange {
+                                    item_type_id: item.item_type_id.get(),
+                                    inventory_id: u32::try_from(item.inventory_id.get())
+                                        .unwrap_or(0),
+                                    quantity_before: item.quantity_before,
+                                    quantity_after: item.quantity_after,
+                                })
+                                .collect(),
+                        },
+                    )
+                    .await?;
+                }
                 self.send(
                     framed,
                     &RetailPangSpent {
                         remaining: commit.sender_pang,
-                        spent: LETTER_PANG_COST,
+                        spent: cost,
                     },
                 )
                 .await?;
@@ -547,6 +611,7 @@ where
                 message: request.message,
                 pang_cost: cost,
                 attachments,
+                escrow: Vec::new(),
             }),
         )
         .await;

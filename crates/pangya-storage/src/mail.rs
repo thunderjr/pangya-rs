@@ -243,8 +243,14 @@ impl PgRepository {
         if mail.message.len() > MAX_MAIL_MESSAGE_BYTES
             || mail.attachments.len() > MAX_MAIL_ATTACHMENTS
             || mail.sender_name.is_empty()
-            || (mail.kind == MailKind::Letter && !mail.attachments.is_empty())
+            || (mail.kind == MailKind::Letter && mail.escrow.len() != mail.attachments.len())
+            || (mail.kind == MailKind::Gift && !mail.escrow.is_empty())
             || mail.attachments.iter().any(|item| item.quantity == 0)
+            || mail
+                .escrow
+                .iter()
+                .zip(&mail.attachments)
+                .any(|(escrow, item)| escrow.quantity != item.quantity)
         {
             return Err(RepositoryError::CorruptData);
         }
@@ -278,6 +284,7 @@ impl PgRepository {
                 )
                 .map_err(|_| RepositoryError::CorruptData)?,
                 replayed: true,
+                escrowed: Vec::new(),
             };
             transaction.commit().await.map_err(repository_db_error)?;
             return Ok(commit);
@@ -300,6 +307,19 @@ impl PgRepository {
             .checked_sub(cost)
             .filter(|balance| *balance >= 0)
             .ok_or(RepositoryError::BalanceInsufficient)?;
+        let mut escrowed = Vec::with_capacity(mail.escrow.len());
+        for (escrow, attachment) in mail.escrow.iter().zip(&mail.attachments) {
+            escrowed.push(
+                escrow_letter_item(
+                    &mut transaction,
+                    mail.sender,
+                    mail.recipient,
+                    *escrow,
+                    attachment.item_type_id,
+                )
+                .await?,
+            );
+        }
         sqlx::query("UPDATE profiles SET pang = $2, updated_at = now() WHERE account_id = $1")
             .bind(mail.sender.get())
             .bind(balance_after)
@@ -340,6 +360,7 @@ impl PgRepository {
             mail_id,
             sender_pang: u64::try_from(balance_after).map_err(|_| RepositoryError::CorruptData)?,
             replayed: false,
+            escrowed,
         })
     }
 
@@ -407,6 +428,102 @@ impl PgRepository {
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(claimed)
     }
+}
+
+/// Takes one letter attachment out of the sender's inventory (issue #69).
+///
+/// The row must be the sender's, of that catalog id, hold the units, and be neither equipped
+/// (club, ball, consumable slot) nor worn (part slot); a unique row also must not carry club
+/// workshop progress, which a claim could not restore, and the recipient must not already own
+/// one (SuperSS refuses a unique the recipient owns, `GAME/channel.cpp:13764-13900`). A unique row
+/// is deleted and re-created on claim; a stack loses the units. Any refusal is `NotFound`.
+async fn escrow_letter_item(
+    transaction: &mut Transaction<'_, Postgres>,
+    sender: AccountId,
+    recipient: AccountId,
+    escrow: pangya_domain::MailEscrow,
+    type_id: ItemTypeId,
+) -> Result<MailClaimedItem, RepositoryError> {
+    let row = sqlx::query(
+        "SELECT quantity, inventory_class FROM inventory_items \
+         WHERE account_id = $1 AND id = $2 AND item_type_id = $3 FOR UPDATE",
+    )
+    .bind(sender.get())
+    .bind(escrow.inventory_id.get())
+    .bind(i64::from(type_id.get()))
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?
+    .ok_or(RepositoryError::NotFound)?;
+    let before: i64 = row.try_get("quantity").map_err(repository_db_error)?;
+    let class: String = row
+        .try_get("inventory_class")
+        .map_err(repository_db_error)?;
+    let quantity = i64::from(escrow.quantity);
+    if before < quantity {
+        return Err(RepositoryError::NotFound);
+    }
+    let in_use: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM equipment_sets \
+                        WHERE account_id = $1 AND (club_item_id = $2 OR ball_item_id = $2)) \
+             OR EXISTS (SELECT 1 FROM player_equipment_slots \
+                        WHERE account_id = $1 AND inventory_item_id = $2) \
+             OR EXISTS (SELECT 1 FROM character_part_slots \
+                        WHERE account_id = $1 AND inventory_item_id = $2) \
+             OR EXISTS (SELECT 1 FROM club_set_progress \
+                        WHERE account_id = $1 AND inventory_item_id = $2)",
+    )
+    .bind(sender.get())
+    .bind(escrow.inventory_id.get())
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?;
+    if in_use {
+        return Err(RepositoryError::NotFound);
+    }
+    let after = before - quantity;
+    if class == "consumable" {
+        if after == 0 {
+            sqlx::query("DELETE FROM inventory_items WHERE id = $1")
+                .bind(escrow.inventory_id.get())
+                .execute(&mut **transaction)
+                .await
+                .map_err(repository_db_error)?;
+        } else {
+            sqlx::query(
+                "UPDATE inventory_items SET quantity = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(escrow.inventory_id.get())
+            .bind(after)
+            .execute(&mut **transaction)
+            .await
+            .map_err(repository_db_error)?;
+        }
+    } else {
+        let recipient_owns: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM inventory_items \
+                            WHERE account_id = $1 AND item_type_id = $2)",
+        )
+        .bind(recipient.get())
+        .bind(i64::from(type_id.get()))
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(repository_db_error)?;
+        if recipient_owns || after != 0 {
+            return Err(RepositoryError::NotFound);
+        }
+        sqlx::query("DELETE FROM inventory_items WHERE id = $1")
+            .bind(escrow.inventory_id.get())
+            .execute(&mut **transaction)
+            .await
+            .map_err(repository_db_error)?;
+    }
+    Ok(MailClaimedItem {
+        inventory_id: escrow.inventory_id,
+        item_type_id: type_id,
+        quantity_before: u32::try_from(before).map_err(|_| RepositoryError::CorruptData)?,
+        quantity_after: u32::try_from(after).map_err(|_| RepositoryError::CorruptData)?,
+    })
 }
 
 /// Files one granted item exactly as a purchase would: a new row for a unique item, or a stack

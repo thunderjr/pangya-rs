@@ -62,6 +62,8 @@ use uuid::Uuid;
 
 #[path = "game_e2e/locker.rs"]
 mod locker;
+#[path = "game_e2e/mail_items.rs"]
+mod mail_items;
 #[path = "game_e2e/sale_shop.rs"]
 mod sale_shop;
 
@@ -15641,8 +15643,8 @@ async fn game_retail_tiki_recycle_mints_points_from_mileage(pool: PgPool) {
 }
 
 /// Issue #16: the Grand Prix menu round-trips instead of dead-ending. Entering the lobby
-/// answers `0x0250` with the player's average score; entering a Grand Prix room is refused with
-/// SuperSS-Dev's code (`0x0253`), since AI rooms are not implemented; leaving a room the player
+/// answers `0x0250` with the player's average score; entering an event the catalog does not hold
+/// is refused with SuperSS-Dev's code (`0x0253 {0x06700001}`); leaving a room the player
 /// never entered changes nothing; leaving the lobby answers `0x0251`; and the session stays.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_grand_prix_lobby_round_trips_and_gates_rooms(pool: PgPool) {
@@ -15665,7 +15667,8 @@ async fn game_retail_grand_prix_lobby_round_trips_and_gates_rooms(pool: PgPool) 
     send_packet(&mut stream, key, 4, 0x0179, &0x6c00_0001_u32.to_le_bytes()).await;
     assert_eq!(
         receive_packet(&mut stream, key).await,
-        (0x0253, words(&[0x0670_0000]))
+        (0x0253, words(&[0x0670_0001])),
+        "no such event in the catalog"
     );
     let mut leave_room = vec![0];
     leave_room.extend_from_slice(&(-1_i16).to_le_bytes());
@@ -15901,4 +15904,302 @@ async fn game_retail_worn_rings_relay_their_effects(pool: PgPool) {
     drop(pair.guest);
     pair.shutdown.cancel();
     assert!(pair.task.await.expect("join").is_ok());
+}
+
+/// A client-schema catalog with two Rookie Grand Prix events — `0x100`, a one-hole instance
+/// that takes one ticket, and `0x200`, locked until `0x100` is cleared — plus the ticket.
+fn grand_prix_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-gp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[record(
+            0x1000_0000,
+            pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        )],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    let mut ticket = record(GP_TICKET, 208);
+    ticket[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+        .copy_from_slice(&1_u32.to_le_bytes());
+    ticket[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[ticket]);
+    manifest += &stat_client_table(
+        &base,
+        "course.bin",
+        "course",
+        16,
+        &[record(0x2800_0007, 16)],
+    );
+    // `IFF::GrandPrixData`, packed: link @8, name @18, ticket @84, course @140, holes @148,
+    // clear prerequisite @292, lock @296.
+    let event = |type_id: u32, requires: u32, name: &[u8]| {
+        let mut row = record(type_id, pangya_data::CLIENT_GRAND_PRIX_DATA_RECORD_BYTES);
+        row[8..12].copy_from_slice(&type_id.to_le_bytes());
+        row[18..18 + name.len()].copy_from_slice(name);
+        row[84..88].copy_from_slice(&GP_TICKET.to_le_bytes());
+        row[88..92].copy_from_slice(&1_u32.to_le_bytes());
+        row[140..144].copy_from_slice(&6_u32.to_le_bytes());
+        row[148] = 1;
+        row[292..296].copy_from_slice(&requires.to_le_bytes());
+        row[296..300].copy_from_slice(&u32::from(requires != 0).to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "grand_prix.bin",
+        "grand_prix_data",
+        pangya_data::CLIENT_GRAND_PRIX_DATA_RECORD_BYTES,
+        &[
+            event(0x100, 0, b"Rookie Cup"),
+            event(0x200, 0x100, b"Rookie Cup II"),
+        ],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("Grand Prix catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+const GP_TICKET: u32 = 0x1a00_0264;
+
+/// Issue #16: a Rookie Grand Prix is playable. Entry is refused while the player holds no ticket
+/// (`0x06700009`) or the event is locked behind an uncleared one (`0x0670000A`); with a
+/// ticket, `0x0179` opens a one-seat room carrying the event (`0x0049`), and starting it spends
+/// the ticket (`0x0216`), acknowledges the start (`0x0253 {0}`) and sends the empty AI field
+/// (`0x0256`) after the roster. Finishing the card records the clear (`0x025A`), which unlocks
+/// the second event and is listed when the lobby next opens (`0x0250`); `0x017A` leaves with
+/// `0x0254`.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool) {
+    let catalog = grand_prix_catalog();
+    let course = catalog
+        .declared_course_plan(CourseId::new(0x2800_0007).expect("course"), 1, 0, 3)
+        .expect("one-hole course");
+    let account = create_account(&pool, "GpRookie", 1, 0x1000_0000).await;
+    let account_id = account.account.id.get();
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(2),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("Grand Prix service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"GpRookie".to_vec(),
+            user_id: u32::try_from(account_id).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+
+    send_packet(&mut stream, key, 3, 0x0179, &0x100_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0253, words(&[0x0670_0009])),
+        "no ticket"
+    );
+    sqlx::query(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.gp.ticket', 2, 'consumable')",
+    )
+    .bind(account_id)
+    .bind(i64::from(GP_TICKET))
+    .execute(&pool)
+    .await
+    .expect("tickets");
+    send_packet(&mut stream, key, 4, 0x0179, &0x200_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0253, words(&[0x0670_000a])),
+        "locked behind the first event"
+    );
+    send_packet(&mut stream, key, 5, 0x0179, &0x100_u32.to_le_bytes()).await;
+    let (opcode, room) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0049, "Grand Prix room opened");
+    assert_eq!(
+        room[room.len() - 16..],
+        words(&[1, 0x100, 0x100, 0]),
+        "the room carries its event"
+    );
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0048, "census");
+
+    let mut start = pangya_protocol::PacketWriter::default();
+    start.u8(7);
+    start.bytes(&[0; 16]);
+    send_packet(&mut stream, key, 6, 0x000c, &start.into_inner()).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216, "ticket spent");
+    assert_eq!(spent.len(), 4 + 4 + 50);
+    let started: Vec<u16> = [0x0253_u16, 0x0230, 0x0231, 0x0077, 0x0076, 0x0256].to_vec();
+    let mut seen = Vec::new();
+    let mut acknowledged = Vec::new();
+    for _ in 0..started.len() {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0253 || opcode == 0x0256 {
+            acknowledged.push(body);
+        }
+        seen.push(opcode);
+    }
+    assert_eq!(seen, started, "start sequence");
+    assert_eq!(acknowledged, vec![words(&[0]), vec![0; 6]]);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    )
+    .bind(account_id)
+    .bind(i64::from(GP_TICKET))
+    .fetch_one(&pool)
+    .await
+    .expect("ticket row");
+    assert_eq!(remaining, 1);
+    for expected in [0x0045_u16, 0x0052, 0x016a, 0x0048] {
+        assert_eq!(receive_packet(&mut stream, key).await.0, expected);
+    }
+
+    // Play the one hole: load, shot, sync, end, finish.
+    send_packet(&mut stream, key, 7, 0x0011, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x005b);
+    let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0053);
+    let connection_id = u32::from_le_bytes(hole_intro[..4].try_into().expect("connection"));
+    for _ in 0..3 {
+        assert_eq!(receive_packet(&mut stream, key).await.0, 0x0115);
+    }
+    let mut shot = vec![0, 0];
+    shot.extend_from_slice(&[1; 77]);
+    send_packet(&mut stream, key, 8, 0x0012, &shot).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0055);
+    let mut sync = pangya_protocol::PacketWriter::default();
+    sync.u32_le(connection_id);
+    sync.f32_le(1.0);
+    sync.f32_le(0.0);
+    sync.f32_le(1.0);
+    sync.bytes(&[2, 0, 0]);
+    sync.u32_le(1);
+    sync.u32_le(1);
+    sync.u32_le(0);
+    sync.u32_le(0);
+    sync.u16_le(10);
+    sync.u8(0);
+    send_packet(&mut stream, key, 9, 0x001b, &sync.into_inner()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x006e);
+    send_packet(&mut stream, key, 10, 0x001c, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
+    send_packet(&mut stream, key, 11, 0x0031, &[]).await;
+    let finished: Vec<(u16, Vec<u8>)> =
+        drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
+    let opcodes: Vec<u16> = finished.iter().map(|(opcode, _)| *opcode).collect();
+    assert_eq!(
+        opcodes[..2],
+        [0x0065, 0x0066],
+        "hole finished, card settled"
+    );
+    assert_eq!(
+        finished.last(),
+        Some(&(0x025a, words(&[0, 0x100, 1]))),
+        "the clear is recorded last: {opcodes:x?}"
+    );
+
+    // Leaving the room answers 0x0254 after the room-left frame; the lobby then lists the clear
+    // and the second event opens.
+    let mut leave = vec![0];
+    leave.extend_from_slice(&(-1_i16).to_le_bytes());
+    leave.extend_from_slice(&[0; 16]);
+    send_packet(&mut stream, key, 12, 0x017a, &leave).await;
+    let left: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(900))
+        .await
+        .into_iter()
+        .map(|(opcode, _)| opcode)
+        .collect();
+    assert!(left.contains(&0x0254), "Grand Prix room left: {left:x?}");
+    send_packet(&mut stream, key, 13, 0x0176, &[]).await;
+    let (opcode, lobby) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0250);
+    assert_eq!(
+        lobby[8..20],
+        words(&[1, 0x100, 1]),
+        "one clear, first place"
+    );
+    send_packet(&mut stream, key, 14, 0x0179, &0x200_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0049,
+        "the second event is unlocked"
+    );
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
 }
