@@ -830,7 +830,7 @@ pub fn is_retail_explicit_social_refusal(opcode: u16) -> bool {
 /// The authoritative half — start, load, shot commit, shot sync, turn end, hole finish — is
 /// deliberately absent: those have real handlers.
 pub const RETAIL_ACCEPTED_MATCH_OPCODES: &[u16] = &[
-    0x0006, // game end
+    0x0006, // game end; after a settled stroke match it is recorded and answered with 0x0045
     0x000b, // channel equipment sync sent immediately after a Practice start
     0x000c, // the equipment this player is taking into the hole
     0x0013, // aim rotation

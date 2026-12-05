@@ -858,6 +858,24 @@ pub const CHARACTER_BLOCK_BYTES: usize = 513;
 /// Fixed guild-info tail width.
 const GUILD_INFO_BYTES: usize = 277;
 
+/// A distance in yards carried as its IEEE-754 bit pattern, so statistics records stay `Eq`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailYards(u32);
+
+impl RetailYards {
+    /// Wraps a distance; written to the wire bit for bit.
+    #[must_use]
+    pub const fn new(yards: f32) -> Self {
+        Self(yards.to_bits())
+    }
+
+    /// The distance.
+    #[must_use]
+    pub const fn get(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
 /// Retail cumulative player statistics.
 ///
 /// The client renders several of these directly, so the named fields are the ones worth
@@ -870,10 +888,36 @@ pub struct RetailPlayerStatistics {
     pub total_putts: u32,
     /// Lifetime play time in seconds.
     pub play_time_seconds: u32,
+    /// Lifetime time spent on shots in seconds.
+    pub shot_time_seconds: u32,
+    /// Longest drive ever.
+    pub longest_drive: RetailYards,
+    /// Lifetime Pangya-timed shots.
+    pub pangya_shots: u32,
+    /// Lifetime shot timeouts.
+    pub timeouts: u32,
+    /// Lifetime out-of-bounds shots.
+    pub out_of_bounds: u32,
+    /// Lifetime ball travel in yards.
+    pub total_distance: u32,
     /// Lifetime holes.
     pub total_holes: u32,
+    /// Lifetime holes left unfinished.
+    pub unfinished_holes: u32,
     /// Lifetime hole-in-ones.
     pub hole_in_ones: u32,
+    /// Lifetime bunker shots; the block's only `u2`.
+    pub bunkers: u16,
+    /// Lifetime fairways hit.
+    pub fairways: u32,
+    /// Lifetime albatrosses.
+    pub albatrosses: u32,
+    /// Lifetime holes finished with a putt.
+    pub putt_ins: u32,
+    /// Longest holed putt ever.
+    pub longest_putt: RetailYards,
+    /// Longest chip-in ever.
+    pub longest_chip_in: RetailYards,
     /// Accumulated experience.
     pub experience: u32,
     /// Current level.
@@ -895,22 +939,22 @@ impl RetailPlayerStatistics {
         writer.u32_le(self.total_shots);
         writer.u32_le(self.total_putts);
         writer.u32_le(self.play_time_seconds);
-        writer.u32_le(0); // shot time seconds
-        writer.f32_le(0.0); // longest drive
-        writer.u32_le(0); // pangya shots
-        writer.u32_le(0); // timeouts
-        writer.u32_le(0); // out-of-bounds shots
-        writer.u32_le(0); // total distance
+        writer.u32_le(self.shot_time_seconds);
+        writer.f32_le(self.longest_drive.get());
+        writer.u32_le(self.pangya_shots);
+        writer.u32_le(self.timeouts);
+        writer.u32_le(self.out_of_bounds);
+        writer.u32_le(self.total_distance);
         writer.u32_le(self.total_holes);
-        writer.u32_le(0); // unfinished holes
+        writer.u32_le(self.unfinished_holes);
         writer.u32_le(self.hole_in_ones);
-        writer.u16_le(0); // bunker shots
-        writer.u32_le(0); // fairway shots
-        writer.u32_le(0); // albatross
-        writer.u32_le(0);
-        writer.u32_le(0); // successful putts
-        writer.f32_le(0.0); // longest putt
-        writer.f32_le(0.0); // longest chip-in
+        writer.u16_le(self.bunkers);
+        writer.u32_le(self.fairways);
+        writer.u32_le(self.albatrosses);
+        writer.u32_le(0); // `mad_conduta`, never sent filled (SuperSS `pangya_game_st.h:730`)
+        writer.u32_le(self.putt_ins);
+        writer.f32_le(self.longest_putt.get());
+        writer.f32_le(self.longest_chip_in.get());
         writer.u32_le(self.experience);
         writer.u8(self.level);
         writer.u64_le(self.pang);
