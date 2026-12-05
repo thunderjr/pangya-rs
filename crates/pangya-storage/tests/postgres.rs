@@ -6771,6 +6771,7 @@ async fn shop_bundles_grant_once_and_skip_owned_uniques(pool: PgPool) {
         operation_id: operation,
         sold: ItemTypeId::new(0x2440_0016),
         price: 100,
+        currency: pangya_domain::ShopCurrency::Pang,
         grants: vec![
             ShopBundleGrant {
                 definition: part,
@@ -6821,6 +6822,7 @@ async fn shop_bundles_grant_once_and_skip_owned_uniques(pool: PgPool) {
         operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
         sold: ItemTypeId::new(0x0400_0004),
         price,
+        currency: pangya_domain::ShopCurrency::Pang,
         grants: vec![ShopBundleGrant {
             definition: definition(0x0400_0004, ItemKind::Character, ItemStacking::Unique),
             quantity: 1,
@@ -6986,6 +6988,7 @@ async fn shop_bundles_dye_hair_stack_cards_and_grant_free_rows(pool: PgPool) {
             operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
             sold: sold.type_id,
             price,
+            currency: pangya_domain::ShopCurrency::Pang,
             grants: vec![ShopBundleGrant {
                 definition: sold,
                 quantity,
@@ -7855,4 +7858,108 @@ async fn a_grand_prix_finish_pays_once_per_match(pool: PgPool) {
             .expect("clears"),
         vec![(0x100, 2)]
     );
+}
+
+/// Shop platform: a Cookie row is paid from the Cookie balance. The purchase debits `points`,
+/// leaves Pang alone, writes a `cookie_ledger` row instead of a Pang one, replays exactly, and is
+/// refused when the Cookies run short; a Cookie bundle does the same.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn cookie_rows_are_paid_in_cookies(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let aggregate = repository
+        .create_account(account("CookieBuyer", Some("CookieNick")))
+        .await
+        .expect("account");
+    let account_id = aggregate.account.id;
+    sqlx::query("UPDATE profiles SET pang = 500, points = 120 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund account");
+    let definition = ItemDefinition {
+        sale: ItemSale::Cookie(25),
+        ..consumable_definition()
+    };
+    let purchase = PurchaseRequest {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        catalog: economy_catalog(),
+        definition,
+        quantity: 2,
+    };
+    let EconomyCommit::Committed(bought) = repository.purchase(purchase).await.expect("purchase")
+    else {
+        panic!("a first Cookie purchase commits");
+    };
+    assert_eq!((bought.quantity_after, bought.pang_balance), (2, 500));
+    let balances = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, i64)>("SELECT pang, points FROM profiles WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("balances")
+    };
+    assert_eq!(balances(pool.clone()).await, (500, 70));
+    let ledgers: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM shop_currency_ledger WHERE operation_id = $1), \
+                (SELECT count(*) FROM cookie_ledger WHERE operation_id = $1), \
+                (SELECT delta FROM cookie_ledger WHERE operation_id = $1)",
+    )
+    .bind(purchase.operation_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("ledgers");
+    assert_eq!(ledgers, (0, 1, -50));
+    assert_eq!(
+        repository.purchase(purchase).await.expect("replay"),
+        EconomyCommit::Replayed(bought)
+    );
+    assert_eq!(
+        balances(pool.clone()).await,
+        (500, 70),
+        "a replay charges nothing"
+    );
+    let short = PurchaseRequest {
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        quantity: 3,
+        ..purchase
+    };
+    assert_eq!(
+        repository.purchase(short).await,
+        Err(EconomyError::InsufficientPang),
+        "75 Cookies against 70"
+    );
+
+    // A Cookie bundle: one ball granted for 40 Cookies.
+    let ball = ItemDefinition {
+        type_id: ItemTypeId::new(0x1400_0001),
+        kind: ItemKind::Ball,
+        sale: ItemSale::Cookie(40),
+        stacking: ItemStacking::Unique,
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    };
+    let outcome = repository
+        .purchase_shop_bundle(pangya_domain::ShopBundlePurchase {
+            account_id,
+            operation_id: EconomyOperationId::new(Uuid::new_v4()),
+            sold: ball.type_id,
+            price: 40,
+            currency: pangya_domain::ShopCurrency::Cookie,
+            grants: vec![pangya_domain::ShopBundleGrant {
+                definition: ball,
+                quantity: 1,
+                hair_dye: None,
+            }],
+        })
+        .await
+        .expect("bundle");
+    assert!(matches!(
+        outcome,
+        pangya_domain::ShopBundleOutcome::Purchased {
+            pang_balance: 500,
+            ..
+        }
+    ));
+    assert_eq!(balances(pool).await, (500, 30));
 }
