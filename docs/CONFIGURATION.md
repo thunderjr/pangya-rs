@@ -220,6 +220,16 @@ Authorisation is re-read from the database on every request, so demoting or bann
 takes effect on its next request rather than at its session's expiry; `account role` also
 revokes that account's outstanding sessions in the same transaction.
 
+### Box prize tables
+
+`data.box_table` names a file, relative to `data.iff_directory`, holding the prizes client
+`0x00EF` draws from when a player opens a lucky pouch, the Spinning Cube or an event box. The
+client does not carry these tables and the only published U.S. ones sit in repositories this
+project may not copy from, so the file is operator data: `scripts/gen-box-table.py` writes it from
+a local SuperSS-Dev-Docker clone, and its format is documented in
+`crates/pangya-game/src/boxes.rs`. A malformed file stops startup; without one every box is
+refused as unknown.
+
 ### The shop overlay
 
 `shop_offer_overrides` (migration 0010) is the only way to change what the server sells without
