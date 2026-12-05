@@ -18,7 +18,7 @@ use std::{
 
 use cap_std::{ambient_authority, fs::Dir};
 use pangya_domain::{
-    CHARACTER_STAT_COUNT, CatalogFingerprint, CharacterStat, CourseId, InventoryClass,
+    CHARACTER_STAT_COUNT, CatalogFingerprint, CharacterStat, CourseId, HairDye, InventoryClass,
     InventoryDurability, ItemCompatibility, ItemDefinition, ItemDurability, ItemKind, ItemSale,
     ItemStacking, ItemTypeId, MatchPlan, PlayerSnapshot, StarterGrant,
 };
@@ -383,6 +383,17 @@ fn record_word(record: &CatalogRecord, offset: usize) -> Option<u32> {
         .ok()?;
     Some(u32::from_le_bytes(bytes))
 }
+
+/// One byte of a client record, by its full-record offset.
+fn record_byte(record: &CatalogRecord, offset: usize) -> Option<u8> {
+    record
+        .opaque
+        .get(offset.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?)
+        .copied()
+}
+
+/// `iff::CHARACTER << 26`, the type-id base of `Character.iff` rows.
+const CHARACTER_TYPE_BASE: u32 = 0x0400_0000;
 
 /// Full width of a client record, as the manifest declared it.
 fn record_width(record: &CatalogRecord) -> usize {
@@ -1315,6 +1326,25 @@ impl Catalog {
             .collect()
     }
 
+    /// What buying a `HairStyle.iff` row does: the colour index and the character it applies
+    /// to, the last four bytes of the row (`cor:u8, character:u8, u16`; SuperSS-Dev
+    /// `IFF::HairStyle`, `Projeto IOCP/TYPE/data_iff.h:910-915`). Both the PAK (172-byte) and
+    /// the older (156-byte) layouts end that way.
+    #[must_use]
+    pub fn hair_dye(&self, type_id: ItemTypeId) -> Option<HairDye> {
+        let record = self.record(CatalogKind::HairStyle, type_id)?;
+        let width = record_width(record);
+        if width < CLIENT_PRICED_RECORD_BYTES + 4 {
+            return None;
+        }
+        let colour = record_byte(record, width - 4)?;
+        let character = record_byte(record, width - 3)?;
+        Some(HairDye {
+            character_type_id: ItemTypeId::new(CHARACTER_TYPE_BASE | u32::from(character)),
+            colour,
+        })
+    }
+
     /// Every caddie with a monthly fee, by catalog id (`Caddie.iff` `valor_mensal`).
     ///
     /// SuperSS-Dev employs such a caddie by the month (`Game Server/GAME/item_manager.cpp:477-488`).
@@ -1688,7 +1718,9 @@ fn client_definition(
     // while the client drew 2,402 of them: the missing 6,624 were priced, purchasable by the
     // protocol, and invisible on screen, with nothing anywhere reporting the gap.
     let listed = shop_flag & CLIENT_SHOP_LISTED_BIT != 0;
-    let sale = if !listed || price == u64::from(CLIENT_UNAVAILABLE_PRICE) || price == 0 {
+    // A listed row priced zero is free: the client's shop draws it at no cost, so refusing it
+    // would only make the purchase fail with nothing on screen explaining why.
+    let sale = if !listed || price == u64::from(CLIENT_UNAVAILABLE_PRICE) {
         ItemSale::NotSold
     } else {
         ItemSale::Pang(price)

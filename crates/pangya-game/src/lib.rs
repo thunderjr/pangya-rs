@@ -198,6 +198,9 @@ const RETAIL_WORKSHOP_LEVEL_CONFIRM: u16 = 0x0165;
 /// `channel.cpp:10346`).
 const RETAIL_WORKSHOP_LEVEL_CANCEL: u16 = 0x0166;
 use rand::{RngCore as _, rngs::OsRng};
+
+/// Most cards one purchase line may buy; each is its own row in the `0x00AA` reply.
+const MAX_CARDS_PER_LINE: u32 = 10;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::{
@@ -9418,9 +9421,19 @@ where
                 purchase_sequence,
                 line_index,
             );
-            if matches!(definition.kind, ItemKind::Character | ItemKind::SetItem) {
-                let Some(bundle) = self.retail_shop_bundle(account_id, operation_id, &definition)
-                else {
+            // The single-row inventory purchase covers the four kinds it was built for, at a
+            // price; every other kind, and every free row, is granted through the bundle path.
+            let single_row = matches!(
+                definition.kind,
+                ItemKind::ClubSet | ItemKind::Ball | ItemKind::CharacterPart | ItemKind::Consumable
+            ) && definition.pang_price().is_some_and(|price| price > 0);
+            if !single_row {
+                let Some(bundle) = self.retail_shop_bundle(
+                    account_id,
+                    operation_id,
+                    &definition,
+                    committed_quantity,
+                ) else {
                     tracing::debug!(
                         stage = "bundle_contents",
                         item_type_id = item.item_type_id,
@@ -9428,6 +9441,20 @@ where
                     );
                     return self.refuse_retail_purchase(framed, account_id).await;
                 };
+                // Every granted row is one `0x00AA` entry, and that frame holds at most
+                // `MAX_RETAIL_PURCHASE_ITEMS`; refuse before charging rather than after.
+                let rows: usize = bundle
+                    .grants
+                    .iter()
+                    .map(|grant| match grant.definition.kind {
+                        ItemKind::Card => grant.quantity.max(1) as usize,
+                        _ => 1,
+                    })
+                    .sum();
+                if granted.len() + rows > pangya_protocol::MAX_RETAIL_PURCHASE_ITEMS {
+                    tracing::debug!(stage = "too_many_rows", rows, "retail purchase refused");
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                }
                 let price = bundle.price;
                 match timeout(
                     economy.command_timeout,
@@ -9442,12 +9469,15 @@ where
                         spent = spent.saturating_add(price);
                         pang_balance = Some(balance);
                         for row in rows {
+                            let rental_days = self.monthly_caddie_days(row.type_id);
                             granted.push(RetailSlotAssignItem {
                                 item_type_id: row.type_id,
                                 inventory_slot: u32::try_from(row.id)
                                     .map_err(|_| GameRuntimeError::Snapshot)?,
                                 quantity_after: u16::try_from(row.quantity_after)
                                     .unwrap_or(u16::MAX),
+                                rental_days,
+                                time_flag: if rental_days > 0 { 2 } else { 0 },
                             });
                         }
                         continue;
@@ -9490,6 +9520,8 @@ where
                         inventory_slot: u32::try_from(result.inventory_id.get())
                             .map_err(|_| GameRuntimeError::Snapshot)?,
                         quantity_after: u16::try_from(result.quantity_after).unwrap_or(u16::MAX),
+                        rental_days: 0,
+                        time_flag: 0,
                     });
                 }
                 Ok(Err(error)) => {
@@ -9539,49 +9571,85 @@ where
         .await
     }
 
-    /// What a character or set purchase grants: the character itself, or the set's contents
-    /// from `SetItem.iff` at their catalog definitions (SuperSS-Dev
-    /// `item_manager::getItemOfSetItem`). A ball content is one ball, as a shop ball pack is.
-    /// `None` when the price or any content is unknown, so nothing half-sold is ever offered.
+    /// What a bundle purchase grants: a set's contents from `SetItem.iff` at their catalog
+    /// definitions (SuperSS-Dev `item_manager::getItemOfSetItem`; a ball content is one ball,
+    /// as a shop ball pack is), or the bought row itself: a character, a caddie, a mascot, a
+    /// hair dye with the character and colour its `HairStyle.iff` row names, cards (one row
+    /// each), or a free row. `None` when the price, a content or a dye is unknown, or a unique
+    /// row is asked for more than once, so nothing half-sold is ever offered.
     fn retail_shop_bundle(
         &self,
         account_id: AccountId,
         operation_id: pangya_domain::EconomyOperationId,
         definition: &ItemDefinition,
+        quantity: u32,
     ) -> Option<ShopBundlePurchase> {
-        let price = definition.pang_price().filter(|price| *price > 0)?;
-        let grants = if definition.kind == ItemKind::Character {
-            vec![ShopBundleGrant {
-                definition: *definition,
-                quantity: 1,
-            }]
-        } else {
-            let contents = self.catalog.set_item_contents(definition.type_id)?;
-            if contents.is_empty() {
-                return None;
-            }
-            contents
-                .into_iter()
-                .map(|(type_id, quantity)| {
-                    let content = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
-                    let quantity = match content.stacking {
-                        pangya_domain::ItemStacking::Unique => 1,
-                        pangya_domain::ItemStacking::Stackable { .. } => quantity.max(1),
-                    };
-                    (content.kind != ItemKind::SetItem).then_some(ShopBundleGrant {
-                        definition: content,
-                        quantity,
+        let unit_price = definition.pang_price()?;
+        let grant = |content: ItemDefinition, quantity: u32| {
+            let hair_dye = if content.kind == ItemKind::HairStyle {
+                Some(self.catalog.hair_dye(content.type_id)?)
+            } else {
+                None
+            };
+            Some(ShopBundleGrant {
+                definition: content,
+                quantity,
+                hair_dye,
+            })
+        };
+        let (grants, units) = match definition.kind {
+            ItemKind::SetItem => {
+                let contents = self.catalog.set_item_contents(definition.type_id)?;
+                if contents.is_empty() {
+                    return None;
+                }
+                let grants = contents
+                    .into_iter()
+                    .map(|(type_id, quantity)| {
+                        let content = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
+                        let quantity = match content.stacking {
+                            pangya_domain::ItemStacking::Unique => 1,
+                            pangya_domain::ItemStacking::Stackable { .. } => quantity.max(1),
+                        };
+                        if content.kind == ItemKind::SetItem {
+                            return None;
+                        }
+                        grant(content, quantity)
                     })
-                })
-                .collect::<Option<Vec<_>>>()?
+                    .collect::<Option<Vec<_>>>()?;
+                (grants, 1)
+            }
+            // A card is one row per unit, so several can be bought at once.
+            ItemKind::Card if quantity <= MAX_CARDS_PER_LINE => {
+                (vec![grant(*definition, quantity)?], quantity)
+            }
+            ItemKind::Consumable => (vec![grant(*definition, quantity)?], quantity),
+            // Everything else is unique: one per line, at one unit's price.
+            _ if quantity == 1 => (vec![grant(*definition, 1)?], 1),
+            _ => return None,
         };
         Some(ShopBundlePurchase {
             account_id,
             operation_id,
             sold: definition.type_id,
-            price,
+            price: unit_price.checked_mul(u64::from(units))?,
             grants,
         })
+    }
+
+    /// Rental days a newly bought caddie starts with: thirty for one with a monthly fee
+    /// (`item_manager.cpp:475-488`), none otherwise.
+    fn monthly_caddie_days(&self, type_id: u32) -> u16 {
+        if self
+            .catalog
+            .caddie_monthly_fees()
+            .get(&type_id)
+            .is_some_and(|fee| *fee > 0)
+        {
+            u16::try_from(pangya_domain::CADDIE_EMPLOYMENT_DAYS).unwrap_or(30)
+        } else {
+            0
+        }
     }
 
     /// Answers the gift dialog's recipient check (`0x0007`) from durable accounts.

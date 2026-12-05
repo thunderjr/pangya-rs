@@ -1,4 +1,5 @@
-//! PostgreSQL persistence for shop purchases of characters and set items.
+//! PostgreSQL persistence for shop purchases of characters, set items, hair dyes, free rows and
+//! every kind the single-row inventory purchase does not grant.
 //!
 //! SuperSS-Dev's shop expands a set into its contents and skips any unique content the buyer
 //! already owns, then grants the rest for the set's one price (`Game Server/GAME/channel.cpp:
@@ -128,9 +129,62 @@ impl PgRepository {
                 });
                 continue;
             }
+            if definition.kind == ItemKind::HairStyle {
+                // A dye is not an inventory row: it recolours the buyer's character of its type
+                // (`item_manager.cpp:3373-3398`), and buying one for a character the buyer does
+                // not own fails the purchase (`:3391-3393`).
+                let Some(dye) = grant.hair_dye else {
+                    return refused(ShopBundleRefusal::Invalid);
+                };
+                let character: Option<i64> = sqlx::query_scalar(
+                    "UPDATE characters SET hair_color = $3 \
+                     WHERE id = (SELECT id FROM characters \
+                                 WHERE account_id = $1 AND item_type_id = $2 \
+                                 ORDER BY id LIMIT 1) \
+                     RETURNING id",
+                )
+                .bind(account)
+                .bind(i64::from(dye.character_type_id.get()))
+                .bind(i16::from(dye.colour))
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                let Some(id) = character else {
+                    return refused(ShopBundleRefusal::CharacterMissing);
+                };
+                granted.push(ShopBundleGranted {
+                    type_id: definition.type_id.get(),
+                    id,
+                    quantity_after: 1,
+                });
+                continue;
+            }
             let Some(class) = class_of(definition.kind) else {
                 return refused(ShopBundleRefusal::Invalid);
             };
+            if definition.kind == ItemKind::Card {
+                // Cards are one row each, however many of a kind the buyer holds
+                // (`ck_inventory_m7_shape`), so every unit bought is a new row.
+                for unit in 0..grant.quantity.max(1) {
+                    let id: i64 = sqlx::query_scalar(
+                        "INSERT INTO inventory_items \
+                         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                         VALUES ($1, $2, $3, 1, 'card') RETURNING id",
+                    )
+                    .bind(account)
+                    .bind(type_id)
+                    .bind(format!("{key}.{unit}"))
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                    granted.push(ShopBundleGranted {
+                        type_id: definition.type_id.get(),
+                        id,
+                        quantity_after: 1,
+                    });
+                }
+                continue;
+            }
             match definition.stacking {
                 ItemStacking::Unique => {
                     let owned: bool = sqlx::query_scalar(
