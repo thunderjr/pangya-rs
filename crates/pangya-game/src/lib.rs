@@ -181,7 +181,16 @@ use pangya_protocol::{
 };
 use pangya_protocol::{
     RetailClubSetState, RetailClubStatRequest, RetailClubStatResult, RetailWorkshopLevelUp,
+    RetailWorkshopRankUp,
 };
+
+/// Client `0x0168`: turn the set into the special set the rank-up offered (empty body;
+/// SuperSS-Dev `packet_func_sv.h:219`, `channel.cpp:10722`). `hex-agon--alter-pangya` names
+/// `0x0168` decline and `0x0169` accept, but both of its handlers are empty; SuperSS-Dev's
+/// working handlers decide.
+const RETAIL_WORKSHOP_TRANSFORM_ACCEPT: u16 = 0x0168;
+/// Client `0x0169`: keep the ranked set instead (empty body; `channel.cpp:10850`).
+const RETAIL_WORKSHOP_TRANSFORM_DECLINE: u16 = 0x0169;
 
 /// Client `0x0165`: keep the drawn workshop point (empty body, `channel.cpp:10249`).
 const RETAIL_WORKSHOP_LEVEL_CONFIRM: u16 = 0x0165;
@@ -2023,6 +2032,9 @@ where
         let workshop_scope = uuid::Uuid::new_v4();
         let mut workshop_replays = RetailWireReplayWindow::new();
         let mut workshop_pending = None;
+        let workshop_rank_scope = uuid::Uuid::new_v4();
+        let mut workshop_rank_replays = RetailWireReplayWindow::new();
+        let mut transform_pending = None;
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
         let mut retail_stroke_sequence = RetailStrokeSequence::default();
@@ -2912,6 +2924,60 @@ where
                                         workshop_scope,
                                         sequence,
                                         &mut workshop_pending,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode
+                                    == <RetailWorkshopRankUp as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence = workshop_rank_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_workshop_rank_up(
+                                        &mut framed,
+                                        established.account_id,
+                                        &frame.payload,
+                                        workshop_rank_scope,
+                                        sequence,
+                                        &mut transform_pending,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
+                                    RETAIL_WORKSHOP_TRANSFORM_ACCEPT
+                                        | RETAIL_WORKSHOP_TRANSFORM_DECLINE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                if let Err(error) = self
+                                    .handle_retail_workshop_transform(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode == RETAIL_WORKSHOP_TRANSFORM_ACCEPT,
+                                        &mut transform_pending,
                                     )
                                     .await
                                 {
@@ -7359,6 +7425,8 @@ where
         {
             let statistics = self
                 .settle_retail_statistics(framed, identity, settled, payload)
+                .await?;
+            self.grant_match_mastery(framed, identity.account_id, settled.match_id, settled.holes)
                 .await?;
             if let Some(pending) = match_context.pending_achievements.take() {
                 self.settle_match_achievements(

@@ -165,6 +165,27 @@ fn the_shipped_client_tables_load() {
         .club_set(pangya_domain::ItemTypeId::new(0x1000_0001))
         .expect("Air Knight 2");
     assert_eq!(second.workshop_type, 0);
+    assert_eq!((second.rank_exp_type, second.transformable), (0, true));
+    // SY Afterburner: a rank S bonus on spin, priced by rank-up row 2.
+    let afterburner = catalog
+        .club_set(pangya_domain::ItemTypeId::new(0x1000_0005))
+        .expect("SY Afterburner");
+    assert_eq!((afterburner.rank_s_stat, afterburner.rank_exp_type), (3, 2));
+    // Wingtross Evo-Knight's family: five sets, one per rank from slots adding to 35 to 55.
+    let family = catalog.club_set_family(pangya_domain::ItemTypeId::new(0x1000_005d));
+    assert_eq!(
+        family
+            .iter()
+            .map(|club| club.type_id.get())
+            .collect::<Vec<_>>(),
+        vec![
+            0x1000_005d,
+            0x1000_0062,
+            0x1000_0065,
+            0x1000_0068,
+            0x1000_006b
+        ]
+    );
     // The club workshop tables, positional at 20, 24 and 28 bytes.
     assert_eq!(
         catalog.club_workshop_level_limit(0, 0),

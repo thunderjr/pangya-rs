@@ -334,6 +334,16 @@ pub struct ClubSetDefinition {
     pub recovery_points: u32,
     /// Mastery earned per hole played.
     pub mastery_rate: f32,
+    /// The stat a rank S rank-up raises as a bonus (`work_shop.rank_s_stat`).
+    pub rank_s_stat: u32,
+    /// Which `ClubSetWorkShopRankUpExp.iff` row prices its rank-ups (`work_shop.tipo_rank_s`).
+    pub rank_exp_type: u32,
+    /// Whether a rank-up may offer a transform into a special set (`work_shop.flag_transformar`,
+    /// non-zero as SuperSS-Dev reads it).
+    pub transformable: bool,
+    /// The logo number shown on a pangya; special sets share their base set's, which is how
+    /// SuperSS-Dev groups a transform family (`text_pangya`, `iff.cpp:1445-1466`).
+    pub pangya_logo: u32,
 }
 
 impl ClubSetDefinition {
@@ -1027,7 +1037,31 @@ impl Catalog {
             workshop_type: i32::from_le_bytes(record_word(record, workshop)?.to_le_bytes()),
             recovery_points: record_word(record, workshop + 8)?,
             mastery_rate: f32::from_bits(record_word(record, workshop + 12)?),
+            rank_s_stat: record_word(record, workshop + 4)?,
+            rank_exp_type: record_word(record, workshop + 16)?,
+            transformable: record_word(record, workshop + 20)? != 0,
+            pangya_logo: record_word(record, workshop + 28)?,
         })
+    }
+
+    /// The club sets sharing `type_id`'s pangya logo and workshop type, the family a transform
+    /// picks its rank's member from (SuperSS-Dev `iff::findClubSetOriginal`, `iff.cpp:1445-1466`;
+    /// the workshop-type filter is this server's, see [`ClubSetDefinition::pangya_logo`]).
+    #[must_use]
+    pub fn club_set_family(&self, type_id: ItemTypeId) -> Vec<ClubSetDefinition> {
+        let Some(base) = self.club_set(type_id) else {
+            return Vec::new();
+        };
+        self.0
+            .records
+            .get(&CatalogKind::ClubSet)
+            .into_iter()
+            .flat_map(|table| table.keys())
+            .filter_map(|id| self.club_set(ItemTypeId::new(*id)))
+            .filter(|club| {
+                club.pangya_logo == base.pangya_logo && club.workshop_type == base.workshop_type
+            })
+            .collect()
     }
 
     fn positional_rows(&self, kind: CatalogKind, width: usize) -> impl Iterator<Item = &[u8]> {
