@@ -8726,6 +8726,14 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert_eq!(opcode, 0x0063, "next Practice shot released");
     assert_eq!(next_shot, connection_id.to_le_bytes());
 
+    // Comet relief in Practice is answered to the player alone (SuperSS `tourney_base.cpp`).
+    let mut relief = Vec::new();
+    for axis in [1.0_f32, 2.0, 3.0] {
+        relief.extend_from_slice(&axis.to_le_bytes());
+    }
+    send_packet(&mut stream, key, 20, 0x0019, &relief).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0060, relief));
+
     // Finishing marks that already-counted stroke as holed and settles durably.
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
     assert_eq!(
@@ -9975,6 +9983,29 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
             frames,
             vec![(0x0056, announce(guest_id, &1.0_f32.to_le_bytes()))],
             "{who} sees only the well-formed action"
+        );
+    }
+
+    // Comet relief goes to everyone as the three coordinates alone (SuperSS 0019 -> 0060); an
+    // aiming-arrow sequence is consumed without a reply or a relay (SuperSS reads and drops it).
+    let mut relief = Vec::new();
+    for axis in [12.5_f32, -3.0, 40.0] {
+        relief.extend_from_slice(&axis.to_le_bytes());
+    }
+    send_packet(&mut host, host_key, 14, 0x0019, &relief).await;
+    let mut arrows = vec![2_u8];
+    arrows.extend_from_slice(&0b1_0001_u32.to_le_bytes());
+    arrows.extend_from_slice(&0b0100_u32.to_le_bytes());
+    send_packet(&mut guest_stream, guest_key, 11, 0x0042, &arrows).await;
+    for (stream, key, who) in [
+        (&mut host, host_key, "host"),
+        (&mut guest_stream, guest_key, "guest"),
+    ] {
+        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        assert_eq!(
+            frames,
+            vec![(0x0060, relief.clone())],
+            "{who} sees the relief once and nothing for the arrows"
         );
     }
 

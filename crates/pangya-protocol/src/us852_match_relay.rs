@@ -340,6 +340,106 @@ impl EncodePacket for RetailPauseAnnounce {
     }
 }
 
+/// Client comet relief ("drop ball"), opcode `0x0019`: where the ball is placed, three `f4`.
+///
+/// # Provenance
+///
+/// `pangbox--packetdoc/src/packets/gameservice/client/0019.ksy:12-27`; SuperSS
+/// `VersusBase::requestMoveBall` reads the same three floats (`Game Server/GAME/versus_base.cpp:
+/// 2007-2035`), as do pangbox (`game/packet/client.go:254-257`) and K4T (`Data/Point3D.cs:9-11`).
+/// No reference checks or spends an item for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailCometReliefRequest {
+    /// Where the ball goes.
+    pub position: [f32; 3],
+}
+
+impl DecodePacket for RetailCometReliefRequest {
+    const OPCODE: u16 = 0x0019;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let position = [reader.f32_le()?, reader.f32_le()?, reader.f32_le()?];
+        require_end(reader)?;
+        if !position.iter().all(|axis| axis.is_finite()) {
+            return Err(reader.invalid("comet relief position is not finite"));
+        }
+        Ok(Self { position })
+    }
+}
+
+/// Comet relief announcement, server opcode `0x0060`: the three coordinates and nothing else.
+///
+/// # Provenance
+///
+/// PacketDoc `server/0060.ksy:12-24` (three `f4`); SuperSS writes exactly those to everyone in a
+/// versus game (`versus_base.cpp:2028-2033`) and K4T the same (`GameTools/PacketCreator.cs:
+/// 586-597`). pangbox alone puts a connection id first (`game/packet/server.go:585-589`); the
+/// two references that implement the whole versus flow agree on twelve bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailCometReliefAnnounce {
+    /// Where the ball goes.
+    pub position: [f32; 3],
+}
+
+impl EncodePacket for RetailCometReliefAnnounce {
+    const OPCODE: u16 = 0x0060;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        for axis in self.position {
+            writer.f32_le(axis);
+        }
+        Ok(())
+    }
+}
+
+/// Most arrows one `0x0042` may carry; the count is a `u8`.
+const MAX_SHOT_ARROWS: usize = u8::MAX as usize;
+
+/// Client aiming-arrow sequence, opcode `0x0042`: `u8` count (at least one), then that many `u32`
+/// arrow bit sets (bit 0 up, 1 down, 2 left, 3 right, 4 power spin or curve).
+///
+/// # Provenance
+///
+/// SuperSS `requestInitShotArrowSeq` (`Game Server/GAME/versus_base.cpp:1557-1588`,
+/// `tourney_base.cpp:439-470`) reads this, logs it and answers nothing; pangbox leaves it a TODO
+/// (`game/packet/client.go:367-370`, `game/server/conn.go:317-318`) and PacketDoc has no file. No
+/// reference relays it, so it is validated and consumed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailShotArrowSequence {
+    /// Arrow bit sets in order.
+    pub arrows: Vec<u32>,
+}
+
+impl DecodePacket for RetailShotArrowSequence {
+    const OPCODE: u16 = 0x0042;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let count = usize::from(reader.u8()?);
+        if count == 0 || count > MAX_SHOT_ARROWS {
+            return Err(reader.invalid("shot arrow count out of range"));
+        }
+        let mut arrows = Vec::with_capacity(count);
+        for _ in 0..count {
+            arrows.push(reader.u32_le()?);
+        }
+        require_end(reader)?;
+        Ok(Self { arrows })
+    }
+}
+
 /// A participant left the game in progress, server opcode `0x0061`.
 ///
 /// # Provenance
@@ -394,5 +494,72 @@ impl EncodePacket for RetailPlayerLeftNotice {
         writer.pstring(&self.nickname, 64)?;
         writer.u16_le(0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ServiceKind, decode_packet_payload, encode_packet_payload};
+
+    const PROFILE: CompatibilityProfile = CompatibilityProfile::US_852;
+
+    #[test]
+    fn comet_relief_is_three_floats_each_way() {
+        let mut body = Vec::new();
+        for axis in [1.5_f32, -2.0, 30.25] {
+            body.extend_from_slice(&axis.to_le_bytes());
+        }
+        let request =
+            decode_packet_payload::<RetailCometReliefRequest>(&body, &PROFILE, ServiceKind::Game)
+                .expect("decode");
+        assert_eq!(request.position, [1.5, -2.0, 30.25]);
+        let announce = encode_packet_payload(
+            &RetailCometReliefAnnounce {
+                position: request.position,
+            },
+            &PROFILE,
+        )
+        .expect("encode");
+        assert_eq!(announce.as_slice(), body.as_slice());
+        let mut nan = body.clone();
+        nan[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(
+            decode_packet_payload::<RetailCometReliefRequest>(&nan, &PROFILE, ServiceKind::Game)
+                .is_err()
+        );
+        assert!(
+            decode_packet_payload::<RetailCometReliefRequest>(
+                &body[..8],
+                &PROFILE,
+                ServiceKind::Game
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_arrow_sequence_is_a_count_then_that_many_words() {
+        let mut body = vec![2_u8];
+        body.extend_from_slice(&0b1_0001_u32.to_le_bytes());
+        body.extend_from_slice(&0b1000_u32.to_le_bytes());
+        assert_eq!(
+            decode_packet_payload::<RetailShotArrowSequence>(&body, &PROFILE, ServiceKind::Game)
+                .expect("decode")
+                .arrows,
+            [0b1_0001, 0b1000]
+        );
+        assert!(
+            decode_packet_payload::<RetailShotArrowSequence>(&[0], &PROFILE, ServiceKind::Game)
+                .is_err()
+        );
+        assert!(
+            decode_packet_payload::<RetailShotArrowSequence>(
+                &body[..5],
+                &PROFILE,
+                ServiceKind::Game
+            )
+            .is_err()
+        );
     }
 }
