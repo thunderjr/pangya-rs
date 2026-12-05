@@ -357,6 +357,22 @@ Server-side tournament traffic that has no client trigger: `0x006c` user finish,
 winnings, `0x0040` sub 0x0c countdown / sub 0x11 completion
 (`server/0040.ksy:78-95`), `0x0257` GP trophy.
 
+**Implemented (issue #16):** `0x0250` lists the player's clears (`grand_prix_clears`,
+migration 0067) and average score. `0x0179` checks SuperSS's entry rules
+(`channel.cpp:4355-4456`): the event exists, the level floor, the required equipment, the
+average-score window, the tickets, and the clear prerequisite. A Rookie-tab regular event then
+opens as a one-seat room (semantic type `0x14`, UI family 4, master `-2`, the event's course,
+card, rule and wind, and `RoomGrandPrixInfo` in the room record). Its start spends the tickets
+(`0x0216`) and opens with `0x0253 {0}`, and `0x0256` follows the roster. The card plays on the
+solo engine, and a finish records the clear (`0x025A`). `0x017A` leaves with `0x0254`.
+
+Still to do:
+- The AI field (`init_bots`), so `0x0256` is empty and a Rookie finish is always first.
+- Rank rewards and trophies (`0x0258`, `0x025C`).
+- Per-hole time limits and short game.
+- The scheduled Beginner, Junior and Senior rooms. These are shared and start on a clock;
+  they are refused for now with `0x0670000C`.
+
 `client/0176.ksy:2-5` documents mode-join as *sticky*: set when the GP directory
 opens, cleared only when the player leaves every event room **and** the
 directory. That is a session flag the current `0x0081`/`0x0082` multiplayer-mode
