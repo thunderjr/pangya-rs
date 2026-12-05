@@ -53,6 +53,7 @@ mod admin;
 mod economy;
 mod mail;
 mod quests;
+mod statistics;
 
 /// Embedded forward-only PostgreSQL migrations.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -2976,6 +2977,22 @@ impl PlayerRepository for PgRepository {
         server_day: i64,
     ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
         Box::pin(self.observed(self.login_bonus_claimed_inner(account_id, server_day)))
+    }
+
+    fn record_match_statistics(
+        &self,
+        account_id: AccountId,
+        match_id: pangya_domain::MatchId,
+        delta: pangya_domain::MatchStatisticsDelta,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MatchStatisticsRecorded, RepositoryError>> {
+        Box::pin(self.observed(self.record_match_statistics_inner(account_id, match_id, delta)))
+    }
+
+    fn load_player_statistics(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::PlayerStatistics, RepositoryError>> {
+        Box::pin(self.observed(self.load_player_statistics_inner(account_id)))
     }
 
     fn refresh_daily_quests(
