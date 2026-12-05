@@ -37,6 +37,7 @@ mod us852_papel;
 mod us852_quest;
 mod us852_room;
 mod us852_scratchy;
+mod us852_tiki;
 mod writer;
 
 pub use codec::{CodecLimits, FrameCodec, FrameMetadata, InboundFrame, OutboundFrame};
@@ -273,6 +274,12 @@ pub use us852_scratchy::{
     RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,
     RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused,
     SCRATCHY_SERIAL_REFUSED,
+};
+pub use us852_tiki::{
+    LEGACY_TIKI_REFUSED, MAX_LEGACY_TIKI_LINES, RETAIL_LEGACY_TIKI_OPEN, RETAIL_LEGACY_TIKI_POINTS,
+    RetailLegacyTikiBought, RetailLegacyTikiHandedIn, RetailLegacyTikiOpened,
+    RetailLegacyTikiPoints, RetailTikiBuy, RetailTikiBuyLine, RetailTikiHandIn,
+    RetailTikiHandInLine,
 };
 pub use writer::PacketWriter;
 

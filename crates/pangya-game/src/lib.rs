@@ -19,6 +19,7 @@ pub mod room;
 mod scratchy;
 mod statistics;
 pub mod stroke_state;
+mod tiki;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
 pub use boxes::{BoxDefinition, BoxPrize, BoxTableError, BoxTables};
@@ -2076,6 +2077,8 @@ where
         let mut transform_pending = None;
         let workshop_tool_scope = uuid::Uuid::new_v4();
         let mut workshop_tool_replays = RetailWireReplayWindow::new();
+        let tiki_scope = uuid::Uuid::new_v4();
+        let mut tiki_replays = RetailWireReplayWindow::new();
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
         let mut retail_stroke_sequence = RetailStrokeSequence::default();
@@ -3033,6 +3036,42 @@ where
                                         workshop_rank_scope,
                                         sequence,
                                         &mut transform_pending,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && tiki::is_legacy_tiki_opcode(frame.opcode)
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let mut digest = Sha256::new();
+                                digest.update(frame.opcode.to_le_bytes());
+                                digest.update(&frame.payload);
+                                let payload_digest: [u8; 32] = digest.finalize().into();
+                                let sequence =
+                                    tiki_replays.sequence(frame.metadata.salt, payload_digest);
+                                let operation_id = tiki::legacy_tiki_operation_id(
+                                    established.account_id,
+                                    tiki_scope,
+                                    sequence,
+                                    frame.opcode,
+                                    &frame.payload,
+                                );
+                                if let Err(error) = self
+                                    .handle_retail_legacy_tiki(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                        operation_id,
                                     )
                                     .await
                                 {

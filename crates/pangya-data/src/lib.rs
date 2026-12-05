@@ -355,6 +355,34 @@ impl ClubSetDefinition {
     }
 }
 
+/// Record width of `PointShop.iff`: `active, typeid, point, quantity, flag` (SuperSS-Dev
+/// `IFF::PointShop`, `Projeto IOCP/TYPE/data_iff.h:1484-1491`).
+pub const CLIENT_POINT_SHOP_RECORD_BYTES: usize = 20;
+/// Offset of a client record's Tiki shop block, right after the shop block: `items_per_points:u32,
+/// points_per_items:u32, mileage:u16, bonus_prob:u16, bonus[2]:u16, kind:u32, tiki_pang:u32`
+/// (SuperSS-Dev `IFF::TikiShopDados`, `data_iff.h:118-132`).
+pub const CLIENT_TIKI_OFFSET: usize = 0x6c;
+
+/// One legacy Tiki shop offer from `PointShop.iff`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PointShopOffer {
+    /// The item offered.
+    pub type_id: u32,
+    /// Tiki points one lot costs.
+    pub points: u32,
+    /// Units one lot grants.
+    pub quantity: u32,
+}
+
+/// What handing an item in at the legacy Tiki shop is worth, from its record's Tiki block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TikiExchange {
+    /// Units one exchange takes (zero in the table reads as one).
+    pub items_per_lot: u32,
+    /// Tiki points one exchange gives (zero in the table reads as one).
+    pub points_per_lot: u32,
+}
+
 /// Record width of `CharacterMastery.iff`: `active, typeid, seq, stats, level, condition[5],
 /// quantity[5]` (SuperSS-Dev `IFF::CharacterMastery`, `Projeto IOCP/TYPE/data_iff.h:733-745`).
 pub const CLIENT_CHARACTER_MASTERY_RECORD_BYTES: usize = 60;
@@ -531,6 +559,9 @@ pub enum CatalogKind {
     /// Character mastery slot steps (`CharacterMastery.iff`): several rows per character, so
     /// kept by position.
     CharacterMastery,
+    /// Legacy Tiki shop offers (`PointShop.iff`): what Tiki points buy. Its type ids are the
+    /// offered items' own, so it is kept by position.
+    PointShop,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1174,6 +1205,47 @@ impl Catalog {
         })
     }
 
+    /// The legacy Tiki shop offer for `type_id`, if `PointShop.iff` lists one.
+    #[must_use]
+    pub fn point_shop_offer(&self, type_id: u32) -> Option<PointShopOffer> {
+        self.positional_rows(CatalogKind::PointShop, CLIENT_POINT_SHOP_RECORD_BYTES)
+            .find(|row| le_u32(row, 4).ok() == Some(type_id))
+            .and_then(|row| {
+                Some(PointShopOffer {
+                    type_id,
+                    points: le_u32(row, 8).ok()?,
+                    quantity: le_u32(row, 12).ok()?,
+                })
+            })
+            .filter(|offer| offer.points > 0 && offer.quantity > 0)
+    }
+
+    /// What `type_id` is worth at the legacy Tiki shop, or `None` when its record's Tiki block
+    /// is not active: a kind of 1 to 3 with a mileage and a Tiki pang price (SuperSS-Dev
+    /// `TikiShopDados::isActived`, `data_iff.h:122-124`; per-lot counts as
+    /// `getNumberItensPerTikiShopPts`, `channel.cpp:15009-15021`).
+    #[must_use]
+    pub fn tiki_exchange(&self, type_id: ItemTypeId) -> Option<TikiExchange> {
+        let (_, record) = self.find_record(type_id)?;
+        let word = |offset: usize| record_word(record, offset);
+        let half = |offset: usize| -> Option<u16> {
+            let at = offset.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+            Some(u16::from_le_bytes(
+                record.opaque.get(at..at + 2)?.try_into().ok()?,
+            ))
+        };
+        let kind = word(CLIENT_TIKI_OFFSET + 16)?;
+        let tiki_pang = word(CLIENT_TIKI_OFFSET + 20)?;
+        let mileage = half(CLIENT_TIKI_OFFSET + 8)?;
+        if !(1..=3).contains(&kind) || tiki_pang == 0 || mileage == 0 {
+            return None;
+        }
+        Some(TikiExchange {
+            items_per_lot: word(CLIENT_TIKI_OFFSET)?.max(1),
+            points_per_lot: word(CLIENT_TIKI_OFFSET + 4)?.max(1),
+        })
+    }
+
     /// A character's mastery steps in table order (SuperSS-Dev `iff::findCharacterMastery`,
     /// `Projeto IOCP/UTIL/iff.cpp:1068-1070`).
     #[must_use]
@@ -1794,7 +1866,8 @@ fn client_definition(
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
-        | CatalogKind::CharacterMastery => return Ok(None),
+        | CatalogKind::CharacterMastery
+        | CatalogKind::PointShop => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1908,6 +1981,7 @@ impl CatalogKind {
                 | Self::ClubWorkshopRankExp
                 | Self::CutInInformation
                 | Self::CharacterMastery
+                | Self::PointShop
         )
     }
 
@@ -1937,7 +2011,8 @@ impl CatalogKind {
             | Self::ClubWorkshopLevelProb
             | Self::ClubWorkshopRankExp
             | Self::CutInInformation
-            | Self::CharacterMastery => None,
+            | Self::CharacterMastery
+            | Self::PointShop => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -1994,7 +2069,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
-        | CatalogKind::CharacterMastery => &[],
+        | CatalogKind::CharacterMastery
+        | CatalogKind::PointShop => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2149,7 +2225,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
-        | CatalogKind::CharacterMastery => return Err(CatalogError::Manifest),
+        | CatalogKind::CharacterMastery
+        | CatalogKind::PointShop => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2222,7 +2299,8 @@ fn parse_v2_definition(
         | CatalogKind::ClubWorkshopLevelProb
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
-        | CatalogKind::CharacterMastery => return Err(CatalogError::Manifest),
+        | CatalogKind::CharacterMastery
+        | CatalogKind::PointShop => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -2444,6 +2522,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::ClubWorkshopRankExp => 23,
         CatalogKind::CutInInformation => 24,
         CatalogKind::CharacterMastery => 25,
+        CatalogKind::PointShop => 26,
     }
 }
 
