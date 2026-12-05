@@ -374,6 +374,27 @@ pub struct PointShopOffer {
     pub quantity: u32,
 }
 
+/// A client record's active Tiki block (SuperSS-Dev `IFF::TikiShopDados`, `data_iff.h:118-132`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TikiBlock {
+    /// Units one legacy exchange takes (zero in the table reads as one).
+    pub items_per_lot: u32,
+    /// Tiki points one legacy exchange gives (zero in the table reads as one).
+    pub points_per_lot: u32,
+    /// Mileage one unit recycles into.
+    pub mileage: u32,
+    /// Chance weight of a mileage bonus.
+    pub bonus_prob: u32,
+    /// Smallest bonus.
+    pub bonus_min: u32,
+    /// Largest bonus.
+    pub bonus_max: u32,
+    /// 1 Pang item, 2 Cookie item, 3 rare item.
+    pub kind: u32,
+    /// Pang one recycled line costs.
+    pub tiki_pang: u32,
+}
+
 /// What handing an item in at the legacy Tiki shop is worth, from its record's Tiki block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TikiExchange {
@@ -1226,13 +1247,22 @@ impl Catalog {
     /// `getNumberItensPerTikiShopPts`, `channel.cpp:15009-15021`).
     #[must_use]
     pub fn tiki_exchange(&self, type_id: ItemTypeId) -> Option<TikiExchange> {
+        self.tiki_block(type_id).map(|block| TikiExchange {
+            items_per_lot: block.items_per_lot,
+            points_per_lot: block.points_per_lot,
+        })
+    }
+
+    /// `type_id`'s Tiki block, or `None` when it is not active (see [`Self::tiki_exchange`]).
+    #[must_use]
+    pub fn tiki_block(&self, type_id: ItemTypeId) -> Option<TikiBlock> {
         let (_, record) = self.find_record(type_id)?;
         let word = |offset: usize| record_word(record, offset);
-        let half = |offset: usize| -> Option<u16> {
+        let half = |offset: usize| -> Option<u32> {
             let at = offset.checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
-            Some(u16::from_le_bytes(
+            Some(u32::from(u16::from_le_bytes(
                 record.opaque.get(at..at + 2)?.try_into().ok()?,
-            ))
+            )))
         };
         let kind = word(CLIENT_TIKI_OFFSET + 16)?;
         let tiki_pang = word(CLIENT_TIKI_OFFSET + 20)?;
@@ -1240,9 +1270,15 @@ impl Catalog {
         if !(1..=3).contains(&kind) || tiki_pang == 0 || mileage == 0 {
             return None;
         }
-        Some(TikiExchange {
+        Some(TikiBlock {
             items_per_lot: word(CLIENT_TIKI_OFFSET)?.max(1),
             points_per_lot: word(CLIENT_TIKI_OFFSET + 4)?.max(1),
+            mileage,
+            bonus_prob: half(CLIENT_TIKI_OFFSET + 10)?,
+            bonus_min: half(CLIENT_TIKI_OFFSET + 12)?,
+            bonus_max: half(CLIENT_TIKI_OFFSET + 14)?,
+            kind,
+            tiki_pang,
         })
     }
 
