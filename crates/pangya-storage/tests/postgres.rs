@@ -7720,3 +7720,46 @@ async fn aux_slots_report_only_rings_still_owned(pool: PgPool) {
         "five slots only"
     );
 }
+
+/// Issue #16: a Grand Prix clear keeps the player's best finish. A first finish and a better
+/// one change the record; a worse one does not.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn grand_prix_clears_keep_the_best_finish(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("GpClears", Some("GpClears")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    assert!(
+        repository
+            .record_grand_prix_clear(account_id, 0x100, 5)
+            .await
+            .expect("first")
+    );
+    assert!(
+        !repository
+            .record_grand_prix_clear(account_id, 0x100, 9)
+            .await
+            .expect("worse")
+    );
+    assert!(
+        repository
+            .record_grand_prix_clear(account_id, 0x100, 2)
+            .await
+            .expect("better")
+    );
+    assert!(
+        repository
+            .record_grand_prix_clear(account_id, 0x200, 30)
+            .await
+            .expect("second")
+    );
+    assert_eq!(
+        repository
+            .load_grand_prix_clears(account_id)
+            .await
+            .expect("clears"),
+        vec![(0x100, 2), (0x200, 30)]
+    );
+}

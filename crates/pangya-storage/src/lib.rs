@@ -3135,6 +3135,56 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.load_player_statistics_inner(account_id)))
     }
 
+    fn load_grand_prix_clears(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<(u32, u32)>, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            sqlx::query_as::<_, (i64, i32)>(
+                "SELECT event_link, best_position FROM grand_prix_clears \
+                 WHERE account_id = $1 ORDER BY event_link",
+            )
+            .bind(account_id.get())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repository_db_error)?
+            .into_iter()
+            .map(|(link, position)| {
+                Ok((
+                    u32::try_from(link).map_err(|_| RepositoryError::CorruptData)?,
+                    u32::try_from(position).map_err(|_| RepositoryError::CorruptData)?,
+                ))
+            })
+            .collect()
+        }))
+    }
+
+    fn record_grand_prix_clear(
+        &self,
+        account_id: AccountId,
+        event_link: u32,
+        position: u32,
+    ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            let position = i32::try_from(position).map_err(|_| RepositoryError::CorruptData)?;
+            // A row is written only when it is new or better; the affected count says which.
+            let changed = sqlx::query(
+                "INSERT INTO grand_prix_clears (account_id, event_link, best_position) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (account_id, event_link) DO UPDATE \
+                 SET best_position = EXCLUDED.best_position, updated_at = now() \
+                 WHERE grand_prix_clears.best_position > EXCLUDED.best_position",
+            )
+            .bind(account_id.get())
+            .bind(i64::from(event_link))
+            .bind(position)
+            .execute(&self.pool)
+            .await
+            .map_err(repository_db_error)?;
+            Ok(changed.rows_affected() == 1)
+        }))
+    }
+
     fn exchange_magic_box(
         &self,
         account_id: AccountId,

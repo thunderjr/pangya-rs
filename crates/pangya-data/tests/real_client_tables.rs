@@ -47,6 +47,11 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("CharacterMastery.iff", "character_mastery"),
     ("PointShop.iff", "point_shop"),
     ("AuxPart.iff", "aux_part"),
+    ("GrandPrixData.iff", "grand_prix_data"),
+    ("GrandPrixConditionEquip.iff", "grand_prix_condition_equip"),
+    ("GrandPrixRankReward.iff", "grand_prix_rank_reward"),
+    ("GrandPrixSpecialHole.iff", "grand_prix_special_hole"),
+    ("GrandPrixAIOptionalData.sff", "grand_prix_ai_optional_data"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -307,6 +312,28 @@ fn the_shipped_client_tables_load() {
     }
     // Rings (issue #25): Power Ring is an aux part, and like every U.S. ring it ships at the
     // "not sold" sentinel until an operator lists it.
+    // Grand Prix (issue #16): the first Rookie event is a three-hole instance on Blue Lagoon
+    // with a one-ticket entry, and the second needs the first cleared.
+    let rookie = catalog
+        .grand_prix_event(0x100)
+        .expect("first Rookie Grand Prix");
+    assert_eq!(&*rookie.name, "Control Practice Tournament");
+    assert!(rookie.is_rookie_instance());
+    assert_eq!(
+        (rookie.course, rookie.hole_count, rookie.ticket),
+        (0, 3, (0x1a00_0264, 1))
+    );
+    assert!(!rookie.locked);
+    let second = catalog
+        .grand_prix_event(0x200)
+        .expect("second Rookie Grand Prix");
+    assert!(second.locked && second.requires_clear == rookie.link);
+    let scheduled = catalog
+        .grand_prix_event(0x0008_1901)
+        .expect("a scheduled Beginner event");
+    assert_eq!(scheduled.tab(), 1);
+    assert!(!scheduled.is_rookie_instance());
+    assert_eq!(scheduled.start.minute, 10);
     let power_ring = catalog
         .item_definition(pangya_domain::ItemTypeId::new(0x7000_0000))
         .expect("Power Ring is cataloged");

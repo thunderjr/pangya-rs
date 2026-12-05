@@ -6016,6 +6016,25 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(PlayerStatistics::default())))
     }
 
+    /// Loads the player's Grand Prix clears as `(event link, best position)`, ordered by link.
+    fn load_grand_prix_clears(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<(u32, u32)>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Records a Grand Prix finish, keeping the better of it and any earlier clear. Returns
+    /// whether the stored clear changed (SuperSS `PlayerInfo::updateGrandPrixClear`).
+    fn record_grand_prix_clear(
+        &self,
+        _account_id: AccountId,
+        _event_link: u32,
+        _position: u32,
+    ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(false)))
+    }
+
     /// Loads the player's caddies, first giving every caddie row without employment state its
     /// state: monthly (`monthly_fees` names a fee) employed for [`CADDIE_EMPLOYMENT_DAYS`] from
     /// when it was acquired, permanent otherwise. A monthly caddie on holiday is unequipped, as
@@ -6733,6 +6752,20 @@ pub struct RoomProfile {
     pub artifact_id: u32,
     /// Whether wind varies naturally.
     pub natural_wind: bool,
+    /// The Grand Prix this room runs, when it is one (issue #16).
+    pub grand_prix: Option<RoomGrandPrix>,
+}
+
+/// What a Grand Prix room tells the client about its event (SuperSS-Dev `RoomGrandPrixInfo`:
+/// `active, dados_typeid, rank_typeid, tempo`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoomGrandPrix {
+    /// The event's `GrandPrixData.iff` type id.
+    pub event_type_id: u32,
+    /// The event's link type id (rank rewards, special holes, clear record).
+    pub link: u32,
+    /// Time allowed per hole in milliseconds, zero for none.
+    pub hole_time_ms: u32,
 }
 
 /// Validated mutable room settings.
@@ -6765,6 +6798,7 @@ impl RoomSettings {
                     game_timer_ms: 600_000,
                     artifact_id: 0,
                     natural_wind: false,
+                    grand_prix: None,
                 },
             })
         } else {
