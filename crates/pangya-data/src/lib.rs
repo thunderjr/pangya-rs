@@ -184,6 +184,12 @@ pub const CLIENT_PAK_QUEST_STUFF_ENTRIES_OFFSET: usize = 0xa8;
 /// Entry slots in a `QuestStuff.iff` record.
 pub const CLIENT_QUEST_STUFF_SLOTS: usize = 5;
 
+/// Record width of the PAK `Caddie.iff`: SuperSS-Dev's `IFF::Caddie` after a 168-byte base,
+/// `valor_mensal` first (`Projeto IOCP/TYPE/data_iff.h:620-626`).
+pub const CLIENT_PAK_CADDIE_RECORD_BYTES: usize = 224;
+/// PAK `Caddie.iff`: the monthly fee in pang (`valor_mensal`), zero for a permanent caddie.
+pub const CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET: usize = 0xa8;
+
 /// One daily quest definition read from `QuestItem.iff`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuestDefinition {
@@ -314,6 +320,9 @@ pub enum CatalogKind {
     Achievement,
 }
 
+/// One manifest file's check: its path, kind, and record count or first error.
+pub type CatalogFileCheck = (PathBuf, CatalogKind, Result<usize, CatalogError>);
+
 /// One versioned manifest entry.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -440,6 +449,46 @@ impl Catalog {
             toml::from_str(manifest_text).map_err(|_| CatalogError::Manifest)?;
         let catalog = Self::load_manifest_from_dir(&root, parsed)?;
         Ok(catalog.repriced(pricing))
+    }
+
+    /// Checks each manifest file on its own: read, digest and parse, returning per file its
+    /// kind and record count or the first error. Cross-file rules (duplicate kinds and type
+    /// ids, required kinds) are left to [`Self::load`]; this names *which* file is bad.
+    ///
+    /// # Errors
+    /// Returns an error only when the manifest itself cannot be read or is invalid.
+    pub fn check_files(
+        directory: &Path,
+        manifest: &Path,
+    ) -> Result<Vec<CatalogFileCheck>, CatalogError> {
+        validate_relative(manifest)?;
+        let root = Dir::open_ambient_dir(directory, ambient_authority())
+            .map_err(|_| CatalogError::Path)?;
+        let manifest_bytes = read_bounded_regular(&root, manifest, MAX_MANIFEST_BYTES)?;
+        let manifest_text =
+            std::str::from_utf8(&manifest_bytes).map_err(|_| CatalogError::Manifest)?;
+        let parsed: CatalogManifest =
+            toml::from_str(manifest_text).map_err(|_| CatalogError::Manifest)?;
+        Ok(parsed
+            .files
+            .iter()
+            .map(|entry| {
+                let result = validate_manifest_entry(entry)
+                    .and_then(|()| read_bounded_regular(&root, &entry.filename, MAX_IFF_BYTES))
+                    .and_then(|bytes| {
+                        if sha256_hex(&bytes) == entry.sha256 {
+                            Ok(bytes)
+                        } else {
+                            Err(CatalogError::Digest)
+                        }
+                    })
+                    .and_then(|bytes| {
+                        parse_iff_bytes_for_schema(parsed.manifest_version, entry, &bytes)
+                    })
+                    .map(|records| records.len());
+                (entry.filename.clone(), entry.kind, result)
+            })
+            .collect())
     }
 
     /// Returns this catalog with an operator pricing policy applied.
@@ -779,6 +828,26 @@ impl Catalog {
                     base_objective: (base != 0).then(|| ItemTypeId::new(base)),
                     objectives,
                 })
+            })
+            .collect()
+    }
+
+    /// Every caddie with a monthly fee, by catalog id (`Caddie.iff` `valor_mensal`).
+    ///
+    /// SuperSS-Dev employs such a caddie by the month (`Game Server/GAME/item_manager.cpp:477-488`).
+    /// Only the PAK record width is known; any other width yields no fees, so its caddies are
+    /// permanent rather than charged a guessed amount.
+    #[must_use]
+    pub fn caddie_monthly_fees(&self) -> BTreeMap<u32, u32> {
+        self.0
+            .records
+            .get(&CatalogKind::Caddie)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|record| record_width(record) == CLIENT_PAK_CADDIE_RECORD_BYTES)
+            .filter_map(|record| {
+                let fee = record_word(record, CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET)?;
+                (fee > 0).then_some((record.type_id.get(), fee))
             })
             .collect()
     }
@@ -1267,7 +1336,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         CatalogKind::QuestStuff => &[0x74],
         // `iff::ACHIEVEMENT` (`0x13`) shifted into the top six bits, as pangbox's known-good
         // `0x4c80002d` group id and every row of the U.S. PAK table show.
-        CatalogKind::Achievement => &[0x4c],
+        // Measured from the PAK table: 114 rows tagged 0x4c and 86 tagged 0x4d.
+        CatalogKind::Achievement => &[0x4c, 0x4d],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],

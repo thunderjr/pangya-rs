@@ -752,6 +752,35 @@ mod tests {
     }
 
     #[test]
+    fn caddie_roster_entry_follows_caddie_info() {
+        let entry = RetailCaddie {
+            uid: 0x11,
+            iff_id: 0x1c00_0010,
+            parts_iff_id: 0,
+            level: 2,
+            experience: 300,
+            rent_flag: 2,
+            days_left: 29,
+            parts_days_left: 0,
+            purchased: true,
+            holiday_notice: true,
+        }
+        .roster_entry();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&0x11_u32.to_le_bytes());
+        expected.extend_from_slice(&0x1c00_0010_u32.to_le_bytes());
+        expected.extend_from_slice(&0_u32.to_le_bytes());
+        expected.push(2);
+        expected.extend_from_slice(&300_u32.to_le_bytes());
+        expected.push(2);
+        expected.extend_from_slice(&29_u16.to_le_bytes());
+        expected.extend_from_slice(&0_u16.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&1_u16.to_le_bytes());
+        assert_eq!(entry, expected);
+    }
+
+    #[test]
     fn caddie_block_is_twenty_five_bytes() {
         let mut writer = PacketWriter::default();
         RetailCaddie::default().encode_body(&mut writer);
@@ -1150,27 +1179,56 @@ impl RetailCharacter {
     }
 }
 
-/// Retail equipped-caddie block. A zeroed value encodes "no caddie".
+/// One caddie, SuperSS-Dev's 25-byte `CaddieInfo` (`Game Server/TYPE/pangya_game_st.h:1068-1085`)
+/// and PacketDoc's `common/user_caddie_data.ksy`: id, typeid, parts typeid, level, experience,
+/// rent flag, days left, parts days left, purchase flag, holiday notice. It is both a `0x0071`
+/// roster entry and the handover's equipped-caddie block. A zeroed value encodes "no caddie".
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RetailCaddie {
     /// Inventory id.
     pub uid: u32,
     /// Catalog id.
     pub iff_id: u32,
+    /// Equipped caddie part (`CaddieItem.iff`), zero for none.
+    pub parts_iff_id: u32,
     /// Current level.
     pub level: u8,
     /// Accumulated experience.
     pub experience: u32,
+    /// `1` a permanent caddie, `2` one whose monthly fee keeps it from its holiday
+    /// (`item_manager.cpp:1011-1016`); zero for no caddie.
+    pub rent_flag: u8,
+    /// Whole days until the holiday, at least one while any time is left, zero once it began
+    /// (`CaddieInfoEx::updateEndDate`, `pangya_game_st.h:1116-1125`).
+    pub days_left: u16,
+    /// Days left on the equipped part.
+    pub parts_days_left: u16,
+    /// Bought rather than granted.
+    pub purchased: bool,
+    /// The player asked to be told before the holiday begins (client `0x006B`).
+    pub holiday_notice: bool,
 }
 
 impl RetailCaddie {
+    /// The 25-byte block, as a `0x0071` roster entry.
+    #[must_use]
+    pub fn roster_entry(&self) -> Vec<u8> {
+        let mut writer = PacketWriter::default();
+        self.encode_body(&mut writer);
+        writer.into_inner()
+    }
+
     fn encode_body(&self, writer: &mut PacketWriter) {
         writer.u32_le(self.uid);
         writer.u32_le(self.iff_id);
-        writer.u32_le(0);
+        writer.u32_le(self.parts_iff_id);
         writer.u8(self.level);
         writer.u32_le(self.experience);
-        writer.u64_le(0);
+        writer.u8(self.rent_flag);
+        writer.u16_le(self.days_left);
+        writer.u16_le(self.parts_days_left);
+        writer.u8(u8::from(self.purchased));
+        writer.u16_le(u16::from(self.holiday_notice));
     }
 }
 
