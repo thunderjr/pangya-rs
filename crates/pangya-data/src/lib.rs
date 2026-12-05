@@ -314,6 +314,9 @@ pub enum CatalogKind {
     Achievement,
 }
 
+/// One manifest file's check: its path, kind, and record count or first error.
+pub type CatalogFileCheck = (PathBuf, CatalogKind, Result<usize, CatalogError>);
+
 /// One versioned manifest entry.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -440,6 +443,46 @@ impl Catalog {
             toml::from_str(manifest_text).map_err(|_| CatalogError::Manifest)?;
         let catalog = Self::load_manifest_from_dir(&root, parsed)?;
         Ok(catalog.repriced(pricing))
+    }
+
+    /// Checks each manifest file on its own: read, digest and parse, returning per file its
+    /// kind and record count or the first error. Cross-file rules (duplicate kinds and type
+    /// ids, required kinds) are left to [`Self::load`]; this names *which* file is bad.
+    ///
+    /// # Errors
+    /// Returns an error only when the manifest itself cannot be read or is invalid.
+    pub fn check_files(
+        directory: &Path,
+        manifest: &Path,
+    ) -> Result<Vec<CatalogFileCheck>, CatalogError> {
+        validate_relative(manifest)?;
+        let root = Dir::open_ambient_dir(directory, ambient_authority())
+            .map_err(|_| CatalogError::Path)?;
+        let manifest_bytes = read_bounded_regular(&root, manifest, MAX_MANIFEST_BYTES)?;
+        let manifest_text =
+            std::str::from_utf8(&manifest_bytes).map_err(|_| CatalogError::Manifest)?;
+        let parsed: CatalogManifest =
+            toml::from_str(manifest_text).map_err(|_| CatalogError::Manifest)?;
+        Ok(parsed
+            .files
+            .iter()
+            .map(|entry| {
+                let result = validate_manifest_entry(entry)
+                    .and_then(|()| read_bounded_regular(&root, &entry.filename, MAX_IFF_BYTES))
+                    .and_then(|bytes| {
+                        if sha256_hex(&bytes) == entry.sha256 {
+                            Ok(bytes)
+                        } else {
+                            Err(CatalogError::Digest)
+                        }
+                    })
+                    .and_then(|bytes| {
+                        parse_iff_bytes_for_schema(parsed.manifest_version, entry, &bytes)
+                    })
+                    .map(|records| records.len());
+                (entry.filename.clone(), entry.kind, result)
+            })
+            .collect())
     }
 
     /// Returns this catalog with an operator pricing policy applied.
@@ -1267,7 +1310,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         CatalogKind::QuestStuff => &[0x74],
         // `iff::ACHIEVEMENT` (`0x13`) shifted into the top six bits, as pangbox's known-good
         // `0x4c80002d` group id and every row of the U.S. PAK table show.
-        CatalogKind::Achievement => &[0x4c],
+        // Measured from the PAK table: 114 rows tagged 0x4c and 86 tagged 0x4d.
+        CatalogKind::Achievement => &[0x4c, 0x4d],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
