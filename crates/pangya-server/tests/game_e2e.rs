@@ -15615,3 +15615,45 @@ async fn game_retail_tiki_recycle_mints_points_from_mileage(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #16: the Grand Prix menu round-trips instead of dead-ending. Entering the lobby
+/// answers `0x0250` with the player's average score; entering a Grand Prix room is refused with
+/// SuperSS-Dev's code (`0x0253`), since AI rooms are not implemented; leaving a room the player
+/// never entered changes nothing; leaving the lobby answers `0x0251`; and the session stays.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_grand_prix_lobby_round_trips_and_gates_rooms(pool: PgPool) {
+    let player = create_account(&pool, "RGrandPrix", 1, 0x1000_0000).await;
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_social_client(&pool, address, player.account.id, "RGrandPrix").await;
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+
+    send_packet(&mut stream, key, 3, 0x0176, &[]).await;
+    let mut joined = words(&[0, 0, 0]);
+    joined.extend_from_slice(&0.0_f32.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x0250, joined));
+    send_packet(&mut stream, key, 4, 0x0179, &0x6c00_0001_u32.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0253, words(&[0x0670_0000]))
+    );
+    let mut leave_room = vec![0];
+    leave_room.extend_from_slice(&(-1_i16).to_le_bytes());
+    leave_room.extend_from_slice(&[0; 16]);
+    send_packet(&mut stream, key, 5, 0x017a, &leave_room).await;
+    send_packet(&mut stream, key, 6, 0x0177, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0251, words(&[0])),
+        "leaving a room never entered sends nothing; leaving the lobby answers"
+    );
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

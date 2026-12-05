@@ -26,6 +26,7 @@ mod us852_card;
 mod us852_character;
 mod us852_club;
 mod us852_effects;
+mod us852_grand_prix;
 mod us852_inventory;
 mod us852_locker;
 mod us852_mail;
@@ -191,6 +192,11 @@ pub use us852_effects::{
     RetailEarcuffActivated, RetailGloveActivate, RetailGloveActivated, RetailPawsActivated,
     RetailRingRefused, RetailRingSetRefused, RetailWingActivate, RetailWingActivated,
     effect_refusal,
+};
+pub use us852_grand_prix::{
+    GRAND_PRIX_ROOM_REFUSED, RETAIL_GRAND_PRIX_ENTER_LOBBY, RETAIL_GRAND_PRIX_LEAVE_LOBBY,
+    RETAIL_GRAND_PRIX_LEAVE_ROOM, RetailGrandPrixEnterRoom, RetailGrandPrixLobbyJoined,
+    RetailGrandPrixLobbyLeft, RetailGrandPrixRoomRefused, grand_prix_average_score,
 };
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
