@@ -230,6 +230,14 @@ a local SuperSS-Dev-Docker clone, and its format is documented in
 `crates/pangya-game/src/boxes.rs`. A malformed file stops startup; without one every box is
 refused as unknown.
 
+### Scratchy table
+
+`data.scratchy_table` names a file, relative to `data.iff_directory`, holding the Scratchy cards
+and the prizes client `0x0070` draws from. Like the box table it is operator data, for the same
+licensing reason: `scripts/gen-scratchy-table.py` writes it from a local K4T clone's
+`Json/ScratchCard.json`, and its format is documented in `crates/pangya-game/src/scratchy.rs`.
+A malformed file stops startup; without one every play is refused with `0x00DD` code `5`.
+
 ### The shop overlay
 
 `shop_offer_overrides` (migration 0010) is the only way to change what the server sells without

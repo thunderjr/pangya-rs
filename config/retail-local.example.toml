@@ -233,6 +233,10 @@ manifest = "manifest.toml"
 #   python3 -I scripts/gen-box-table.py > local-data/us851-data/pak-iff/iff/boxes.txt
 # Without it every box is refused as unknown.
 # box_table = "boxes.txt"
+# Scratchy cards and prizes for client 0x0070, relative to iff_directory. Operator data:
+#   python3 -I scripts/gen-scratchy-table.py > local-data/us851-data/pak-iff/iff/scratchy.txt
+# Without it every Scratchy play is refused.
+# scratchy_table = "scratchy.txt"
 # Operator aid: reprices every item the client sells so the whole shop is reachable without
 # grinding a balance. Warns at startup. Remove for real pricing.
 price_override_pang = 1

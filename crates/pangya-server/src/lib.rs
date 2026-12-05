@@ -30,8 +30,8 @@ use pangya_domain::{
 };
 use pangya_game::{
     BoxTables, EconomyRuntimeConfig, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
-    GameService, LobbyLimits, LoginBonusRuntimeConfig, RoomActorLimits, SoloRuntimeConfig,
-    StrokeRuntimeConfig,
+    GameService, LobbyLimits, LoginBonusRuntimeConfig, RoomActorLimits, ScratchyTable,
+    SoloRuntimeConfig, StrokeRuntimeConfig,
 };
 use pangya_login::{
     AdvertisedGameServer, BoundedCredentialExecutor, CanonicalTransportSecret, CredentialPolicy,
@@ -476,6 +476,31 @@ async fn load_box_tables(config: &AppConfig) -> Result<BoxTables, ServerError> {
     Ok(tables)
 }
 
+/// Reads `data.scratchy_table`, relative to the IFF directory, when the operator set one.
+async fn load_scratchy_table(config: &AppConfig) -> Result<ScratchyTable, ServerError> {
+    let (Some(directory), Some(file)) = (&config.iff_directory, &config.data_scratchy_table) else {
+        return Ok(ScratchyTable::default());
+    };
+    let path = directory.join(file);
+    let text = tokio::fs::read_to_string(&path).await.map_err(|error| {
+        tracing::error!(path = %path.display(), %error, "the scratchy table could not be read");
+        ServerError::Data
+    })?;
+    let table = ScratchyTable::parse(&text).map_err(|error| {
+        tracing::error!(path = %path.display(), %error, "the scratchy table is malformed");
+        ServerError::Data
+    })?;
+    tracing::info!("scratchy table loaded");
+    Ok(table)
+}
+
+/// Operator-supplied draw tables the repository may not ship (see `docs/CONFIGURATION.md`).
+#[derive(Default)]
+struct OperatorTables {
+    boxes: BoxTables,
+    scratchy: ScratchyTable,
+}
+
 fn compose_game_service<R>(
     repository: Arc<R>,
     catalog: Catalog,
@@ -483,7 +508,7 @@ fn compose_game_service<R>(
     message_server: pangya_protocol::MessageServerEntry,
     observer: Arc<dyn GameObserver>,
     shop_overlay: Option<tokio::sync::watch::Receiver<pangya_domain::ShopOverlay>>,
-    box_tables: BoxTables,
+    tables: OperatorTables,
 ) -> Result<Arc<GameService<R>>, ServerError>
 where
     R: HandoverRepository + PlayerRepository + MatchRepository + EconomyRepository + 'static,
@@ -492,7 +517,8 @@ where
         .map(|service| {
             service
                 .with_message_server(message_server)
-                .with_box_tables(box_tables)
+                .with_box_tables(tables.boxes)
+                .with_scratchy_table(tables.scratchy)
         })
         .map(|service| match shop_overlay {
             Some(overlay) => service.with_shop_overlay(overlay),
@@ -541,6 +567,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
         None
     };
     let box_tables = load_box_tables(&config).await?;
+    let scratchy_table = load_scratchy_table(&config).await?;
     let solo_practice = catalog
         .as_ref()
         .map(|catalog| resolve_solo_runtime_config(catalog, config.solo_practice))
@@ -624,7 +651,10 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                 },
                 metrics.clone(),
                 shop_overlay.as_ref().map(|sender| sender.subscribe()),
-                box_tables,
+                OperatorTables {
+                    boxes: box_tables,
+                    scratchy: scratchy_table,
+                },
             )?)
         }
         None => None,
@@ -1730,7 +1760,7 @@ mod tests {
                 },
                 Arc::new(M2Metrics::default()),
                 None,
-                BoxTables::default(),
+                OperatorTables::default(),
             ),
             Err(ServerError::Runtime)
         ));
