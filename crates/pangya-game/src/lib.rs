@@ -6,11 +6,13 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod caddies;
 mod cards;
 pub mod lobby;
 mod mail;
 pub mod match_state;
 pub mod room;
+mod statistics;
 pub mod stroke_state;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
@@ -102,9 +104,9 @@ use pangya_protocol::{
     RetailLoginBonusItemGrant, RetailLoginBonusRequest, RetailLoginBonusStatus,
     RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish,
     RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
-    RetailMessageServerList, RetailMessageServerListRequest, RetailMultiplayerJoined,
-    RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture,
-    RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
+    RetailMatchStatisticsReport, RetailMessageServerList, RetailMessageServerListRequest,
+    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
+    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
     RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
     RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
     RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerLeftNotice,
@@ -808,8 +810,22 @@ struct ConnectionMatchContext {
     atmosphere: Option<RetailHoleAtmosphere>,
     /// Consumables this connection used in the current stroke match, keyed by match.
     item_uses: RetailItemUses,
+    /// This player's settled result, kept from the terminal frames until the client's own
+    /// end-of-match `0x0006` arrives, which it sends only after the results screen
+    /// (`docs/evidence/REAL_CLIENT_PRACTICE_2026-08-09.md:53`). It survives the return to the
+    /// room for exactly that reason.
+    settled: Option<SettledStatistics>,
     /// This player's holes and strokes in the current match, for the achievement hooks.
     tally: achievements::MatchTally,
+}
+
+/// What a connection keeps of its own settled stroke match for the statistics record.
+#[derive(Clone, Copy, Debug)]
+struct SettledStatistics {
+    match_id: MatchId,
+    player: pangya_domain::StrokePlayerResult,
+    /// Holes of the card this player reached.
+    holes: u8,
 }
 
 /// Per-match consumable use counts, bounded by the ten equipped consumable slots.
@@ -910,7 +926,7 @@ impl RetailStrokeSequence {
 #[derive(Clone, Copy, Debug)]
 struct ConnectionStrokeContext {
     match_id: MatchId,
-    roster: [PlayerConnectionId; 2],
+    roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
     natural_wind: bool,
     /// One-based hole whose opening frame was last emitted.
@@ -1942,6 +1958,7 @@ where
         // announces them instead.
         let mut quests_announced = self.config.retail_bootstrap;
         let mut achievement_requests = LocalRateWindow::new(self.config.limits.rate_window);
+        let mut caddie_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut gift_recipient_checks = LocalRateWindow::new(self.config.limits.rate_window);
         let mut mail_requests = LocalRateWindow::new(self.config.limits.rate_window);
         let mut whisper_accept_updates = LocalRateWindow::new(self.config.limits.rate_window);
@@ -2087,7 +2104,10 @@ where
                         Ok(RoomEventEffect::EnterRoom) => {
                             retail_stroke_sequence.clear();
                             state = GameState::InRoom;
-                            match_context = ConnectionMatchContext::default();
+                            match_context = ConnectionMatchContext {
+                                settled: match_context.settled.take(),
+                                ..ConnectionMatchContext::default()
+                            };
                         }
                         Ok(RoomEventEffect::EnterLoading) => {
                             retail_stroke_sequence.clear();
@@ -2821,6 +2841,27 @@ where
                                         .find(|value| value.id == fresh.equipment.character_id)
                                         .map(|value| value.item_type_id.get());
                                     established.card = member_card(&fresh);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && caddies::RETAIL_CADDIE_OPCODES.contains(&frame.opcode)
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if !caddie_requests
+                                    .admit_count(self.config.limits.chat_messages_per_window)
+                                {
+                                    tracing::debug!("caddie request rate limited");
+                                } else if let Err(error) = self
+                                    .handle_retail_caddie(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode
@@ -5670,7 +5711,7 @@ where
                     match_context.atmosphere = Some(atmosphere);
                     match_context.stroke = Some(ConnectionStrokeContext {
                         match_id: begin.match_id(),
-                        roster: *plan.roster(),
+                        roster: plan.roster_seats(),
                         seed: begin.seed(),
                         natural_wind: self.retail_natural_wind(connection_id).await,
                         hole: 1,
@@ -5880,6 +5921,21 @@ where
                     // completion frames keeps a client-visible completed match and its history
                     // atomic from an observer's point of view.
                     self.record_retail_match_history(result).await?;
+                    self.record_forfeit_statistics(result).await;
+                    match_context.settled = match_context.stroke.and_then(|context| {
+                        let index = context
+                            .roster
+                            .iter()
+                            .position(|candidate| *candidate == connection_id)?;
+                        let player = *result.players().get(index)?;
+                        (!statistics::recorded_at_settlement(&player)).then_some(
+                            SettledStatistics {
+                                match_id: result.match_id(),
+                                player,
+                                holes: context.hole,
+                            },
+                        )
+                    });
                     self.send_retail_stroke_committed(framed, *result, match_context.stroke)
                         .await?;
                     match_context.stroke = None;
@@ -6115,7 +6171,11 @@ where
                 let millis = |duration: Duration| {
                     u32::try_from(duration.as_millis()).map_err(|_| GameRuntimeError::InvalidConfig)
                 };
-                let roster = *plan.roster();
+                let roster = plan.roster_seats();
+                // The synthetic M6 start frame names exactly two players.
+                let [first, second] = roster.as_slice() else {
+                    return Err(GameRuntimeError::Protocol);
+                };
                 self.send(
                     framed,
                     &StrokeMatchStarted::new(
@@ -6128,8 +6188,8 @@ where
                         millis(plan.loading_timeout())?,
                         millis(plan.turn_timeout())?,
                         millis(plan.game_timeout())?,
-                        roster[0].get(),
-                        roster[1].get(),
+                        first.get(),
+                        second.get(),
                     )
                     .map_err(|_| GameRuntimeError::Protocol)?,
                 )
@@ -6276,6 +6336,10 @@ where
     ) -> Result<(), GameRuntimeError> {
         let context = context.ok_or(GameRuntimeError::Protocol)?;
         if context.match_id != result.match_id() {
+            return Err(GameRuntimeError::Protocol);
+        }
+        // The synthetic M6 standings frame carries exactly two entries.
+        if result.players().len() != 2 || context.roster.len() != 2 {
             return Err(GameRuntimeError::Protocol);
         }
         let entries = [0_usize, 1_usize].map(|index| {
@@ -6505,14 +6569,20 @@ where
             .find(|member| member.connection_id() == connection_id)
         {
             let card = member.card();
+            // The lifetime statistics the client shows around the match. A failed read must not
+            // keep the hole from opening, so it falls back to the empty record sent before.
+            let totals = self
+                .repository
+                .load_player_statistics(member.account_id())
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(?error, "player statistics unavailable at match start");
+                    pangya_domain::PlayerStatistics::default()
+                });
             self.send(
                 framed,
                 &RetailPlayerStatisticsReport {
-                    statistics: RetailPlayerStatistics {
-                        experience: card.experience,
-                        pang: card.pang,
-                        ..RetailPlayerStatistics::default()
-                    },
+                    statistics: statistics::retail_statistics(&totals, card.experience, card.pang),
                 },
             )
             .await?;
@@ -6603,6 +6673,80 @@ where
     /// Records only players in the durable completed-match result. The result carries account
     /// identity from `match_players`, so a disconnect between settlement and this frame cannot
     /// remove a participant from history; nicknames are loaded from durable player projections.
+    /// Records statistics for every participant who walked away from a settled match. They
+    /// never send their own `0x0006`; SuperSS saves theirs as the match ends
+    /// (`GAME/versus.cpp:130-136`). Every remaining participant's connection reaches this, and
+    /// the repository records each `(match, account)` once, so the repeats are harmless.
+    async fn record_forfeit_statistics(&self, result: &StrokeMatchResult) {
+        for player in result
+            .players()
+            .iter()
+            .filter(|player| statistics::recorded_at_settlement(player))
+        {
+            let delta = statistics::match_statistics_delta(player, 0, None);
+            if let Err(error) = self
+                .repository
+                .record_match_statistics(
+                    player.participant().account_id(),
+                    result.match_id(),
+                    delta,
+                )
+                .await
+            {
+                tracing::warn!(?error, "forfeit statistics not recorded");
+            }
+        }
+    }
+
+    /// Records this player's statistics from the settled match and their own `0x0006`, then
+    /// answers with the updated lifetime record (`0x0045`), as PacketDoc pairs them
+    /// (`gameservice/client/0006.ksy:13-20`). A report that does not decode still records the
+    /// server's own figures. A storage failure leaves the session alone: the match itself is
+    /// already settled.
+    async fn settle_retail_statistics(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        identity: &RoomIdentity,
+        settled: SettledStatistics,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        let report = decode_packet_payload::<RetailMatchStatisticsReport>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .ok();
+        let delta =
+            statistics::match_statistics_delta(&settled.player, settled.holes, report.as_ref());
+        let recorded = match self
+            .repository
+            .record_match_statistics(identity.account_id, settled.match_id, delta)
+            .await
+        {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(?error, "match statistics not recorded");
+                return Ok(());
+            }
+        };
+        let snapshot = self
+            .repository
+            .load_player_snapshot(identity.account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        self.send(
+            framed,
+            &RetailPlayerStatisticsReport {
+                statistics: statistics::retail_statistics(
+                    &recorded.totals,
+                    u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    snapshot.profile.pang,
+                ),
+            },
+        )
+        .await
+    }
+
     async fn record_retail_match_history(
         &self,
         result: &StrokeMatchResult,
@@ -6654,22 +6798,25 @@ where
         if context.match_id != result.match_id() {
             return Err(GameRuntimeError::Protocol);
         }
-        let mut standings = [0_usize, 1_usize]
-            .map(|index| {
-                let player = result.players()[index];
-                RetailStanding {
-                    connection_id: u32::try_from(context.roster[index].get()).unwrap_or(0),
-                    place: player.place().get(),
-                    score: player
-                        .score()
-                        .and_then(|score| i8::try_from(score).ok())
-                        .unwrap_or(0),
-                    experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
-                    pang: player.pang_reward(),
-                    bonus_pang: 0,
-                }
+        if result.players().len() != context.roster.len() {
+            return Err(GameRuntimeError::Protocol);
+        }
+        let mut standings = result
+            .players()
+            .iter()
+            .zip(&context.roster)
+            .map(|(player, connection_id)| RetailStanding {
+                connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+                place: player.place().get(),
+                score: player
+                    .score()
+                    .and_then(|score| i8::try_from(score).ok())
+                    .unwrap_or(0),
+                experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
+                pang: player.pang_reward(),
+                bonus_pang: 0,
             })
-            .to_vec();
+            .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
         // A terminal room event is delivered once to each captured roster member, including the
         // last finisher's opponent. Emit the terminal hole marker here (rather than in the command
@@ -7033,6 +7180,13 @@ where
         {
             return Ok(state);
         }
+        if opcode == RetailMatchStatisticsReport::OPCODE
+            && let Some(settled) = match_context.settled.take()
+        {
+            self.settle_retail_statistics(framed, identity, settled, payload)
+                .await?;
+            return Ok(state);
+        }
         if let Some(next) = self
             .handle_retail_stroke_command(
                 framed,
@@ -7381,7 +7535,9 @@ where
                 else {
                     return Ok(None);
                 };
-                if snapshot.members().len() != 2 {
+                if !(pangya_domain::MIN_STROKE_PLAYERS..=pangya_domain::MAX_STROKE_PLAYERS)
+                    .contains(&snapshot.members().len())
+                {
                     return Ok(None);
                 }
                 if self.config.stroke_two.is_none() {
@@ -7790,7 +7946,7 @@ where
             .await;
     }
 
-    /// Reserves, persists, and confirms a two-player retail match for the room's roster.
+    /// Reserves, persists, and confirms a retail stroke match for the room's two to four players.
     async fn begin_retail_stroke_match(
         &self,
         snapshot: &RoomSnapshot,
@@ -7802,19 +7958,25 @@ where
         let stroke = self.config.stroke_two.ok_or(GameRuntimeError::Protocol)?;
         let course = self.retail_match_plan(snapshot.summary().profile())?;
         let members = snapshot.members();
-        let [first, second] = [0_usize, 1_usize].map(|index| &members[index]);
-        let participants = [
-            StrokeParticipant::new(
-                first.account_id(),
-                StrokeRosterOrder::First,
-                MatchResultKey::new(uuid::Uuid::new_v4()),
-            ),
-            StrokeParticipant::new(
-                second.account_id(),
-                StrokeRosterOrder::Second,
-                MatchResultKey::new(uuid::Uuid::new_v4()),
-            ),
-        ];
+        let participants = members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                Ok(StrokeParticipant::new(
+                    member.account_id(),
+                    StrokeRosterOrder::from_index(index).ok_or(GameRuntimeError::Protocol)?,
+                    MatchResultKey::new(uuid::Uuid::new_v4()),
+                ))
+            })
+            .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        let participants = pangya_domain::StrokeSeats::from_slice(&participants)
+            .map_err(|_| GameRuntimeError::Protocol)?;
+        let roster = members
+            .iter()
+            .map(|member| member.connection_id())
+            .collect::<Vec<_>>();
+        let roster = pangya_domain::StrokeSeats::from_slice(&roster)
+            .map_err(|_| GameRuntimeError::Protocol)?;
         let mut seed_bytes = [0_u8; 32];
         OsRng.fill_bytes(&mut seed_bytes);
         let seed = MatchSeed::new(seed_bytes);
@@ -7840,7 +8002,7 @@ where
         let game_timeout = retail_stroke_game_timeout(profile, stroke.game_timeout);
         let plan = StrokeStartPlan::new(
             begin,
-            [first.connection_id(), second.connection_id()],
+            roster,
             stroke.loading_timeout,
             shot_timeout,
             game_timeout,
@@ -10758,6 +10920,9 @@ where
         if released > 0 {
             tracing::debug!(released, "expired rental parts unequipped at login");
         }
+        // Before the equipment is read: a caddie whose month ran out comes off its owner here.
+        let caddies = self.retail_caddies(snapshot.account.id).await;
+        let now = self.clock.now();
         let retail_state = self
             .repository
             .load_retail_equipment(snapshot.account.id)
@@ -10836,11 +11001,16 @@ where
                 },
                 caddie: retail_state
                     .caddie
-                    .map(|(id, type_id)| RetailCaddie {
-                        uid: narrow(id.get()).unwrap_or(0),
-                        iff_id: type_id,
-                        level: 0,
-                        experience: 0,
+                    .map(|(id, type_id)| {
+                        caddies.iter().find(|caddie| caddie.id == id).map_or(
+                            RetailCaddie {
+                                uid: narrow(id.get()).unwrap_or(0),
+                                iff_id: type_id,
+                                rent_flag: 1,
+                                ..RetailCaddie::default()
+                            },
+                            |caddie| caddies::retail_caddie(caddie, now),
+                        )
                     })
                     .unwrap_or_default(),
                 club_set_iff_id: club_set_iff_id(snapshot),
@@ -10891,8 +11061,13 @@ where
             CHARACTER_ROSTER_CHUNK_ENTRIES,
         )
         .await?;
-        // No caddie support yet; the client still expects the container to arrive.
-        self.send_container(framed, IffContainerKind::CaddieRoster, Vec::new())
+        // Every owned caddie with its employment (PacketDoc `server/0071.ksy`; SuperSS-Dev
+        // `pacote071`, `packet_func_sv.cpp:5028-5053`). Sent even when empty.
+        let roster = caddies
+            .iter()
+            .map(|caddie| caddies::retail_caddie(caddie, now).roster_entry())
+            .collect();
+        self.send_container(framed, IffContainerKind::CaddieRoster, roster)
             .await?;
         self.send(framed, &equipment).await?;
 
@@ -12442,7 +12617,7 @@ mod tests {
         let game_timeout = retail_stroke_game_timeout(profile, stroke.game_timeout);
         let plan = StrokeStartPlan::new(
             base.begin().clone(),
-            *base.roster(),
+            base.roster_seats(),
             base.loading_timeout(),
             Duration::from_millis(u64::from(profile.shot_timer_ms)),
             game_timeout,

@@ -1,7 +1,6 @@
 //! Card Holic inventory changes (issue #5).
 
 use pangya_domain::{CardPackOpen, CardPackOpened, CardStack, EconomyCommit, EconomyError};
-use sqlx::Row as _;
 
 use super::*;
 use crate::economy::{
