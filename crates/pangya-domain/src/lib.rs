@@ -5261,12 +5261,24 @@ pub struct MailSend {
     pub message: Vec<u8>,
     /// Pang debited from the sender.
     pub pang_cost: u64,
-    /// Items created for the recipient; only gifts carry them.
+    /// Items the recipient will claim. A gift's were bought for the recipient; a letter's
+    /// come out of the sender's inventory, one [`MailEscrow`] per attachment, in order.
     pub attachments: Vec<MailAttachment>,
+    /// The sender's rows a letter's attachments are taken from (issue #69); empty for a gift.
+    pub escrow: Vec<MailEscrow>,
+}
+
+/// One sender row a letter attachment is taken from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailEscrow {
+    /// The sender's inventory row.
+    pub inventory_id: InventoryItemId,
+    /// Units taken.
+    pub quantity: u32,
 }
 
 /// A committed mail.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MailSendCommit {
     /// New mail id.
     pub mail_id: i64,
@@ -5274,6 +5286,9 @@ pub struct MailSendCommit {
     pub sender_pang: u64,
     /// Whether this replayed an earlier commit.
     pub replayed: bool,
+    /// The sender's rows the attachments came out of, with their units before and after;
+    /// empty for a gift and on a replay.
+    pub escrowed: Vec<MailClaimedItem>,
 }
 
 /// One inventory row an attachment claim created or stacked onto.

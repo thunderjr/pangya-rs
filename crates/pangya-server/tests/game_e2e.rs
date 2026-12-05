@@ -62,6 +62,8 @@ use uuid::Uuid;
 
 #[path = "game_e2e/locker.rs"]
 mod locker;
+#[path = "game_e2e/mail_items.rs"]
+mod mail_items;
 #[path = "game_e2e/sale_shop.rs"]
 mod sale_shop;
 
