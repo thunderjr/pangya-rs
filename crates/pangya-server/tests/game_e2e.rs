@@ -63,7 +63,7 @@ const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short
 /// product deadlines, so a missing expected packet fails deterministically instead of hanging.
 /// Frames the retail bootstrap emits before the client is in the lobby.
-const RETAIL_BOOTSTRAP_FRAMES: usize = 11;
+const RETAIL_BOOTSTRAP_FRAMES: usize = 13;
 
 const E2E_RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -6482,8 +6482,8 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     .await;
 
     // Three progress ticks, the full reply, then roster/caddie/equipment/inventory, the
-    // channel list, and finally the two balances the lobby header reads. Order is what keeps
-    // the client off its loading screen.
+    // channel list, the counter and achievement lists, and finally the two balances the lobby
+    // header reads. Order is what keeps the client off its loading screen.
     let mut seen = Vec::new();
     for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
         let (opcode, body) = receive_packet(&mut stream, key).await;
@@ -6493,9 +6493,14 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(
         opcodes,
         vec![
-            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x0095, 0x0096
+            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x021d, 0x021e,
+            0x0095, 0x0096
         ]
     );
+    // This catalog ships no Achievement.iff and the player has no quests yet: each list is one
+    // packet with nothing pending (PacketDoc `server/021d.ksy`, `021e.ksy`).
+    assert_eq!(seen[9].1, vec![0; 12]);
+    assert_eq!(seen[10].1, vec![0; 12]);
 
     // The three control frames are progress ticks 0..2.
     for (index, expected) in [0_u8, 1, 2].into_iter().enumerate() {
@@ -6602,6 +6607,18 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(&state[0..4], &[0; 4]);
     assert_ne!(&state[4..8], &[0; 4]);
     assert_eq!(&state[8..], &[0; 12]);
+
+    // Issue #9: the achievement window (`0x0157`) is answered with `0x022D` pages, none for a
+    // player without achievements, then `0x022C {0}`; a malformed request is `0x022C {1}` and
+    // neither closes the session.
+    let own = u32::try_from(account.account.id.get()).expect("user id");
+    send_packet(&mut stream, key, 7, 0x0157, &own.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x022c, vec![0; 4]));
+    send_packet(&mut stream, key, 8, 0x0157, &[1, 2]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022c, vec![1, 0, 0, 0])
+    );
 
     let rendered = metrics.render();
     for action in ["disconnected", "ignored", "captured", "strike_limit"] {
@@ -8972,6 +8989,284 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
     }
 }
 
+/// Issue #24: a stroke match seats up to four. Four encrypted clients start one hole, the
+/// second seat quits on its own turn, and the other three are told who left, are handed the turn
+/// in roster order, play on, and settle with standings for all four seats, the quitter last.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_seat(pool: PgPool) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
+        .expect("one-hole course");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 400,
+                    outbound_room_event_capacity: 256,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: Some(StrokeRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    turn_timeout: Duration::from_secs(60),
+                    game_timeout: Duration::from_secs(300),
+                    commit_timeout: Duration::from_secs(10),
+                    max_strokes: 30,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 120,
+                }),
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("four-seat service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let mut accounts = Vec::new();
+    let mut seats = Vec::new();
+    for name in ["FourHost", "FourQuit", "FourThird", "FourLast"] {
+        let account = create_account(&pool, name, 1, 0x1000_0000).await;
+        let (stream, key, id) =
+            connect_retail_social_client(&pool, address, account.account.id, name).await;
+        accounts.push(account.account.id);
+        seats.push((stream, key, id));
+    }
+    let ids: Vec<u32> = seats.iter().map(|(_, _, id)| *id).collect();
+
+    // PacketDoc client 0008: unknown, shot timer, game timer, max players (four), type, holes.
+    let mut create = pangya_protocol::PacketWriter::default();
+    create.u8(0);
+    create.u32_le(30_000);
+    create.u32_le(600_000);
+    create.u8(4);
+    create.u8(0);
+    create.u8(1);
+    create.u8(0);
+    create.bytes(&[0; 5]);
+    create.pstring(b"Four", 64).expect("room name");
+    create.pstring(b"", 64).expect("room password");
+    {
+        let (host, host_key, _) = &mut seats[0];
+        send_packet(host, *host_key, 3, 0x0008, &create.into_inner()).await;
+    }
+    let (opcode, joined) = {
+        let (host, host_key, _) = &mut seats[0];
+        receive_packet(host, *host_key).await
+    };
+    assert_eq!(
+        (opcode, u16::from_le_bytes([joined[0], joined[1]])),
+        (0x0049, 0)
+    );
+    let room_number =
+        u16::from_le_bytes([joined[2 + 64 + 5 + 17 + 3], joined[2 + 64 + 5 + 17 + 4]]);
+    async fn drain_all(seats: &mut [(TcpStream, u8, u32)], budget: Duration) {
+        for (stream, key, _) in seats.iter_mut() {
+            let _ = drain_available(stream, *key, budget).await;
+        }
+    }
+    drain_all(&mut seats, Duration::from_millis(400)).await;
+    for seat in 1..4 {
+        let mut join = pangya_protocol::PacketWriter::default();
+        join.u16_le(room_number);
+        join.pstring(b"", 64).expect("join password");
+        let (stream, key, _) = &mut seats[seat];
+        send_packet(stream, *key, 3, 0x0009, &join.into_inner()).await;
+        drain_all(&mut seats, Duration::from_millis(400)).await;
+        let (stream, key, _) = &mut seats[seat];
+        send_packet(stream, *key, 4, 0x000d, &[0]).await;
+        drain_all(&mut seats, Duration::from_millis(400)).await;
+    }
+    {
+        let (host, host_key, _) = &mut seats[0];
+        send_packet(host, *host_key, 4, 0x000e, &0_u32.to_le_bytes()).await;
+    }
+    drain_all(&mut seats, Duration::from_millis(1200)).await;
+    let (matches, players): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM matches), (SELECT count(*) FROM match_players)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("match rows");
+    assert_eq!(
+        (matches, players),
+        (1, 4),
+        "one durable match seats all four"
+    );
+
+    // Everyone loads; the hole opens on the host's turn for all four.
+    for (stream, key, _) in &mut seats {
+        send_packet(stream, *key, 5, 0x0011, &[]).await;
+    }
+    for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
+        let frames = drain_frames(stream, *key, Duration::from_millis(1500)).await;
+        assert!(
+            frames.contains(&(0x0053, ids[0].to_le_bytes().to_vec())),
+            "seat {index} is told the host opens the hole: {frames:04x?}"
+        );
+    }
+
+    let mut committed_shot = vec![0, 0];
+    committed_shot.extend_from_slice(&[0xab; 62]);
+    // One shot ends the shooter's turn and hands it to the next seat in roster order.
+    async fn shoot(
+        seats: &mut [(TcpStream, u8, u32)],
+        shooter: usize,
+        next: usize,
+        salt: u8,
+        shot: &[u8],
+    ) {
+        let (stream, key, _) = &mut seats[shooter];
+        send_packet(stream, *key, salt, 0x0012, shot).await;
+        send_packet(stream, *key, salt.wrapping_add(1), 0x001c, &[]).await;
+        let next_id = seats[next].2;
+        for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
+            let frames = drain_frames(stream, *key, Duration::from_millis(1200)).await;
+            assert!(
+                frames.contains(&(0x0063, next_id.to_le_bytes().to_vec())),
+                "seat {index} sees the turn pass from seat {shooter} to seat {next}: {frames:04x?}"
+            );
+        }
+    }
+    shoot(&mut seats, 0, 1, 6, &committed_shot).await;
+
+    // Seat two quits on its own turn: the session returns to the lobby and stays alive.
+    let (mut quitter, quitter_key, quitter_id) = seats.remove(1);
+    send_packet(&mut quitter, quitter_key, 9, 0x000f, &[]).await;
+    let left: Vec<u16> = drain_frames(&mut quitter, quitter_key, Duration::from_millis(1500))
+        .await
+        .iter()
+        .map(|(opcode, _)| *opcode)
+        .collect();
+    assert_eq!(
+        left,
+        vec![0x004c, 0x0047],
+        "the quitter is returned to the lobby"
+    );
+    for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
+        let frames = drain_frames(stream, *key, Duration::from_millis(1500)).await;
+        assert_eq!(
+            frames.first(),
+            Some(&(0x0061, quitter_id.to_le_bytes().to_vec())),
+            "remaining seat {index} is told who left: {frames:04x?}"
+        );
+        assert_eq!(
+            frames[1].0, 0x0040,
+            "remaining seat {index}: the left-game notice"
+        );
+        assert!(
+            frames.contains(&(0x0063, ids[2].to_le_bytes().to_vec())),
+            "remaining seat {index}: the quitter's turn passes to the third seat: {frames:04x?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|(opcode, _)| matches!(opcode, 0x0065 | 0x0066)),
+            "remaining seat {index}: three players play on: {frames:04x?}"
+        );
+    }
+
+    // Now `seats` is host, third, last.
+    shoot(&mut seats, 1, 2, 12, &committed_shot).await;
+    shoot(&mut seats, 2, 0, 14, &committed_shot).await;
+    for (index, salt) in [(0_usize, 20_u8), (1, 21)] {
+        let (stream, key, _) = &mut seats[index];
+        send_packet(stream, *key, salt, 0x0031, &[]).await;
+        drain_all(&mut seats, Duration::from_millis(800)).await;
+    }
+    {
+        let (stream, key, _) = &mut seats[2];
+        send_packet(stream, *key, 22, 0x0031, &[]).await;
+    }
+    let expected_order = [ids[0], ids[2], ids[3], quitter_id];
+    for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
+        let frames = drain_frames_until(stream, *key, 0x0066, Duration::from_secs(15)).await;
+        let (_, finish) = frames
+            .iter()
+            .find(|(opcode, _)| *opcode == 0x0066)
+            .unwrap_or_else(|| panic!("seat {index} gets standings: {frames:04x?}"));
+        // RetailMatchFinish: a count, then 33-byte entries best place first.
+        assert_eq!(finish[0], 4, "seat {index}: standings cover all four seats");
+        let order: Vec<u32> = (0..4)
+            .map(|entry| {
+                let at = 1 + entry * 33;
+                u32::from_le_bytes(finish[at..at + 4].try_into().expect("id"))
+            })
+            .collect();
+        assert_eq!(
+            order, expected_order,
+            "seat {index}: places by strokes, quitter last"
+        );
+        let places: Vec<u8> = (0..4).map(|entry| finish[1 + entry * 33 + 4]).collect();
+        assert_eq!(places, [1, 2, 3, 4], "seat {index}: places");
+    }
+
+    type SeatRow = (i64, i16, Option<i16>, Option<String>, bool);
+    let rows: Vec<SeatRow> = sqlx::query_as(
+        "SELECT mp.account_id, mp.participant_order, mp.place, mp.completion, mp.quit \
+         FROM match_players mp JOIN matches m ON m.id = mp.match_id \
+         WHERE m.status = 'committed' ORDER BY mp.participant_order",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("settled seats");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                accounts[0].get(),
+                0,
+                Some(1),
+                Some("holed".to_owned()),
+                false
+            ),
+            (
+                accounts[1].get(),
+                1,
+                Some(4),
+                Some("disconnect".to_owned()),
+                true
+            ),
+            (
+                accounts[2].get(),
+                2,
+                Some(2),
+                Some("holed".to_owned()),
+                false
+            ),
+            (
+                accounts[3].get(),
+                3,
+                Some(3),
+                Some("holed".to_owned()),
+                false
+            ),
+        ],
+        "every seat settles once, the quitter as a forfeit ranked last"
+    );
+
+    send_packet(&mut quitter, quitter_key, 10, 0x005c, &[]).await;
+    assert_eq!(
+        receive_packet(&mut quitter, quitter_key).await.0,
+        0x00ba,
+        "the quitter's session lives"
+    );
+    drop(quitter);
+    drop(seats);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool) {
     let catalog = economy_catalog();
@@ -10942,6 +11237,31 @@ fn daily_quest_catalog() -> Catalog {
             stuff(0x7480_0003, 0x6c40_000a, 3),
         ],
     );
+    // One achievement at the PAK's real 1,512-byte width (issue #9), tracking the second
+    // objective with the first as its accumulating base.
+    let mut achievement = record(0x4c00_0001, pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES);
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_BASE_OBJECTIVE_OFFSET,
+        0x7480_0001,
+    );
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET,
+        0x7480_0002,
+    );
+    word(
+        &mut achievement,
+        pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET + 4,
+        0x7480_0001,
+    );
+    manifest += &stat_client_table(
+        &base,
+        "achievement.bin",
+        "achievement",
+        pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES,
+        &[achievement],
+    );
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("quest catalog");
@@ -10998,6 +11318,37 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
     let (mut stream, key, _) =
         connect_retail_with_roster(&pool, address, account_id, "RetailQuest").await;
 
+    // Issue #9: login created the catalog's one achievement, and the window lists it with both
+    // objectives at zero, in catalog order, then opens with `0x022C {0}`.
+    let achievements: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_quests WHERE account_id = $1 AND kind = 'achievement'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("achievements");
+    assert_eq!(achievements, 1);
+    let own = u32::try_from(account_id.get()).expect("user id");
+    send_packet(&mut stream, key, 2, 0x0157, &own.to_le_bytes()).await;
+    let (opcode, page) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x022d);
+    assert_eq!(page.len(), 12 + 12 + 2 * 12);
+    assert_eq!(
+        (
+            le_u32_at(&page, 0),
+            le_u32_at(&page, 4),
+            le_u32_at(&page, 8)
+        ),
+        (0, 1, 1)
+    );
+    assert_eq!(le_u32_at(&page, 12), 0x4c00_0001);
+    assert_eq!(le_u32_at(&page, 20), 2);
+    assert_eq!(
+        (le_u32_at(&page, 24), le_u32_at(&page, 36)),
+        (0x7480_0002, 0x7480_0001)
+    );
+    assert_eq!(receive_packet(&mut stream, key).await, (0x022c, vec![0; 4]));
+
     // Status: three one-step quest announcements, then the lineup.
     send_packet(&mut stream, key, 3, 0x0151, &[]).await;
     let (opcode, update) = receive_packet(&mut stream, key).await;
@@ -11021,12 +11372,13 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
         0,
         "nothing removed on the first lineup"
     );
-    let stored: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
-            .bind(account_id.get())
-            .fetch_one(&pool)
-            .await
-            .expect("stored quests");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_quests WHERE account_id = $1 AND kind = 'daily'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("stored quests");
     assert_eq!(stored, 3);
 
     // Opening the panel again the same day announces nothing new.
@@ -11059,12 +11411,17 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
         (0x0227, 500_050, 0)
     );
 
-    // Complete it (progress hooks are not wired yet), then claim: reward then 0x0227.
-    sqlx::query("UPDATE player_quest_counters SET value = target WHERE account_id = $1")
-        .bind(account_id.get())
-        .execute(&pool)
-        .await
-        .expect("complete");
+    // Complete it directly (the match hooks are exercised by the evaluator's unit tests), then
+    // claim: reward then 0x0227.
+    sqlx::query(
+        "UPDATE player_quest_counters c SET value = target FROM player_quests q \
+         WHERE c.account_id = $1 AND q.account_id = c.account_id AND q.id = c.quest_id \
+           AND q.kind = 'daily'",
+    )
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("complete");
     send_packet(&mut stream, key, 7, 0x0153, &quest_ids_body(&ids[..1])).await;
     let (opcode, update) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0216);
@@ -11110,12 +11467,13 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
         receive_packet(&mut stream, key).await,
         (0x0228, vec![1, 0, 0, 0, 0, 0, 0, 0])
     );
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM player_quests WHERE account_id = $1")
-            .bind(account_id.get())
-            .fetch_one(&pool)
-            .await
-            .expect("remaining quests");
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_quests WHERE account_id = $1 AND kind = 'daily'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("remaining quests");
     assert_eq!(remaining, 0);
 
     // The connection still serves the panel.
