@@ -2098,6 +2098,81 @@ pub fn synthetic_solo_reward_v1(
     Ok(SoloReward::from_persisted(score, pang, 5))
 }
 
+/// Fewest participants a stroke match holds.
+pub const MIN_STROKE_PLAYERS: usize = 2;
+/// Most participants a stroke match holds. Retail versus rooms seat up to four.
+pub const MAX_STROKE_PLAYERS: usize = 4;
+
+/// Two to four stroke participants in roster order, kept `Copy` so commits and results stay
+/// plain values.
+///
+/// Unused slots repeat the first element; they are never exposed, because every read goes
+/// through [`Self::as_slice`] (or `Deref`), which is cut at the live length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrokeSeats<T: Copy> {
+    items: [T; MAX_STROKE_PLAYERS],
+    len: u8,
+}
+
+impl<T: Copy> StrokeSeats<T> {
+    /// Copies two to four entries.
+    ///
+    /// # Errors
+    /// Returns [`MatchValueError::InvalidStrokeRoster`] for any other count.
+    pub fn from_slice(entries: &[T]) -> Result<Self, MatchValueError> {
+        let first = *entries
+            .first()
+            .ok_or(MatchValueError::InvalidStrokeRoster)?;
+        if !(MIN_STROKE_PLAYERS..=MAX_STROKE_PLAYERS).contains(&entries.len()) {
+            return Err(MatchValueError::InvalidStrokeRoster);
+        }
+        let mut items = [first; MAX_STROKE_PLAYERS];
+        items[..entries.len()].copy_from_slice(entries);
+        Ok(Self {
+            items,
+            len: u8::try_from(entries.len()).map_err(|_| MatchValueError::InvalidStrokeRoster)?,
+        })
+    }
+
+    /// The live entries in roster order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl<T: Copy> StrokeSeats<T> {
+    /// Applies `f` to each live entry, in roster order.
+    pub fn map<U>(&self, f: impl FnMut(T) -> U) -> Vec<U> {
+        self.as_slice().iter().copied().map(f).collect()
+    }
+}
+
+impl<'a, T: Copy> IntoIterator for &'a StrokeSeats<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<T: Copy> std::ops::Deref for StrokeSeats<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy> From<[T; 2]> for StrokeSeats<T> {
+    fn from(entries: [T; 2]) -> Self {
+        let mut items = [entries[0]; MAX_STROKE_PLAYERS];
+        items[..2].copy_from_slice(&entries);
+        Self { items, len: 2 }
+    }
+}
+
 /// Stable captured position in an exactly-two stroke roster.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum StrokeRosterOrder {
@@ -2105,26 +2180,46 @@ pub enum StrokeRosterOrder {
     First,
     /// Captured roster order one.
     Second,
+    /// Captured roster order two.
+    Third,
+    /// Captured roster order three.
+    Fourth,
 }
 
 impl StrokeRosterOrder {
-    /// Database representation constrained to `0..=1`.
+    /// Database representation constrained to `0..=3`.
     #[must_use]
     pub const fn get(self) -> u8 {
         match self {
             Self::First => 0,
             Self::Second => 1,
+            Self::Third => 2,
+            Self::Fourth => 3,
+        }
+    }
+
+    /// The order of the participant at roster `index`.
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::First),
+            1 => Some(Self::Second),
+            2 => Some(Self::Third),
+            3 => Some(Self::Fourth),
+            _ => None,
         }
     }
 
     /// Parses the constrained database representation.
     ///
     /// # Errors
-    /// Returns [`MatchValueError::InvalidStrokeRoster`] outside `0..=1`.
+    /// Returns [`MatchValueError::InvalidStrokeRoster`] outside `0..=3`.
     pub const fn from_persisted(value: i16) -> Result<Self, MatchValueError> {
         match value {
             0 => Ok(Self::First),
             1 => Ok(Self::Second),
+            2 => Ok(Self::Third),
+            3 => Ok(Self::Fourth),
             _ => Err(MatchValueError::InvalidStrokeRoster),
         }
     }
@@ -2170,16 +2265,21 @@ impl StrokeParticipant {
     }
 }
 
-fn validate_stroke_roster(participants: &[StrokeParticipant; 2]) -> Result<(), MatchValueError> {
-    if participants[0].roster_order != StrokeRosterOrder::First
-        || participants[1].roster_order != StrokeRosterOrder::Second
-        || participants[0].account_id == participants[1].account_id
-        || participants[0].player_result_key == participants[1].player_result_key
-    {
-        Err(MatchValueError::InvalidStrokeRoster)
-    } else {
-        Ok(())
+fn validate_stroke_roster(participants: &[StrokeParticipant]) -> Result<(), MatchValueError> {
+    if !(MIN_STROKE_PLAYERS..=MAX_STROKE_PLAYERS).contains(&participants.len()) {
+        return Err(MatchValueError::InvalidStrokeRoster);
     }
+    for (index, participant) in participants.iter().enumerate() {
+        if StrokeRosterOrder::from_index(index) != Some(participant.roster_order)
+            || participants[..index].iter().any(|earlier| {
+                earlier.account_id == participant.account_id
+                    || earlier.player_result_key == participant.player_result_key
+            })
+        {
+            return Err(MatchValueError::InvalidStrokeRoster);
+        }
+    }
+    Ok(())
 }
 
 /// Immutable request to reserve one exactly-two synthetic stroke match.
@@ -2187,7 +2287,7 @@ fn validate_stroke_roster(participants: &[StrokeParticipant; 2]) -> Result<(), M
 pub struct BeginStrokeMatch {
     match_id: MatchId,
     result_key: MatchResultKey,
-    participants: [StrokeParticipant; 2],
+    participants: StrokeSeats<StrokeParticipant>,
     config: MatchPlan,
     catalog_fingerprint: CatalogFingerprint,
     seed: MatchSeed,
@@ -2205,13 +2305,14 @@ impl BeginStrokeMatch {
     pub fn new(
         match_id: MatchId,
         result_key: MatchResultKey,
-        participants: [StrokeParticipant; 2],
+        participants: impl Into<StrokeSeats<StrokeParticipant>>,
         config: MatchPlan,
         catalog_fingerprint: CatalogFingerprint,
         seed: MatchSeed,
         weather: Weather,
         wind: WindConditions,
     ) -> Result<Self, MatchValueError> {
+        let participants = participants.into();
         validate_stroke_roster(&participants)?;
         if participants
             .iter()
@@ -2241,9 +2342,9 @@ impl BeginStrokeMatch {
     pub const fn result_key(&self) -> MatchResultKey {
         self.result_key
     }
-    /// Exact captured roster in order zero then one.
+    /// Exact captured roster in roster order.
     #[must_use]
-    pub const fn participants(&self) -> &[StrokeParticipant; 2] {
+    pub const fn participants(&self) -> &StrokeSeats<StrokeParticipant> {
         &self.participants
     }
     /// Persisted course configuration.
@@ -2401,6 +2502,10 @@ pub enum StrokePlace {
     First,
     /// Second place.
     Second,
+    /// Third place.
+    Third,
+    /// Fourth place.
+    Fourth,
 }
 
 impl StrokePlace {
@@ -2410,17 +2515,33 @@ impl StrokePlace {
         match self {
             Self::First => 1,
             Self::Second => 2,
+            Self::Third => 3,
+            Self::Fourth => 4,
+        }
+    }
+
+    /// The place at zero-based standing `rank`.
+    #[must_use]
+    pub const fn from_rank(rank: usize) -> Option<Self> {
+        match rank {
+            0 => Some(Self::First),
+            1 => Some(Self::Second),
+            2 => Some(Self::Third),
+            3 => Some(Self::Fourth),
+            _ => None,
         }
     }
 
     /// Parses the constrained database representation.
     ///
     /// # Errors
-    /// Returns [`MatchValueError::InvalidStrokeSettlement`] outside `1..=2`.
+    /// Returns [`MatchValueError::InvalidStrokeSettlement`] outside `1..=4`.
     pub const fn from_persisted(value: i16) -> Result<Self, MatchValueError> {
         match value {
             1 => Ok(Self::First),
             2 => Ok(Self::Second),
+            3 => Ok(Self::Third),
+            4 => Ok(Self::Fourth),
             _ => Err(MatchValueError::InvalidStrokeSettlement),
         }
     }
@@ -2491,11 +2612,23 @@ pub struct CommitStrokeMatch {
     match_id: MatchId,
     result_key: MatchResultKey,
     config: MatchPlan,
-    players: [StrokePlayerCommit; 2],
+    players: StrokeSeats<StrokePlayerCommit>,
+}
+
+/// A participant who left the match: gave up, dropped, or timed out on their turn.
+const fn is_direct_forfeit(completion: StrokeCompletion) -> bool {
+    matches!(
+        completion,
+        StrokeCompletion::GiveUp | StrokeCompletion::Disconnect | StrokeCompletion::TurnTimeout
+    )
 }
 
 impl CommitStrokeMatch {
-    /// Validates roster order, distinct keys/accounts, unique places, and forfeit pairing.
+    /// Validates roster order, distinct keys/accounts, places, and forfeit standing.
+    ///
+    /// Places are exactly `1..=N`. A winner by forfeit is the only participant left: it takes
+    /// first place and every other participant forfeited directly. Without one, forfeits rank
+    /// below everyone who finished.
     ///
     /// # Errors
     /// Returns a typed value error for any aggregate cardinality/standing drift.
@@ -2503,52 +2636,58 @@ impl CommitStrokeMatch {
         match_id: MatchId,
         result_key: MatchResultKey,
         config: MatchPlan,
-        players: [StrokePlayerCommit; 2],
+        players: impl Into<StrokeSeats<StrokePlayerCommit>>,
     ) -> Result<Self, MatchValueError> {
-        let participants = [players[0].participant, players[1].participant];
+        let players = players.into();
+        let participants: Vec<StrokeParticipant> =
+            players.iter().map(|player| player.participant).collect();
         validate_stroke_roster(&participants)?;
-        if players[0].place == players[1].place
-            || participants
-                .iter()
-                .any(|participant| participant.player_result_key == result_key)
+        if participants
+            .iter()
+            .any(|participant| participant.player_result_key == result_key)
         {
             return Err(MatchValueError::InvalidStrokeSettlement);
         }
-        let winner_by_forfeit = players.iter().filter(|player| {
-            player.completion == StrokeCompletion::WinnerByForfeit
-                && player.place == StrokePlace::First
-        });
-        let direct_forfeit = players.iter().filter(|player| {
-            matches!(
-                player.completion,
-                StrokeCompletion::GiveUp
-                    | StrokeCompletion::Disconnect
-                    | StrokeCompletion::TurnTimeout
-            ) && player.place == StrokePlace::Second
-        });
-        let winner_count = players
+        let mut places: Vec<u8> = players.iter().map(|player| player.place.get()).collect();
+        places.sort_unstable();
+        if places
+            .iter()
+            .enumerate()
+            .any(|(rank, place)| usize::from(*place) != rank + 1)
+        {
+            return Err(MatchValueError::InvalidStrokeSettlement);
+        }
+        let winners: Vec<&StrokePlayerCommit> = players
             .iter()
             .filter(|player| player.completion == StrokeCompletion::WinnerByForfeit)
-            .count();
-        let direct_forfeit_count = players
-            .iter()
-            .filter(|player| {
-                matches!(
-                    player.completion,
-                    StrokeCompletion::GiveUp
-                        | StrokeCompletion::Disconnect
-                        | StrokeCompletion::TurnTimeout
-                )
-            })
-            .count();
-        if (winner_count, direct_forfeit_count) != (0, 0)
-            && (
-                winner_by_forfeit.count(),
-                direct_forfeit.count(),
-                winner_count,
-                direct_forfeit_count,
-            ) != (1, 1, 1, 1)
-        {
+            .collect();
+        let valid = match winners.as_slice() {
+            [] => {
+                // Every forfeit ranks below every participant who finished.
+                let worst_finisher = players
+                    .iter()
+                    .filter(|player| !is_direct_forfeit(player.completion))
+                    .map(|player| player.place.get())
+                    .max()
+                    .unwrap_or(0);
+                players
+                    .iter()
+                    .filter(|player| is_direct_forfeit(player.completion))
+                    .all(|player| player.place.get() > worst_finisher)
+                    && players
+                        .iter()
+                        .any(|player| !is_direct_forfeit(player.completion))
+            }
+            [winner] => {
+                winner.place == StrokePlace::First
+                    && players
+                        .iter()
+                        .filter(|player| player.completion != StrokeCompletion::WinnerByForfeit)
+                        .all(|player| is_direct_forfeit(player.completion))
+            }
+            _ => false,
+        };
+        if !valid {
             return Err(MatchValueError::InvalidStrokeSettlement);
         }
         Ok(Self {
@@ -2575,7 +2714,7 @@ impl CommitStrokeMatch {
     }
     /// Exact roster-ordered player inputs.
     #[must_use]
-    pub const fn players(&self) -> &[StrokePlayerCommit; 2] {
+    pub const fn players(&self) -> &StrokeSeats<StrokePlayerCommit> {
         &self.players
     }
 }
@@ -2734,21 +2873,21 @@ impl StrokePlayerResult {
 pub struct StrokeMatchResult {
     match_id: MatchId,
     result_key: MatchResultKey,
-    players: [StrokePlayerResult; 2],
+    players: StrokeSeats<StrokePlayerResult>,
 }
 
 impl StrokeMatchResult {
     /// Constructs an already validated persisted aggregate result.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         match_id: MatchId,
         result_key: MatchResultKey,
-        players: [StrokePlayerResult; 2],
+        players: impl Into<StrokeSeats<StrokePlayerResult>>,
     ) -> Self {
         Self {
             match_id,
             result_key,
-            players,
+            players: players.into(),
         }
     }
     /// Durable aggregate ID.
@@ -2763,7 +2902,7 @@ impl StrokeMatchResult {
     }
     /// Exact roster-ordered participant results.
     #[must_use]
-    pub const fn players(&self) -> &[StrokePlayerResult; 2] {
+    pub const fn players(&self) -> &StrokeSeats<StrokePlayerResult> {
         &self.players
     }
 }
@@ -2862,6 +3001,10 @@ impl CourseRecord {
 }
 
 /// Outcome of an idempotent stroke abort request.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a four-seat result is a plain Copy value moved once per abort; boxing would drop Copy"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AbortStrokeMatchOutcome {
     /// Nonterminal aggregate and all participants were aborted without reward.
@@ -4396,6 +4539,30 @@ pub struct QuestCounter {
     pub value: u32,
     /// Progress that completes the objective.
     pub target: u32,
+    /// When the objective cleared, if it has.
+    pub cleared_at: Option<SystemTime>,
+}
+
+/// Whether a quest row is a daily quest or an achievement.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum QuestKind {
+    /// A `QuestItem.iff` daily quest, offered then accepted.
+    Daily,
+    /// An `Achievement.iff` group, active from creation.
+    Achievement,
+}
+
+/// One counter's new value after a match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuestCounterProgress {
+    /// Per-player counter id.
+    pub counter_id: i64,
+    /// Value before; the update applies only if the stored value still equals it.
+    pub before: u32,
+    /// Value after.
+    pub after: u32,
+    /// Whether this update clears the objective.
+    pub cleared: bool,
 }
 
 /// One objective to create when a quest is accepted.
@@ -4414,9 +4581,11 @@ pub struct QuestObjective {
 pub struct PlayerQuest {
     /// Per-player quest id the client echoes back.
     pub id: i64,
-    /// Quest (`QuestItem.iff`) catalog id.
+    /// Daily quest or achievement.
+    pub kind: QuestKind,
+    /// Quest (`QuestItem.iff`) or achievement (`Achievement.iff`) catalog id.
     pub quest_type_id: u32,
-    /// Whether the player accepted it.
+    /// Whether the player accepted it; achievements are always accepted.
     pub accepted: bool,
     /// Progress counters; empty until accepted.
     pub counters: Vec<QuestCounter>,
@@ -4649,6 +4818,124 @@ pub struct GiftRecipient {
     pub nickname: String,
 }
 
+macro_rules! match_statistics {
+    ($($(#[$doc:meta])* $field:ident),* $(,)?) => {
+        /// One player's statistics from one settled match, as the client's `0x0006` report and
+        /// the server's own settlement supply them. Field meanings follow SuperSS-Dev's
+        /// `UserInfo` (`Game Server/TYPE/pangya_game_st.h:607-760`); a field the report does not
+        /// carry stays zero.
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        pub struct MatchStatisticsDelta {
+            $($(#[$doc])* pub $field: u32,)*
+            /// Score against par for the match (`media_score`).
+            pub score: i32,
+            /// Longest drive, in yards (`best_drive`).
+            pub best_drive: f32,
+            /// Longest holed putt (`best_long_putt`).
+            pub best_long_putt: f32,
+            /// Longest chip-in (`best_chip_in`).
+            pub best_chip_in: f32,
+        }
+
+        /// A player's lifetime statistics: sums of every recorded match, the three longest
+        /// distances as maxima (`UserInfo::add`, `pangya_game_st.h:614-712`).
+        #[derive(Clone, Copy, Debug, Default, PartialEq)]
+        pub struct PlayerStatistics {
+            $($(#[$doc])* pub $field: u64,)*
+            /// Summed score against par.
+            pub score: i64,
+            /// Longest drive ever.
+            pub best_drive: f32,
+            /// Longest holed putt ever.
+            pub best_long_putt: f32,
+            /// Longest chip-in ever.
+            pub best_chip_in: f32,
+        }
+
+        impl MatchStatisticsDelta {
+            /// Names of the summed counters, in declaration order; storage column names.
+            pub const COUNTERS: &'static [&'static str] = &[$(stringify!($field)),*];
+
+            /// The summed counters, in [`Self::COUNTERS`] order.
+            #[must_use]
+            pub fn counters(&self) -> Vec<u32> {
+                vec![$(self.$field),*]
+            }
+        }
+
+        impl PlayerStatistics {
+            /// Builds totals from summed counters in [`MatchStatisticsDelta::COUNTERS`] order.
+            /// Returns `None` when the count does not match.
+            #[must_use]
+            pub fn from_counters(
+                counters: &[u64],
+                score: i64,
+                best_drive: f32,
+                best_long_putt: f32,
+                best_chip_in: f32,
+            ) -> Option<Self> {
+                let mut values = counters.iter().copied();
+                let totals = Self {
+                    $($field: values.next()?,)*
+                    score,
+                    best_drive,
+                    best_long_putt,
+                    best_chip_in,
+                };
+                values.next().is_none().then_some(totals)
+            }
+        }
+    };
+}
+
+match_statistics! {
+    /// Strokes, putts excluded (`tacada`).
+    strokes,
+    /// Putts (`putt`).
+    putts,
+    /// Match time in seconds (`tempo`).
+    play_time_seconds,
+    /// Time spent on shots in seconds (`tempo_tacada`).
+    shot_time_seconds,
+    /// Pangya-timed shots (`acerto_pangya`).
+    pangya_shots,
+    /// Shot timeouts (`timeout`).
+    timeouts,
+    /// Out of bounds (`ob`).
+    out_of_bounds,
+    /// Total ball travel in yards (`total_distancia`).
+    distance,
+    /// Holes played (`hole`).
+    holes,
+    /// Holes not finished: give-ups and holes the opponent won outright (`hole_in`).
+    holes_unfinished,
+    /// Holes in one (`hio`).
+    hole_in_ones,
+    /// Albatrosses (`albatross`).
+    albatrosses,
+    /// Bunker shots (`bunker`).
+    bunkers,
+    /// Fairways hit (`fairway`).
+    fairways,
+    /// Holes finished with a putt (`putt_in`).
+    putt_ins,
+    /// Games played (`jogado`).
+    games_played,
+    /// Games quit (`quitado`).
+    games_quit,
+    /// Games lost to a disconnect (`disconnect`).
+    disconnects,
+}
+
+/// The result of recording one match's statistics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatchStatisticsRecorded {
+    /// Lifetime totals after the match.
+    pub totals: PlayerStatistics,
+    /// The match was already recorded for this player; nothing changed.
+    pub replayed: bool,
+}
+
 /// Days one monthly fee employs a caddie (SuperSS-Dev `item_manager.cpp:477-478`,
 /// `channel.cpp:5720`).
 pub const CADDIE_EMPLOYMENT_DAYS: u32 = 30;
@@ -4778,6 +5065,28 @@ pub trait PlayerRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<RecentPlayer>, RepositoryError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Adds one match's statistics to the player's lifetime totals, once per
+    /// `(match, account)`: a replay returns the stored totals unchanged.
+    fn record_match_statistics(
+        &self,
+        _account_id: AccountId,
+        _match_id: MatchId,
+        _delta: MatchStatisticsDelta,
+    ) -> RepositoryFuture<'_, Result<MatchStatisticsRecorded, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(MatchStatisticsRecorded {
+            totals: PlayerStatistics::default(),
+            replayed: false,
+        })))
+    }
+
+    /// Loads the player's lifetime statistics; zero for a player with none recorded.
+    fn load_player_statistics(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<PlayerStatistics, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(PlayerStatistics::default())))
     }
 
     /// Loads the player's caddies, first giving every caddie row without employment state its
@@ -4946,6 +5255,34 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Err(RepositoryError::Storage(
             StorageFault::Unsupported,
         ))))
+    }
+
+    /// Creates the player's achievements once, one counter per objective. A later call with an
+    /// account that already has achievements changes nothing.
+    fn ensure_achievements(
+        &self,
+        _account_id: AccountId,
+        _achievements: Vec<(u32, Vec<QuestObjective>)>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Loads every quest and achievement with its counters.
+    fn load_quest_progress(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<PlayerQuest>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Applies counter progress in one transaction, marking achievements whose objectives all
+    /// cleared as completed. An update whose `before` no longer matches is skipped.
+    fn apply_quest_progress(
+        &self,
+        _account_id: AccountId,
+        _progress: Vec<QuestCounterProgress>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Removes the named quests and their counters, returning them as they were.
@@ -5954,6 +6291,101 @@ mod tests {
     }
 
     #[test]
+    fn four_player_stroke_commit_ranks_forfeits_last_and_names_at_most_one_winner() {
+        let config = MatchPlan::with_holes(CourseId::new(7).expect("course"), 1, 0, 4)
+            .expect("configuration");
+        let commit = |seats: [(StrokePlace, StrokeCompletion); 4]| {
+            let players: Vec<_> = seats
+                .iter()
+                .enumerate()
+                .map(|(index, (place, completion))| {
+                    let participant = StrokeParticipant::new(
+                        AccountId::new(10 + i64::try_from(index).expect("index")).expect("account"),
+                        StrokeRosterOrder::from_index(index).expect("order"),
+                        MatchResultKey::new(Uuid::from_u128(20 + index as u128)),
+                    );
+                    let strokes = u16::from(matches!(
+                        completion,
+                        StrokeCompletion::Holed | StrokeCompletion::StrokeCap
+                    ));
+                    StrokePlayerCommit::new(participant, strokes, *place, *completion)
+                        .expect("player")
+                })
+                .collect();
+            CommitStrokeMatch::new(
+                MatchId::new(Uuid::from_u128(1)),
+                MatchResultKey::new(Uuid::from_u128(2)),
+                config,
+                StrokeSeats::from_slice(&players).expect("seats"),
+            )
+        };
+        use StrokeCompletion::{GameTimeout, GiveUp, Holed, TurnTimeout, WinnerByForfeit};
+        use StrokePlace::{First, Fourth, Second, Third};
+        assert!(
+            commit([
+                (Second, Holed),
+                (First, Holed),
+                (Fourth, GiveUp),
+                (Third, Holed)
+            ])
+            .is_ok()
+        );
+        assert!(
+            commit([
+                (First, Holed),
+                (Second, GameTimeout),
+                (Third, GameTimeout),
+                (Fourth, GiveUp)
+            ])
+            .is_ok()
+        );
+        assert!(
+            commit([
+                (Second, GiveUp),
+                (First, WinnerByForfeit),
+                (Third, TurnTimeout),
+                (Fourth, GiveUp)
+            ])
+            .is_ok()
+        );
+        for malformed in [
+            // A direct forfeit may not outrank anyone who stayed.
+            [
+                (First, Holed),
+                (Third, Holed),
+                (Second, GiveUp),
+                (Fourth, Holed),
+            ],
+            // Places must be exactly 1..=4.
+            [
+                (First, Holed),
+                (First, Holed),
+                (Third, Holed),
+                (Fourth, Holed),
+            ],
+            // A winner-by-forfeit needs every other player to have forfeited directly.
+            [
+                (First, WinnerByForfeit),
+                (Second, Holed),
+                (Third, GiveUp),
+                (Fourth, GiveUp),
+            ],
+            // Nobody finished and nobody won by forfeit.
+            [
+                (First, GiveUp),
+                (Second, GiveUp),
+                (Third, GiveUp),
+                (Fourth, GiveUp),
+            ],
+        ] {
+            assert_eq!(
+                commit(malformed),
+                Err(MatchValueError::InvalidStrokeSettlement)
+            );
+        }
+    }
+
+    #[test]
     fn stroke_winner_by_forfeit_requires_exact_direct_forfeit_pair() {
         let aggregate_key = MatchResultKey::new(Uuid::from_u128(10));
         let participants = [
@@ -6022,8 +6454,8 @@ mod tests {
                 (StrokePlace::Second, StrokeCompletion::WinnerByForfeit),
             ),
             (
-                (StrokePlace::First, StrokeCompletion::Holed),
-                (StrokePlace::Second, StrokeCompletion::GiveUp),
+                (StrokePlace::First, StrokeCompletion::GiveUp),
+                (StrokePlace::Second, StrokeCompletion::Holed),
             ),
         ] {
             assert_eq!(
@@ -6031,6 +6463,15 @@ mod tests {
                 Err(MatchValueError::InvalidStrokeSettlement)
             );
         }
+        // A forfeit after the opponent already finished leaves no winner-by-forfeit to name: the
+        // finisher keeps their score and the forfeiter ranks below them.
+        assert!(
+            commit(
+                (StrokePlace::First, StrokeCompletion::Holed),
+                (StrokePlace::Second, StrokeCompletion::GiveUp),
+            )
+            .is_ok()
+        );
         assert!(
             commit(
                 (StrokePlace::First, StrokeCompletion::GameTimeout),

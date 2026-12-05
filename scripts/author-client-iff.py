@@ -115,8 +115,13 @@ SERVER_TABLE_KINDS = {
     # (client 0x0151-0x0154, issue #8). Shipped verbatim; without them the daily lineup is empty.
     "QuestItem.iff": "quest_item",
     "QuestStuff.iff": "quest_stuff",
+    # Achievement definitions (client 0x0157, login 0x021D/0x021E, issue #9): each row lists the
+    # QuestStuff.iff objectives a player's achievement tracks. Shipped verbatim; without it the
+    # achievement window is empty and matches advance daily quests only.
+    "Achievement.iff": "achievement",
     # Cadie's Magic Box recipes and their weighted draws (client 0x0158, issue #19). Rows carry
     # no type id; the server keeps them by position. Without them every exchange is refused.
+    # Twenty tables, under the server's 24-file manifest bound.
     "CadieMagicBox.iff": "caddie_magic_box",
     "CadieMagicBoxRandom.iff": "caddie_magic_box_random",
 }

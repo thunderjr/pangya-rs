@@ -1,15 +1,22 @@
-//! PostgreSQL persistence for daily quests (issue #8).
+//! PostgreSQL persistence for daily quests (issue #8) and achievements (issue #9).
 //!
 //! The lifecycle follows SuperSS-Dev's `MgrDailyQuest` (`Game Server/UTIL/mgr_daily_quest.cpp`):
 //! one shared lineup per day, offered quests replaced when the day changes, counters created on
 //! accept, quests removed on dismiss and on reward. Every operation is one transaction under the
 //! account lock, so concurrent requests from one player serialize.
+//!
+//! Achievements share the tables with `kind = 'achievement'`, as SuperSS-Dev keeps daily quests
+//! and achievements in one `MgrAchievement` map (`Game Server/UTIL/mgr_achievement.cpp`). The
+//! daily quest operations touch `kind = 'daily'` rows only.
 
 use super::*;
 use pangya_domain::{
     DailyQuestRefresh, ItemStacking, MAX_QUEST_REQUEST_IDS, PlayerQuest, QuestCounter,
-    QuestObjective, QuestRewardGrant, QuestSubmitOutcome,
+    QuestCounterProgress, QuestKind, QuestObjective, QuestRewardGrant, QuestSubmitOutcome,
 };
+
+const DAILY: &str = "daily";
+const ACHIEVEMENT: &str = "achievement";
 
 fn to_u32(value: i64) -> Result<u32, RepositoryError> {
     u32::try_from(value).map_err(|_| RepositoryError::CorruptData)
@@ -25,56 +32,66 @@ fn request_ids(quest_ids: Vec<i64>) -> Result<Vec<i64>, RepositoryError> {
     Ok(ids)
 }
 
-/// Loads quests with their counters; `only` restricts the load to the named ids.
+type CounterRow = (i64, i64, i64, i64, i64, i64, Option<DateTime<Utc>>);
+
+/// Loads quests with their counters. `kind` restricts the load to daily quests or achievements,
+/// `only` to the named ids.
 async fn load_quests(
     connection: &mut PgConnection,
     account_id: AccountId,
+    kind: Option<&str>,
     only: Option<&[i64]>,
 ) -> Result<Vec<PlayerQuest>, RepositoryError> {
-    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id, quest_type_id, status FROM player_quests \
-         WHERE account_id = $1 AND ($2::BIGINT[] IS NULL OR id = ANY($2)) ORDER BY id",
+    let rows: Vec<(i64, i64, String, String)> = sqlx::query_as(
+        "SELECT id, quest_type_id, kind, status FROM player_quests \
+         WHERE account_id = $1 AND ($2::TEXT IS NULL OR kind = $2) \
+           AND ($3::BIGINT[] IS NULL OR id = ANY($3)) ORDER BY id",
     )
     .bind(account_id.get())
+    .bind(kind)
     .bind(only.map(<[i64]>::to_vec))
     .fetch_all(&mut *connection)
     .await
     .map_err(repository_db_error)?;
-    let counters: Vec<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT id, quest_id, objective_type_id, counter_type_id, value, target \
-         FROM player_quest_counters \
-         WHERE account_id = $1 AND ($2::BIGINT[] IS NULL OR quest_id = ANY($2)) ORDER BY id",
+    let counters: Vec<CounterRow> = sqlx::query_as(
+        "SELECT c.id, c.quest_id, c.objective_type_id, c.counter_type_id, c.value, c.target, \
+                c.cleared_at \
+         FROM player_quest_counters c \
+         JOIN player_quests q ON q.account_id = c.account_id AND q.id = c.quest_id \
+         WHERE c.account_id = $1 AND ($2::TEXT IS NULL OR q.kind = $2) \
+           AND ($3::BIGINT[] IS NULL OR c.quest_id = ANY($3)) ORDER BY c.id",
     )
     .bind(account_id.get())
+    .bind(kind)
     .bind(only.map(<[i64]>::to_vec))
     .fetch_all(&mut *connection)
     .await
     .map_err(repository_db_error)?;
+    let mut by_quest: BTreeMap<i64, Vec<QuestCounter>> = BTreeMap::new();
+    for (counter_id, quest_id, objective, counter_type, value, target, cleared_at) in counters {
+        by_quest.entry(quest_id).or_default().push(QuestCounter {
+            id: counter_id,
+            objective_type_id: to_u32(objective)?,
+            counter_type_id: to_u32(counter_type)?,
+            value: to_u32(value)?,
+            target: to_u32(target)?,
+            cleared_at: cleared_at.map(Into::into),
+        });
+    }
     rows.into_iter()
-        .map(|(id, quest_type_id, status)| {
-            let accepted = match status.as_str() {
-                "offered" => false,
-                "accepted" => true,
+        .map(|(id, quest_type_id, kind, status)| {
+            let (kind, accepted) = match (kind.as_str(), status.as_str()) {
+                (DAILY, "offered") => (QuestKind::Daily, false),
+                (DAILY, "accepted") => (QuestKind::Daily, true),
+                (ACHIEVEMENT, "active" | "completed") => (QuestKind::Achievement, true),
                 _ => return Err(RepositoryError::CorruptData),
             };
-            let counters = counters
-                .iter()
-                .filter(|counter| counter.1 == id)
-                .map(|&(counter_id, _, objective, counter_type, value, target)| {
-                    Ok(QuestCounter {
-                        id: counter_id,
-                        objective_type_id: to_u32(objective)?,
-                        counter_type_id: to_u32(counter_type)?,
-                        value: to_u32(value)?,
-                        target: to_u32(target)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, RepositoryError>>()?;
             Ok(PlayerQuest {
                 id,
+                kind,
                 quest_type_id: to_u32(quest_type_id)?,
                 accepted,
-                counters,
+                counters: by_quest.remove(&id).unwrap_or_default(),
             })
         })
         .collect()
@@ -129,7 +146,8 @@ impl PgRepository {
                 // SuperSS-Dev drops only the quests still pending acceptance
                 // (`mgr_daily_quest.cpp:444-451`); accepted ones carry over.
                 removed = sqlx::query_scalar(
-                    "DELETE FROM player_quests WHERE account_id = $1 AND status = 'offered' \
+                    "DELETE FROM player_quests \
+                     WHERE account_id = $1 AND kind = 'daily' AND status = 'offered' \
                      RETURNING id",
                 )
                 .bind(account_id.get())
@@ -165,7 +183,7 @@ impl PgRepository {
                 (refreshed_at, previous.and_then(|state| state.2))
             }
         };
-        let quests = load_quests(&mut transaction, account_id, None).await?;
+        let quests = load_quests(&mut transaction, account_id, Some(DAILY), None).await?;
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(DailyQuestRefresh {
             lineup: lineup
@@ -193,7 +211,7 @@ impl PgRepository {
         for id in ids {
             let row: Option<(i64, String)> = sqlx::query_as(
                 "SELECT quest_type_id, status FROM player_quests \
-                 WHERE account_id = $1 AND id = $2 FOR UPDATE",
+                 WHERE account_id = $1 AND id = $2 AND kind = 'daily' FOR UPDATE",
             )
             .bind(account_id.get())
             .bind(id)
@@ -252,7 +270,8 @@ impl PgRepository {
             .await
             .map_err(repository_db_error)?;
         }
-        let quests = load_quests(&mut transaction, account_id, Some(&accepted)).await?;
+        let quests =
+            load_quests(&mut transaction, account_id, Some(DAILY), Some(&accepted)).await?;
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(quests)
     }
@@ -265,13 +284,15 @@ impl PgRepository {
         let ids = request_ids(quest_ids)?;
         let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
         lock_active_account(&mut transaction, account_id).await?;
-        let quests = load_quests(&mut transaction, account_id, Some(&ids)).await?;
-        sqlx::query("DELETE FROM player_quests WHERE account_id = $1 AND id = ANY($2)")
-            .bind(account_id.get())
-            .bind(&ids)
-            .execute(&mut *transaction)
-            .await
-            .map_err(repository_db_error)?;
+        let quests = load_quests(&mut transaction, account_id, Some(DAILY), Some(&ids)).await?;
+        sqlx::query(
+            "DELETE FROM player_quests WHERE account_id = $1 AND kind = 'daily' AND id = ANY($2)",
+        )
+        .bind(account_id.get())
+        .bind(&ids)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(quests)
     }
@@ -288,7 +309,7 @@ impl PgRepository {
         }
         let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
         lock_active_account(&mut transaction, account_id).await?;
-        let quests = load_quests(&mut transaction, account_id, Some(&ids)).await?;
+        let quests = load_quests(&mut transaction, account_id, Some(DAILY), Some(&ids)).await?;
         // Unlike SuperSS-Dev, which pays any quest the client names (`mgr_daily_quest.cpp:293`),
         // a reward is paid only for an accepted quest whose every counter reached its target.
         if quests.len() != ids.len() || !quests.iter().all(PlayerQuest::is_complete) {
@@ -356,13 +377,153 @@ impl PgRepository {
                 ));
             }
         }
-        sqlx::query("DELETE FROM player_quests WHERE account_id = $1 AND id = ANY($2)")
-            .bind(account_id.get())
-            .bind(&ids)
-            .execute(&mut *transaction)
-            .await
-            .map_err(repository_db_error)?;
+        sqlx::query(
+            "DELETE FROM player_quests WHERE account_id = $1 AND kind = 'daily' AND id = ANY($2)",
+        )
+        .bind(account_id.get())
+        .bind(&ids)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
         transaction.commit().await.map_err(repository_db_error)?;
         Ok(QuestSubmitOutcome::Rewarded { quests, granted })
+    }
+
+    pub(crate) async fn ensure_achievements_inner(
+        &self,
+        account_id: AccountId,
+        achievements: Vec<(u32, Vec<QuestObjective>)>,
+    ) -> Result<(), RepositoryError> {
+        if achievements.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, account_id).await?;
+        // SuperSS-Dev creates every achievement once, when the player has none
+        // (`mgr_achievement.cpp:94-123`); catalog rows added later are not back-filled.
+        let existing: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM player_quests \
+             WHERE account_id = $1 AND kind = 'achievement')",
+        )
+        .bind(account_id.get())
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        if existing {
+            return Ok(());
+        }
+        let type_ids: Vec<i64> = achievements
+            .iter()
+            .map(|(type_id, _)| i64::from(*type_id))
+            .collect();
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "INSERT INTO player_quests (account_id, quest_type_id, server_day, status, kind) \
+             SELECT $1, type_id, 0, 'active', 'achievement' \
+             FROM UNNEST($2::BIGINT[]) WITH ORDINALITY AS t(type_id, position) \
+             ORDER BY position RETURNING id",
+        )
+        .bind(account_id.get())
+        .bind(&type_ids)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        if ids.len() != achievements.len() {
+            return Err(RepositoryError::CorruptData);
+        }
+        let mut quest_ids = Vec::new();
+        let mut objective_ids = Vec::new();
+        let mut counter_ids = Vec::new();
+        let mut targets = Vec::new();
+        // The sequence hands out ids in the SELECT's order, so sorted ids follow the catalog's.
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        for (quest_id, (_, objectives)) in sorted.iter().zip(&achievements) {
+            for objective in objectives {
+                if objective.target == 0 {
+                    return Err(RepositoryError::CorruptData);
+                }
+                quest_ids.push(*quest_id);
+                objective_ids.push(i64::from(objective.objective_type_id));
+                counter_ids.push(i64::from(objective.counter_type_id));
+                targets.push(i64::from(objective.target));
+            }
+        }
+        sqlx::query(
+            "INSERT INTO player_quest_counters \
+             (account_id, quest_id, objective_type_id, counter_type_id, target) \
+             SELECT $1, quest_id, objective_type_id, counter_type_id, target \
+             FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[]) \
+                  WITH ORDINALITY AS t(quest_id, objective_type_id, counter_type_id, target, position) \
+             ORDER BY position",
+        )
+        .bind(account_id.get())
+        .bind(&quest_ids)
+        .bind(&objective_ids)
+        .bind(&counter_ids)
+        .bind(&targets)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)
+    }
+
+    pub(crate) async fn load_quest_progress_inner(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Vec<PlayerQuest>, RepositoryError> {
+        let mut connection = self.pool.acquire().await.map_err(repository_db_error)?;
+        load_quests(&mut connection, account_id, None, None).await
+    }
+
+    pub(crate) async fn apply_quest_progress_inner(
+        &self,
+        account_id: AccountId,
+        progress: Vec<QuestCounterProgress>,
+    ) -> Result<(), RepositoryError> {
+        if progress.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, account_id).await?;
+        let mut touched = Vec::new();
+        for update in &progress {
+            // A counter that already moved (a second connection, a dismissed quest) keeps its
+            // value: the update applies only from the value it was computed against.
+            let quest_id: Option<i64> = sqlx::query_scalar(
+                "UPDATE player_quest_counters \
+                 SET value = $4, \
+                     cleared_at = CASE WHEN $5 THEN COALESCE(cleared_at, now()) ELSE cleared_at END \
+                 WHERE account_id = $1 AND id = $2 AND value = $3 AND cleared_at IS NULL \
+                 RETURNING quest_id",
+            )
+            .bind(account_id.get())
+            .bind(update.counter_id)
+            .bind(i64::from(update.before))
+            .bind(i64::from(update.after))
+            .bind(update.cleared)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?;
+            if let Some(quest_id) = quest_id {
+                touched.push(quest_id);
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        // An achievement is concluded once every objective cleared (`sys_achievement.cpp:851-860`).
+        sqlx::query(
+            "UPDATE player_quests q SET status = 'completed' \
+             WHERE q.account_id = $1 AND q.id = ANY($2) AND q.kind = 'achievement' \
+               AND q.status = 'active' \
+               AND NOT EXISTS (SELECT 1 FROM player_quest_counters c \
+                               WHERE c.account_id = q.account_id AND c.quest_id = q.id \
+                                 AND c.cleared_at IS NULL)",
+        )
+        .bind(account_id.get())
+        .bind(&touched)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)
     }
 }

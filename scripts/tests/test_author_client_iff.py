@@ -138,6 +138,8 @@ class AuthorClientIffTests(unittest.TestCase):
                 "Enchant.iff": 16,
                 "QuestItem.iff": 196,
                 "QuestStuff.iff": 192,
+                # The PAK table's real 1,512-byte records (issue #9).
+                "Achievement.iff": 1512,
                 # The PAK's real Magic Box widths (issue #19).
                 "CadieMagicBox.iff": 140,
                 "CadieMagicBoxRandom.iff": 16,
@@ -166,6 +168,10 @@ class AuthorClientIffTests(unittest.TestCase):
                 self.assertIn(f'filename = "{filename}"', (server_dir / "manifest.toml").read_text())
                 self.assertIn(f'kind = "{kind}"', (server_dir / "manifest.toml").read_text())
             self.assertIn("record_size = 196", (server_dir / "manifest.toml").read_text())
+            # Achievement definitions ship with every publish (issue #9).
+            self.assertIn('filename = "Achievement.iff"', (server_dir / "manifest.toml").read_text())
+            self.assertIn('kind = "achievement"', (server_dir / "manifest.toml").read_text())
+            self.assertIn("record_size = 1512", (server_dir / "manifest.toml").read_text())
             # Magic Box tables ship with every publish (issue #19).
             for filename, kind in (
                 ("CadieMagicBox.iff", "caddie_magic_box"),
