@@ -6,13 +6,41 @@
 //! has no reply. Neither closes the session: a refusal is `0x0093 {1}`, a bad notice is ignored.
 
 use super::*;
-use pangya_domain::{CaddieFeeOutcome, InventoryItemId, OwnedCaddie};
-use pangya_protocol::{RetailCaddieHolidayNotice, RetailCaddieHolidayPaid, RetailCaddieHolidayPay};
+use pangya_domain::{
+    CaddieFeeOutcome, InventoryItemId, MagicBoxExchange, MagicBoxIngredient, MagicBoxOutcome,
+    OwnedCaddie,
+};
+use pangya_protocol::{
+    RETAIL_MAGIC_BOX_FAILED, RetailCaddieHolidayNotice, RetailCaddieHolidayPaid,
+    RetailCaddieHolidayPay, RetailMagicBoxExchange, RetailMagicBoxResult,
+};
+
+/// Most times one Magic Box request may run its recipe. The client's spinner stops well below
+/// this; the bound only keeps the quantity arithmetic small.
+const MAX_MAGIC_BOX_EXCHANGES: u32 = 999;
+
+/// Picks one draw by weight; `None` for an empty or weightless table.
+pub(crate) fn weighted_draw(draws: &[(u32, u32, u32)], roll: u64) -> Option<(u32, u32)> {
+    let total: u64 = draws.iter().map(|draw| u64::from(draw.2)).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut point = roll % total;
+    for &(type_id, quantity, rate) in draws {
+        let rate = u64::from(rate);
+        if point < rate {
+            return Some((type_id, quantity));
+        }
+        point -= rate;
+    }
+    None
+}
 
 /// Client caddie lifecycle opcodes.
-pub(crate) const RETAIL_CADDIE_OPCODES: [u16; 2] = [
+pub(crate) const RETAIL_CADDIE_OPCODES: [u16; 3] = [
     <RetailCaddieHolidayPay as DecodePacket>::OPCODE,
     <RetailCaddieHolidayNotice as DecodePacket>::OPCODE,
+    <RetailMagicBoxExchange as DecodePacket>::OPCODE,
 ];
 
 /// One owned caddie as the wire carries it at `now`.
@@ -60,6 +88,11 @@ where
         payload: &[u8],
     ) -> Result<(), GameRuntimeError> {
         let profile = &CompatibilityProfile::US_852;
+        if opcode == <RetailMagicBoxExchange as DecodePacket>::OPCODE {
+            return self
+                .handle_retail_magic_box(framed, account_id, payload)
+                .await;
+        }
         if opcode == <RetailCaddieHolidayNotice as DecodePacket>::OPCODE {
             let Ok(request) = decode_packet_payload::<RetailCaddieHolidayNotice>(
                 payload,
@@ -132,5 +165,143 @@ where
                 self.send(framed, &refused).await
             }
         }
+    }
+
+    /// Validates a `0x0158` request against its recipe: every recipe slot is named in order
+    /// with the recipe's item (`channel.cpp:7010-7014`), the recipe is active and in its date
+    /// window, and the grant is drawn or fixed (`:7077-7120`). The player's level is not
+    /// checked: this server does not hold one yet.
+    fn magic_box_exchange(&self, request: &RetailMagicBoxExchange) -> Option<MagicBoxExchange> {
+        if !(1..=MAX_MAGIC_BOX_EXCHANGES).contains(&request.exchanges) {
+            return None;
+        }
+        let recipe = self.catalog.magic_box_recipe(request.recipe)?;
+        let now = i64::from(unix_seconds(self.clock.now()));
+        if !recipe.active || !recipe.available_at(now) {
+            return None;
+        }
+        let wanted: Vec<_> = recipe
+            .ingredients
+            .iter()
+            .filter(|(type_id, _)| *type_id != 0)
+            .collect();
+        if wanted.len() != request.ingredients.len() {
+            return None;
+        }
+        let mut ingredients = Vec::with_capacity(wanted.len());
+        for (&(type_id, quantity), named) in wanted.into_iter().zip(&request.ingredients) {
+            if named.type_id != type_id || quantity == 0 {
+                return None;
+            }
+            ingredients.push(MagicBoxIngredient {
+                inventory_id: InventoryItemId::new(i64::from(named.inventory_id)).ok()?,
+                type_id,
+                quantity: quantity.checked_mul(request.exchanges)?,
+            });
+        }
+        let (grant_type, grant_quantity) = if recipe.random_box == 0 {
+            (
+                recipe.receive.0,
+                recipe.receive.1.checked_mul(request.exchanges)?,
+            )
+        } else {
+            // A random recipe draws once however many times it runs, as the reference does.
+            weighted_draw(
+                &self.catalog.magic_box_draws(recipe.random_box),
+                OsRng.next_u64(),
+            )?
+        };
+        let grant = *self.catalog.item_definition(ItemTypeId::new(grant_type))?;
+        Some(MagicBoxExchange {
+            recipe: recipe.sequence,
+            exchanges: request.exchanges,
+            ingredients,
+            grant,
+            grant_quantity,
+        })
+    }
+
+    /// Handles `0x0158`: the item changes as `0x0216`, then `0x022F`; any refusal is
+    /// `0x022F` with SuperSS-Dev's default error code and nothing changed.
+    async fn handle_retail_magic_box(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        let refused = RetailMagicBoxResult::Refused(RETAIL_MAGIC_BOX_FAILED);
+        let Ok(request) = decode_packet_payload::<RetailMagicBoxExchange>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) else {
+            return self.send(framed, &refused).await;
+        };
+        let Some(exchange) = self.magic_box_exchange(&request) else {
+            tracing::debug!(recipe = request.recipe, "magic box exchange refused");
+            return self.send(framed, &refused).await;
+        };
+        let (removed, granted) = match self
+            .repository
+            .exchange_magic_box(account_id, exchange)
+            .await
+        {
+            Ok(MagicBoxOutcome::Exchanged { removed, granted }) => (removed, granted),
+            Ok(MagicBoxOutcome::Refused) => return self.send(framed, &refused).await,
+            Err(error) => {
+                tracing::warn!(?error, "magic box exchange could not be saved");
+                return self.send(framed, &refused).await;
+            }
+        };
+        let wire = |id: InventoryItemId| u32::try_from(id.get()).unwrap_or(0);
+        let change = |item: &pangya_domain::InventoryQuantityChange| RetailStatusChange {
+            type_id: item.type_id,
+            id: wire(item.inventory_id),
+            before: item.before,
+            after: item.after,
+            delta: i32::try_from(i64::from(item.after) - i64::from(item.before)).unwrap_or(0),
+        };
+        let mut changes: Vec<_> = removed.iter().map(change).collect();
+        changes.push(change(&granted));
+        self.send(
+            framed,
+            &RetailStatusUpdate {
+                status_date_unix_time: unix_seconds(self.clock.now()),
+                changes,
+            },
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailMagicBoxResult::Exchanged {
+                recipe: request.recipe,
+                type_id: granted.type_id,
+                inventory_id: wire(granted.inventory_id),
+                quantity: granted.after - granted.before,
+                quantity_after: granted.after,
+            },
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_follow_their_weights() {
+        let draws = [(1, 1, 10), (2, 3, 0), (3, 1, 30)];
+        assert_eq!(weighted_draw(&draws, 0), Some((1, 1)));
+        assert_eq!(weighted_draw(&draws, 9), Some((1, 1)));
+        assert_eq!(
+            weighted_draw(&draws, 10),
+            Some((3, 1)),
+            "a zero weight is never drawn"
+        );
+        assert_eq!(weighted_draw(&draws, 39), Some((3, 1)));
+        assert_eq!(weighted_draw(&draws, 40), Some((1, 1)), "the roll wraps");
+        assert_eq!(weighted_draw(&[], 5), None);
+        assert_eq!(weighted_draw(&[(1, 1, 0)], 5), None);
     }
 }

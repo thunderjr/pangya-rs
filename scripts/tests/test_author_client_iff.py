@@ -134,7 +134,14 @@ class AuthorClientIffTests(unittest.TestCase):
             # from a separately edited copy.
             # Server-only tables are written at their real client widths, narrower than any
             # priced shop record, so the unpriced path is exercised as a real publish runs it.
-            server_only_widths = {"Enchant.iff": 16, "QuestItem.iff": 196, "QuestStuff.iff": 192}
+            server_only_widths = {
+                "Enchant.iff": 16,
+                "QuestItem.iff": 196,
+                "QuestStuff.iff": 192,
+                # The PAK's real Magic Box widths (issue #19).
+                "CadieMagicBox.iff": 140,
+                "CadieMagicBoxRandom.iff": 16,
+            }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":
                     continue
@@ -159,6 +166,14 @@ class AuthorClientIffTests(unittest.TestCase):
                 self.assertIn(f'filename = "{filename}"', (server_dir / "manifest.toml").read_text())
                 self.assertIn(f'kind = "{kind}"', (server_dir / "manifest.toml").read_text())
             self.assertIn("record_size = 196", (server_dir / "manifest.toml").read_text())
+            # Magic Box tables ship with every publish (issue #19).
+            for filename, kind in (
+                ("CadieMagicBox.iff", "caddie_magic_box"),
+                ("CadieMagicBoxRandom.iff", "caddie_magic_box_random"),
+            ):
+                self.assertIn(f'filename = "{filename}"', (server_dir / "manifest.toml").read_text())
+                self.assertIn(f'kind = "{kind}"', (server_dir / "manifest.toml").read_text())
+            self.assertIn("record_size = 140", (server_dir / "manifest.toml").read_text())
             self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 24)
 
             retail_pak = author.build_retail_pak(

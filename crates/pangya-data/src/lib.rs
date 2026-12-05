@@ -184,6 +184,80 @@ pub const CLIENT_PAK_QUEST_STUFF_ENTRIES_OFFSET: usize = 0xa8;
 /// Entry slots in a `QuestStuff.iff` record.
 pub const CLIENT_QUEST_STUFF_SLOTS: usize = 5;
 
+/// Record width of `CadieMagicBox.iff`: SuperSS-Dev's `IFF::CadieMagicBox`
+/// (`Projeto IOCP/TYPE/data_iff.h:644-666`) — `seq`, `active`, `setor`, `character`, `level`,
+/// one unknown word, `item_receive { typeid, qntd }`, `item_trade { typeid[4], qntd[4] }`,
+/// `box_random_id`, `name[40]`, then the start and end `SYSTEMTIME`s.
+pub const CLIENT_MAGIC_BOX_RECORD_BYTES: usize = 140;
+/// Record width of `CadieMagicBoxRandom.iff`: `id, typeid, qntd, rate` (`data_iff.h:668-677`).
+pub const CLIENT_MAGIC_BOX_DRAW_RECORD_BYTES: usize = 16;
+/// Ingredient slots in a Magic Box recipe.
+pub const MAGIC_BOX_INGREDIENT_SLOTS: usize = 4;
+
+/// One Cadie's Magic Box recipe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MagicBoxRecipe {
+    /// One-based recipe number; the client asks for it zero-based.
+    pub sequence: u32,
+    /// Offered at all.
+    pub active: bool,
+    /// Minimum player level.
+    pub level: u32,
+    /// Item and quantity one exchange gives, when the recipe is not random.
+    pub receive: (u32, u32),
+    /// Ingredients as `(catalog id, quantity)`, zero ids unused, in slot order.
+    pub ingredients: [(u32, u32); MAGIC_BOX_INGREDIENT_SLOTS],
+    /// Draw table id, zero for a fixed recipe.
+    pub random_box: u32,
+    /// Offered from, as Unix seconds, when the recipe is time-limited.
+    pub available_from: Option<i64>,
+    /// Offered until, as Unix seconds, when the recipe is time-limited.
+    pub available_until: Option<i64>,
+}
+
+impl MagicBoxRecipe {
+    /// Whether the recipe is offered at `unix_seconds` (SuperSS-Dev `betweenTimeSystem`,
+    /// `channel.cpp:7029-7031`).
+    #[must_use]
+    pub fn available_at(&self, unix_seconds: i64) -> bool {
+        self.available_from.is_none_or(|from| unix_seconds >= from)
+            && self
+                .available_until
+                .is_none_or(|until| unix_seconds <= until)
+    }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// A Windows `SYSTEMTIME` at `offset` as Unix seconds; `None` for the all-zero "no date".
+fn system_time_at(record: &[u8], offset: usize) -> Option<i64> {
+    let field = |index: usize| -> Option<i64> {
+        let at = offset + 2 * index;
+        Some(i64::from(u16::from_le_bytes(
+            record.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let year = field(0)?;
+    if year == 0 {
+        return None;
+    }
+    let (month, day) = (field(1)?, field(3)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let seconds = field(4)? * 3600 + field(5)? * 60 + field(6)?;
+    Some(days_from_civil(year, month, day) * 86_400 + seconds)
+}
+
 /// Record width of the PAK `Caddie.iff`: SuperSS-Dev's `IFF::Caddie` after a 168-byte base,
 /// `valor_mensal` first (`Projeto IOCP/TYPE/data_iff.h:620-626`).
 pub const CLIENT_PAK_CADDIE_RECORD_BYTES: usize = 224;
@@ -283,6 +357,12 @@ pub enum CatalogKind {
     QuestItem,
     /// Quest objectives and reward bundles (`QuestStuff.iff`). Not an item family; optional.
     QuestStuff,
+    /// Cadie's Magic Box recipes (`CadieMagicBox.iff`). Not an item family and not keyed by a
+    /// type id: rows are kept in table order. Optional; without it every exchange is refused.
+    CaddieMagicBox,
+    /// The weighted draws a random Magic Box recipe chooses from (`CadieMagicBoxRandom.iff`),
+    /// kept in table order. Optional.
+    CaddieMagicBoxRandom,
 }
 
 /// One versioned manifest entry.
@@ -488,7 +568,11 @@ impl Catalog {
                 return Err(CatalogError::Digest);
             }
             let parsed = parse_iff_bytes_for_schema(manifest.manifest_version, entry, &bytes)?;
-            if parsed.keys().any(|type_id| !type_ids.insert(*type_id)) {
+            // Magic Box rows are keyed by table position, not by a type id, so they take no part
+            // in catalog-wide type id uniqueness.
+            if !entry.kind.is_positional()
+                && parsed.keys().any(|type_id| !type_ids.insert(*type_id))
+            {
                 return Err(CatalogError::DuplicateTypeId);
             }
             records.insert(entry.kind, parsed);
@@ -574,6 +658,7 @@ impl Catalog {
         self.0
             .records
             .iter()
+            .filter(|(kind, _)| !kind.is_positional())
             .find_map(|(kind, table)| table.get(&type_id.get()).map(|record| (*kind, record)))
     }
 
@@ -582,6 +667,7 @@ impl Catalog {
         self.0
             .records
             .iter()
+            .filter(|(kind, _)| !kind.is_positional())
             .flat_map(|(kind, table)| table.values().map(move |record| (*kind, record)))
     }
 
@@ -700,6 +786,60 @@ impl Catalog {
             objectives,
             rewards,
         })
+    }
+
+    /// The Magic Box recipe the client names by its zero-based index. SuperSS-Dev looks the row
+    /// up by position and requires its `seq` to be the index plus one
+    /// (`Game Server/GAME/channel.cpp:6995-7008`).
+    #[must_use]
+    pub fn magic_box_recipe(&self, index: u16) -> Option<MagicBoxRecipe> {
+        let record = self
+            .0
+            .records
+            .get(&CatalogKind::CaddieMagicBox)?
+            .get(&u32::from(index))?;
+        let row: &[u8] = &record.opaque;
+        if row.len() != CLIENT_MAGIC_BOX_RECORD_BYTES {
+            return None;
+        }
+        let word = |offset: usize| le_u32(row, offset).ok();
+        let sequence = word(0)?;
+        if sequence != u32::from(index) + 1 {
+            return None;
+        }
+        let mut ingredients = [(0, 0); MAGIC_BOX_INGREDIENT_SLOTS];
+        for (slot, ingredient) in ingredients.iter_mut().enumerate() {
+            *ingredient = (word(32 + 4 * slot)?, word(48 + 4 * slot)?);
+        }
+        Some(MagicBoxRecipe {
+            sequence,
+            active: word(4)? != 0,
+            level: word(16)?,
+            receive: (word(24)?, word(28)?),
+            ingredients,
+            random_box: word(64)?,
+            available_from: system_time_at(row, 108),
+            available_until: system_time_at(row, 124),
+        })
+    }
+
+    /// The weighted draws of one random Magic Box recipe as `(catalog id, quantity, rate)`, in
+    /// table order (`CadieMagicBoxRandom.iff`; `channel.cpp:7077-7096`).
+    #[must_use]
+    pub fn magic_box_draws(&self, box_id: u32) -> Vec<(u32, u32, u32)> {
+        self.0
+            .records
+            .get(&CatalogKind::CaddieMagicBoxRandom)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|record| record.opaque.len() == CLIENT_MAGIC_BOX_DRAW_RECORD_BYTES)
+            .filter_map(|record| {
+                let row: &[u8] = &record.opaque;
+                let word = |offset: usize| le_u32(row, offset).ok();
+                (word(0)? == box_id).then_some((word(4)?, word(8)?, word(12)?))
+            })
+            .filter(|(type_id, quantity, rate)| *type_id != 0 && *quantity > 0 && *rate > 0)
+            .collect()
     }
 
     /// Every caddie with a monthly fee, by catalog id (`Caddie.iff` `valor_mensal`).
@@ -1038,7 +1178,9 @@ fn client_definition(
         | CatalogKind::Course
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
-        | CatalogKind::QuestStuff => return Ok(None),
+        | CatalogKind::QuestStuff
+        | CatalogKind::CaddieMagicBox
+        | CatalogKind::CaddieMagicBoxRandom => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -1137,6 +1279,13 @@ pub enum CatalogPricing {
 }
 
 impl CatalogKind {
+    /// Whether rows are kept by table position rather than by type id: the Magic Box tables,
+    /// whose rows carry no type id. Such rows are never items.
+    #[must_use]
+    pub const fn is_positional(self) -> bool {
+        matches!(self, Self::CaddieMagicBox | Self::CaddieMagicBoxRandom)
+    }
+
     /// The client table this family is authored from, when the family is authorable at all.
     ///
     /// `scripts/author-client-iff.py` names its tables by filename and this server names them
@@ -1151,9 +1300,13 @@ impl CatalogKind {
     #[must_use]
     pub const fn authorable_client_table(self) -> Option<&'static str> {
         match self {
-            Self::Character | Self::Course | Self::Enchant | Self::QuestItem | Self::QuestStuff => {
-                None
-            }
+            Self::Character
+            | Self::Course
+            | Self::Enchant
+            | Self::QuestItem
+            | Self::QuestStuff
+            | Self::CaddieMagicBox
+            | Self::CaddieMagicBoxRandom => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -1199,6 +1352,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         // bits; measured across every row of the U.S. 851 tables.
         CatalogKind::QuestItem => &[0x78],
         CatalogKind::QuestStuff => &[0x74],
+        // Not type-id keyed; `parse_client_iff` reads them as plain rows.
+        CatalogKind::CaddieMagicBox | CatalogKind::CaddieMagicBoxRandom => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -1246,6 +1401,32 @@ pub fn parse_client_iff_bytes(
     }
     let tags = client_family_tags(entry.kind);
     let mut records = BTreeMap::new();
+    if matches!(
+        entry.kind,
+        CatalogKind::CaddieMagicBox | CatalogKind::CaddieMagicBoxRandom
+    ) {
+        // These rows have no type id: a recipe begins with its sequence number and a draw
+        // with its box id, which repeats. Each row is kept whole under its table position.
+        for (index, record) in bytes[IFF_HEADER_BYTES..]
+            .chunks_exact(entry.record_size)
+            .enumerate()
+        {
+            let index = u32::try_from(index).map_err(|_| CatalogError::Structure)?;
+            records.insert(
+                index,
+                CatalogRecord {
+                    type_id: ItemTypeId::new(index),
+                    opaque: Arc::from(record),
+                    local_course_par: None,
+                    definition: None,
+                    character_part_slot: None,
+                    name: None,
+                    icon: None,
+                },
+            );
+        }
+        return Ok(records);
+    }
     for record in bytes[IFF_HEADER_BYTES..].chunks_exact(entry.record_size) {
         // A zero at offset zero marks an inactive row. Real tables carry them throughout,
         // and their type IDs are sentinels that do not respect family tagging, so they are
@@ -1321,7 +1502,9 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::SetItem
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
-        | CatalogKind::QuestStuff => return Err(CatalogError::Manifest),
+        | CatalogKind::QuestStuff
+        | CatalogKind::CaddieMagicBox
+        | CatalogKind::CaddieMagicBoxRandom => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -1386,7 +1569,9 @@ fn parse_v2_definition(
         | CatalogKind::SetItem
         | CatalogKind::Enchant
         | CatalogKind::QuestItem
-        | CatalogKind::QuestStuff => return Err(CatalogError::Manifest),
+        | CatalogKind::QuestStuff
+        | CatalogKind::CaddieMagicBox
+        | CatalogKind::CaddieMagicBoxRandom => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -1600,6 +1785,9 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::Enchant => 15,
         CatalogKind::QuestItem => 16,
         CatalogKind::QuestStuff => 17,
+        // 18 is `Achievement` (#77).
+        CatalogKind::CaddieMagicBox => 19,
+        CatalogKind::CaddieMagicBoxRandom => 20,
     }
 }
 

@@ -187,6 +187,8 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "enchant" => Ok(CatalogKind::Enchant),
         "quest_item" => Ok(CatalogKind::QuestItem),
         "quest_stuff" => Ok(CatalogKind::QuestStuff),
+        "caddie_magic_box" => Ok(CatalogKind::CaddieMagicBox),
+        "caddie_magic_box_random" => Ok(CatalogKind::CaddieMagicBoxRandom),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -210,6 +212,8 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::Enchant => "enchant",
         CatalogKind::QuestItem => "quest_item",
         CatalogKind::QuestStuff => "quest_stuff",
+        CatalogKind::CaddieMagicBox => "caddie_magic_box",
+        CatalogKind::CaddieMagicBoxRandom => "caddie_magic_box_random",
     }
 }
 
@@ -247,6 +251,9 @@ mod tests {
             "enchant",
             "quest_item",
             "quest_stuff",
+            // Cadie's Magic Box recipes and draws (#19).
+            "caddie_magic_box",
+            "caddie_magic_box_random",
         ] {
             let kind = parse_kind(name).expect("known kind");
             assert_eq!(kind_text(kind), name);

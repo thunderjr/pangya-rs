@@ -5,6 +5,9 @@
 //! is answered by `0x0093`; client `0x006B` sets the "tell me before the holiday" flag and has no
 //! reply. K4T names `0x006B` `PLAYER_REQUEST_CADDIE_RENEW`
 //! (`Src/Py_Game/Py_Game/Defines/PangyaEnums.cs:746`).
+//!
+//! Cadie's Magic Box is PacketDoc's (`client/0158.ksy`, `server/022f.ksy`) with SuperSS-Dev's
+//! field meanings (`channel.cpp:6960-7240`).
 
 use crate::{
     CompatibilityProfile, DecodePacket, EncodePacket, PacketDecodeError, PacketEncodeError,
@@ -105,6 +108,119 @@ impl EncodePacket for RetailCaddieHolidayPaid {
     }
 }
 
+/// Most ingredients a Magic Box recipe takes (`channel.cpp:6984-6986`).
+pub const MAX_RETAIL_MAGIC_BOX_INGREDIENTS: usize = 4;
+
+/// One Magic Box ingredient the client names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailMagicBoxIngredient {
+    /// Catalog id.
+    pub type_id: u32,
+    /// Inventory id.
+    pub inventory_id: u32,
+}
+
+/// Client `0x0158`: run a Cadie's Magic Box recipe `exchanges` times.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailMagicBoxExchange {
+    /// Zero-based recipe index.
+    pub recipe: u16,
+    /// Times to run it.
+    pub exchanges: u32,
+    /// Ingredients in recipe slot order.
+    pub ingredients: Vec<RetailMagicBoxIngredient>,
+}
+
+impl DecodePacket for RetailMagicBoxExchange {
+    const OPCODE: u16 = 0x0158;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let recipe = reader.u16_le()?;
+        let exchanges = reader.u32_le()?;
+        let count = usize::from(reader.u8()?);
+        if count > MAX_RETAIL_MAGIC_BOX_INGREDIENTS {
+            return Err(reader.invalid("too many magic box ingredients"));
+        }
+        let ingredients = (0..count)
+            .map(|_| {
+                Ok(RetailMagicBoxIngredient {
+                    type_id: reader.u32_le()?,
+                    inventory_id: reader.u32_le()?,
+                })
+            })
+            .collect::<Result<Vec<_>, PacketDecodeError>>()?;
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("magic box request has trailing bytes"));
+        }
+        Ok(Self {
+            recipe,
+            exchanges,
+            ingredients,
+        })
+    }
+}
+
+/// SuperSS-Dev's default Magic Box refusal code (`channel.cpp:7236`).
+pub const RETAIL_MAGIC_BOX_FAILED: u32 = 5_200_450;
+
+/// Server `0x022F`, the Magic Box result. Success is `0:u32, recipe:u32, 1:u32, typeid, id,
+/// quantity added, quantity after, flag:u32`; a refusal is the error code alone
+/// (`channel.cpp:7212-7237`; PacketDoc `server/022f.ksy`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailMagicBoxResult {
+    /// The item granted.
+    Exchanged {
+        /// Zero-based recipe index, as the client sent it.
+        recipe: u16,
+        /// Granted catalog id.
+        type_id: u32,
+        /// Granted inventory id.
+        inventory_id: u32,
+        /// Quantity added.
+        quantity: u32,
+        /// Quantity of that row afterwards.
+        quantity_after: u32,
+    },
+    /// Nothing changed.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailMagicBoxResult {
+    const OPCODE: u16 = 0x022F;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Exchanged {
+                recipe,
+                type_id,
+                inventory_id,
+                quantity,
+                quantity_after,
+            } => {
+                writer.u32_le(0);
+                writer.u32_le(u32::from(*recipe));
+                writer.u32_le(1);
+                writer.u32_le(*type_id);
+                writer.u32_le(*inventory_id);
+                writer.u32_le(*quantity);
+                writer.u32_le(*quantity_after);
+                writer.u32_le(0);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +283,69 @@ mod tests {
         .expect("encodes")
         .to_vec();
         assert_eq!(refused, vec![1]);
+    }
+
+    #[test]
+    fn magic_box_request_reads_recipe_count_and_ingredients() {
+        let mut payload = vec![4, 0, 2, 0, 0, 0, 2];
+        for value in [0x1800_000e_u32, 11, 0x1800_0000, 12] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        let request = RetailMagicBoxExchange::decode(
+            &mut reader(&payload, 0x0158),
+            &CompatibilityProfile::US_852,
+        )
+        .expect("decodes");
+        assert_eq!((request.recipe, request.exchanges), (4, 2));
+        assert_eq!(
+            request.ingredients,
+            vec![
+                RetailMagicBoxIngredient {
+                    type_id: 0x1800_000e,
+                    inventory_id: 11
+                },
+                RetailMagicBoxIngredient {
+                    type_id: 0x1800_0000,
+                    inventory_id: 12
+                },
+            ]
+        );
+        let mut five = vec![0, 0, 1, 0, 0, 0, 5];
+        five.extend_from_slice(&[0; 40]);
+        assert!(
+            RetailMagicBoxExchange::decode(
+                &mut reader(&five, 0x0158),
+                &CompatibilityProfile::US_852
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn magic_box_result_matches_the_documented_layout() {
+        let body = encode_packet_payload(
+            &RetailMagicBoxResult::Exchanged {
+                recipe: 4,
+                type_id: 0x0800_0832,
+                inventory_id: 99,
+                quantity: 1,
+                quantity_after: 1,
+            },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encodes")
+        .to_vec();
+        let words: Vec<u8> = [0_u32, 4, 1, 0x0800_0832, 99, 1, 1, 0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(body, words);
+        let refused = encode_packet_payload(
+            &RetailMagicBoxResult::Refused(RETAIL_MAGIC_BOX_FAILED),
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encodes")
+        .to_vec();
+        assert_eq!(refused, RETAIL_MAGIC_BOX_FAILED.to_le_bytes().to_vec());
     }
 }

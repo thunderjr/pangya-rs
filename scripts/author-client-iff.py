@@ -113,9 +113,12 @@ SERVER_TABLE_KINDS = {
     "Enchant.iff": "enchant",
     # Not shop tables either: daily quest definitions and their objectives/reward bundles
     # (client 0x0151-0x0154, issue #8). Shipped verbatim; without them the daily lineup is empty.
-    # Seventeen tables, under the server's 24-file manifest bound.
     "QuestItem.iff": "quest_item",
     "QuestStuff.iff": "quest_stuff",
+    # Cadie's Magic Box recipes and their weighted draws (client 0x0158, issue #19). Rows carry
+    # no type id; the server keeps them by position. Without them every exchange is refused.
+    "CadieMagicBox.iff": "caddie_magic_box",
+    "CadieMagicBoxRandom.iff": "caddie_magic_box_random",
 }
 
 

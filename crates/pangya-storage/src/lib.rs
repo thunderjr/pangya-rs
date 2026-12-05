@@ -52,6 +52,7 @@ use uuid::Uuid;
 mod admin;
 mod caddies;
 mod economy;
+mod magic_box;
 mod mail;
 mod quests;
 
@@ -2977,6 +2978,14 @@ impl PlayerRepository for PgRepository {
         server_day: i64,
     ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
         Box::pin(self.observed(self.login_bonus_claimed_inner(account_id, server_day)))
+    }
+
+    fn exchange_magic_box(
+        &self,
+        account_id: AccountId,
+        exchange: pangya_domain::MagicBoxExchange,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MagicBoxOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.exchange_magic_box_inner(account_id, exchange)))
     }
 
     fn refresh_caddies(
