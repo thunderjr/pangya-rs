@@ -3148,6 +3148,13 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.trade_legacy_tiki_inner(account_id, operation_id, trade)))
     }
 
+    fn recycle_tiki(
+        &self,
+        recycle: pangya_domain::TikiRecycle,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::TikiRecycleOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.recycle_tiki_inner(recycle)))
+    }
+
     fn refresh_daily_quests(
         &self,
         account_id: AccountId,

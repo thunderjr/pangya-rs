@@ -207,6 +207,9 @@ pub enum RoomEvent {
         /// Validated text.
         text: ChatText,
     },
+    /// Every other participant left; this one is asked whether to play on alone (server
+    /// `0x0092`, SuperSS `Game Server/GAME/versus_base.cpp:3452-3462`).
+    StrokeContinueOffer,
     /// This connection let its turn run out and was forfeited; it is dropped, as SuperSS drops a
     /// stalled versus player's socket (`Game Server/GAME/versus_base.cpp:907-973`).
     TurnTimedOut,
@@ -1683,10 +1686,52 @@ impl RoomState {
                     .ok_or(StrokeMatchError::Invariant)?;
                 self.deadlines.stroke_turn =
                     Some((Instant::now() + plan.turn_timeout(), generation));
-                self.broadcast_match(RoomEvent::StrokeTurn(self.stroke.phase()));
+                if !self.offer_continue_alone() {
+                    self.broadcast_match(RoomEvent::StrokeTurn(self.stroke.phase()));
+                }
             }
         }
         Ok(outcome)
+    }
+
+    /// Sends the continue-alone offer when the match is waiting on one, restarting the turn
+    /// deadline that bounds the answer. Returns whether it did.
+    fn offer_continue_alone(&mut self) -> bool {
+        let StrokeMatchPhase::AwaitContinue { survivor, .. } = self.stroke.phase() else {
+            return false;
+        };
+        if let (Some(plan), Some(generation)) =
+            (self.stroke.start_plan(), self.stroke.turn_generation())
+        {
+            self.deadlines.stroke_turn = Some((Instant::now() + plan.turn_timeout(), generation));
+        }
+        if let Some(member) = self
+            .member_index(survivor)
+            .and_then(|index| self.members.get(index))
+        {
+            let _delivered = self.deliver(member, RoomEvent::StrokeContinueOffer);
+        }
+        true
+    }
+
+    /// Applies the survivor's answer to the continue-alone offer (client `0x0036`).
+    fn stroke_continue_answer(
+        &mut self,
+        caller: PlayerConnectionId,
+        play_on: bool,
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
+        self.stroke_participant(caller)?;
+        let Some(commit) = self.stroke.answer_continue_offer(caller, play_on)? else {
+            self.announce_stroke_continuation(None, None)?;
+            return Ok(None);
+        };
+        self.deadlines.clear_stroke();
+        let _delivered = self.request_stroke_settlement(commit, None);
+        self.broadcast_match(RoomEvent::StrokePhase {
+            match_id: commit.match_id(),
+            phase: self.stroke.phase(),
+        });
+        Ok(Some(commit))
     }
 
     fn retail_relay(
@@ -1785,6 +1830,9 @@ impl RoomState {
         active_before: Option<PlayerConnectionId>,
         hole_before: Option<u8>,
     ) -> Result<(), StrokeMatchError> {
+        if self.offer_continue_alone() {
+            return Ok(());
+        }
         let hole_changed = match (hole_before, self.stroke.phase()) {
             (Some(before), StrokeMatchPhase::AwaitAction { hole, .. }) => hole != before,
             _ => false,
@@ -2506,6 +2554,11 @@ enum RoomCommand {
         progress: u8,
         reply: oneshot::Sender<Result<(), StrokeMatchError>>,
     },
+    StrokeContinueAnswer {
+        caller: PlayerConnectionId,
+        play_on: bool,
+        reply: oneshot::Sender<Result<Option<CommitStrokeMatch>, StrokeMatchError>>,
+    },
     StrokeGiveUp {
         caller: PlayerConnectionId,
         reply: oneshot::Sender<Result<Option<CommitStrokeMatch>, StrokeMatchError>>,
@@ -3184,6 +3237,22 @@ impl RoomHandle {
         receive.await.map_err(|_| StrokeMatchError::Closed)?
     }
 
+    /// Answers the continue-alone offer; returns the settlement when the match ends, or `None`
+    /// when the survivor plays on.
+    pub async fn stroke_continue_answer(
+        &self,
+        caller: PlayerConnectionId,
+        play_on: bool,
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_stroke(RoomCommand::StrokeContinueAnswer {
+            caller,
+            play_on,
+            reply,
+        })?;
+        receive.await.map_err(|_| StrokeMatchError::Closed)?
+    }
+
     /// Applies any participant's give-up and returns automatic settlement, or `None` while
     /// two or more others play on.
     pub async fn stroke_give_up(
@@ -3790,6 +3859,14 @@ async fn handle_normal(
             let _ignored = reply.send(state.retail_load_progress(caller, progress));
             true
         }
+        RoomCommand::StrokeContinueAnswer {
+            caller,
+            play_on,
+            reply,
+        } => {
+            let _ignored = reply.send(state.stroke_continue_answer(caller, play_on));
+            true
+        }
         RoomCommand::StrokeGiveUp { caller, reply } => {
             let _ignored = reply.send(state.stroke_give_up(caller));
             true
@@ -3981,6 +4058,15 @@ mod tests {
     }
 
     fn multi_hole_stroke_plan(first: &RoomIdentity, second: &RoomIdentity) -> StrokeStartPlan {
+        stroke_plan_with_holes(first, second, 2, 3)
+    }
+
+    fn stroke_plan_with_holes(
+        first: &RoomIdentity,
+        second: &RoomIdentity,
+        holes: u8,
+        max_strokes: u8,
+    ) -> StrokeStartPlan {
         let seed = MatchSeed::new([0; 32]);
         let (weather, wind) = deterministic_conditions(seed).unwrap_or_else(|_| unreachable!());
         let begin = BeginStrokeMatch::new(
@@ -3998,8 +4084,13 @@ mod tests {
                     MatchResultKey::new(Uuid::from_u128(208)),
                 ),
             ],
-            MatchPlan::with_holes(CourseId::new(1).unwrap_or_else(|_| unreachable!()), 2, 0, 4)
-                .unwrap_or_else(|_| unreachable!()),
+            MatchPlan::with_holes(
+                CourseId::new(1).unwrap_or_else(|_| unreachable!()),
+                holes,
+                0,
+                4,
+            )
+            .unwrap_or_else(|_| unreachable!()),
             CatalogFingerprint::new([3; 32]),
             seed,
             weather,
@@ -4012,7 +4103,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(5),
             Duration::from_secs(30),
-            3,
+            max_strokes,
         )
         .unwrap_or_else(|_| unreachable!())
     }
@@ -4335,6 +4426,54 @@ mod tests {
                 "{who} is told who left, then the turn passes: {events:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_leaver_past_hole_three_of_eighteen_gets_the_survivor_the_offer_and_its_answer_plays_on() {
+        let first = identity(1);
+        let second = identity(2);
+        let (mut state, mut events) = state(2, None);
+        let (second_tx, _second_events) = mpsc::channel(64);
+        assert!(state.join(second.clone(), None, second_tx).is_ok());
+        assert!(state.set_ready(first.connection_id, true).is_ok());
+        assert!(state.set_ready(second.connection_id, true).is_ok());
+        let plan = stroke_plan_with_holes(&first, &second, 18, 30);
+        playing_stroke_room(&mut state, &plan);
+        for _ in 1..4 {
+            for member in [&first, &second] {
+                let action = StrokeShotAction::new(1, 1, 10.0, 0.0, 0.0, 0.0)
+                    .unwrap_or_else(|_| unreachable!());
+                let result = StrokeShotResult::new(1, 0.0, 0.0, 0.0, Lie::Fairway, true)
+                    .unwrap_or_else(|_| unreachable!());
+                assert!(state.stroke_action(member.connection_id, action).is_ok());
+                assert!(state.stroke_result(member.connection_id, result).is_ok());
+            }
+        }
+        while events.try_recv().is_ok() {}
+
+        assert_eq!(
+            state.disconnect_outcome(second.connection_id, MatchAbortReason::Disconnect),
+            RoomCloseOutcome::None,
+            "the match does not settle while the offer is open"
+        );
+        let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            received.contains(&RoomEvent::StrokeContinueOffer),
+            "the survivor is offered to play on: {received:?}"
+        );
+        assert_eq!(
+            state.stroke_continue_answer(first.connection_id, true),
+            Ok(None)
+        );
+        let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            received.iter().any(|event| matches!(
+                event,
+                RoomEvent::StrokeTurn(StrokeMatchPhase::AwaitAction { active, hole: 4, .. })
+                    if *active == first.connection_id
+            )),
+            "playing on hands the survivor the turn: {received:?}"
+        );
     }
 
     #[test]

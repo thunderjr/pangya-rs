@@ -243,6 +243,21 @@ fn the_shipped_client_tables_load() {
             points_per_lot: 1
         })
     );
+    // Blue Cowboy Hat recycles into 3,000 mileage, a 1,500-3,000 bonus at weight 100, for 200
+    // pang, as a Cookie item.
+    assert_eq!(
+        catalog.tiki_block(pangya_domain::ItemTypeId::new(0x0800_0802)),
+        Some(pangya_data::TikiBlock {
+            items_per_lot: 1,
+            points_per_lot: 3,
+            mileage: 3_000,
+            bonus_prob: 100,
+            bonus_min: 1_500,
+            bonus_max: 3_000,
+            kind: 2,
+            tiki_pang: 200,
+        })
+    );
     assert_eq!(
         catalog.tiki_exchange(pangya_domain::ItemTypeId::new(0x1c00_001b)),
         None,

@@ -110,18 +110,18 @@ use pangya_protocol::{
     RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
     RetailCharacterStatusUpdate, RetailClientException, RetailClubChangeAnnounce,
     RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
-    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
-    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
-    RetailEquippedCard, RetailEquippedCards, RetailFinishHole, RetailFirstShotReady,
-    RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole,
-    RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
-    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
-    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
-    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
-    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
-    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailContinueAloneAnswer, RetailContinueAloneOffer, RetailCookieBalanceRequest,
+    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
+    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
+    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
+    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
+    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
+    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
+    RetailLockerDeposit, RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
+    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
+    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -3040,6 +3040,42 @@ where
                                         workshop_rank_scope,
                                         sequence,
                                         &mut transform_pending,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode
+                                    == <pangya_protocol::RetailTikiRecycle as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let mut digest = Sha256::new();
+                                digest.update(frame.opcode.to_le_bytes());
+                                digest.update(&frame.payload);
+                                let payload_digest: [u8; 32] = digest.finalize().into();
+                                let sequence =
+                                    tiki_replays.sequence(frame.metadata.salt, payload_digest);
+                                let operation_id = tiki::legacy_tiki_operation_id(
+                                    established.account_id,
+                                    tiki_scope,
+                                    sequence,
+                                    frame.opcode,
+                                    &frame.payload,
+                                );
+                                if let Err(error) = self
+                                    .handle_retail_tiki_recycle(
+                                        &mut framed,
+                                        established.account_id,
+                                        &frame.payload,
+                                        operation_id,
                                     )
                                     .await
                                 {
@@ -6072,6 +6108,10 @@ where
                         .await?;
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::StrokeContinueOffer => {
+                    self.send(framed, &RetailContinueAloneOffer).await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::Kicked { .. } => {
                     self.send(framed, &RetailRoomLeave::to_lobby()).await?;
                     self.observer.room(GameRoomObservation::Kicked);
@@ -6533,6 +6573,8 @@ where
             RoomEvent::TurnTimedOut => Err(GameRuntimeError::Timeout),
             // The synthetic protocol has no sale shops.
             RoomEvent::SaleShop(_) => Ok(RoomEventEffect::Remain),
+            // The synthetic protocol has no continue-alone frame.
+            RoomEvent::StrokeContinueOffer => Ok(RoomEventEffect::Remain),
             RoomEvent::Kicked { by } => {
                 let room_id = room_id.ok_or(GameRuntimeError::Protocol)?;
                 self.send(
@@ -6694,9 +6736,9 @@ where
             RoomEvent::StrokePhase { match_id, phase } => {
                 let protocol_phase = match phase {
                     StrokeMatchPhase::Loading { .. } => Some(StrokePhaseKind::Loading),
-                    StrokeMatchPhase::AwaitAction { .. } | StrokeMatchPhase::AwaitResult { .. } => {
-                        Some(StrokePhaseKind::Playing)
-                    }
+                    StrokeMatchPhase::AwaitAction { .. }
+                    | StrokeMatchPhase::AwaitResult { .. }
+                    | StrokeMatchPhase::AwaitContinue { .. } => Some(StrokePhaseKind::Playing),
                     StrokeMatchPhase::ResultsPending => Some(StrokePhaseKind::ResultsPending),
                     StrokeMatchPhase::Open
                     | StrokeMatchPhase::Starting
@@ -7685,6 +7727,29 @@ where
                 .handle_retail_match_action(framed, identity, shots, match_context, opcode, payload)
                 .await?
         {
+            return Ok(state);
+        }
+        if state == GameState::InStrokeMatch && opcode == RetailContinueAloneAnswer::OPCODE {
+            // The room answers through its own events: the next turn, or the settlement.
+            match decode_packet_payload::<RetailContinueAloneAnswer>(
+                payload,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game,
+            ) {
+                Ok(answer) => {
+                    if let Err(error) = self
+                        .lobby
+                        .route_stroke(
+                            identity.connection_id,
+                            LobbyStrokeCommand::ContinueAlone(answer.play_on),
+                        )
+                        .await
+                    {
+                        tracing::debug!(?error, "continue-alone answer refused");
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "malformed continue-alone answer dropped"),
+            }
             return Ok(state);
         }
         if opcode == RetailMatchStatisticsReport::OPCODE
