@@ -1,4 +1,4 @@
-//! Pure deterministic state for one local synthetic exactly-two stroke match.
+//! Pure deterministic state for one stroke match of two to four players.
 //!
 //! The room actor owns this aggregate. It has no clock, I/O, repository, mutex, or
 //! client-authoritative scoring/reward state.
@@ -9,6 +9,7 @@ use pangya_domain::{
     AbortStrokeMatch, AccountId, BeginStrokeMatch, CommitStrokeMatch, MarkStrokeInGame,
     MatchAbortReason, MatchId, MatchResultKey, PlayerConnectionId,
     StrokeCompletion as DomainCompletion, StrokeMatchResult, StrokePlace, StrokePlayerCommit,
+    StrokeSeats,
 };
 use pangya_protocol::{StrokeShotAction, StrokeShotResult};
 use thiserror::Error;
@@ -26,7 +27,7 @@ pub const MAX_STROKE_STROKES: u8 = MAX_SOLO_STROKES;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StrokeStartPlan {
     begin: BeginStrokeMatch,
-    roster: [PlayerConnectionId; 2],
+    roster: StrokeSeats<PlayerConnectionId>,
     loading_timeout: Duration,
     turn_timeout: Duration,
     game_timeout: Duration,
@@ -43,12 +44,13 @@ impl StrokeStartPlan {
     /// Returns [`StrokeMatchError::InvalidPlan`] for any invalid bound or identity drift.
     pub fn new(
         begin: BeginStrokeMatch,
-        roster: [PlayerConnectionId; 2],
+        roster: impl Into<StrokeSeats<PlayerConnectionId>>,
         loading_timeout: Duration,
         turn_timeout: Duration,
         game_timeout: Duration,
         max_strokes: u8,
     ) -> Result<Self, StrokeMatchError> {
+        let roster = roster.into();
         let duration_valid = |duration: Duration, cap: Duration| {
             !duration.is_zero()
                 && duration <= cap
@@ -57,7 +59,12 @@ impl StrokeStartPlan {
         };
         let expected = deterministic_conditions(begin.seed())
             .map_err(|_| StrokeMatchError::DeterministicConditionsInvariant)?;
-        if roster[0] == roster[1]
+        let distinct = roster
+            .iter()
+            .enumerate()
+            .all(|(index, id)| !roster[..index].contains(id));
+        if !distinct
+            || roster.len() != begin.participants().len()
             || !duration_valid(loading_timeout, LOADING_TIMEOUT_HARD_CAP)
             || !duration_valid(turn_timeout, STROKE_GAME_TIMEOUT_HARD_CAP)
             || !duration_valid(game_timeout, STROKE_GAME_TIMEOUT_HARD_CAP)
@@ -92,8 +99,14 @@ impl StrokeStartPlan {
     }
     /// Captured connection roster in stable room join order.
     #[must_use]
-    pub const fn roster(&self) -> &[PlayerConnectionId; 2] {
-        &self.roster
+    pub fn roster(&self) -> &[PlayerConnectionId] {
+        self.roster.as_slice()
+    }
+
+    /// Captured roster as a copyable value.
+    #[must_use]
+    pub const fn roster_seats(&self) -> StrokeSeats<PlayerConnectionId> {
+        self.roster
     }
     /// Loading barrier timeout.
     #[must_use]
@@ -153,7 +166,7 @@ pub enum StrokeMatchPhase {
     /// Per-player load barrier.
     Loading {
         /// Roster-ordered completion flags.
-        loaded: [bool; 2],
+        loaded: StrokeSeats<bool>,
     },
     /// Both loaded; durable in-game transition is outstanding.
     LoadingPersistencePending,
@@ -211,6 +224,9 @@ pub enum StrokeDeadlineOutcome {
     Aborted(AbortStrokeMatch),
     /// In-game completion automatically prepared settlement.
     Settlement(CommitStrokeMatch),
+    /// A participant forfeited and two or more others play on. The turn (or hole) may have
+    /// moved, so a fresh turn deadline and announcement are due.
+    Forfeited,
     /// A participant left while the hole was loading. The match continues for the others and
     /// the departed player forfeits as soon as the hole is entered.
     Departed,
@@ -222,22 +238,26 @@ pub enum StrokeDeadlineOutcome {
 /// Loading barrier result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StrokeLoadingOutcome {
-    /// This member loaded; the other remains outstanding.
+    /// This member loaded; others remain outstanding.
     Waiting,
-    /// Both loaded and the exact durable transition must be persisted.
+    /// Everyone loaded and the exact durable transition must be persisted.
     PersistenceRequired(MarkStrokeInGame),
     /// Exact repeat of a member's load completion.
     Duplicate,
 }
 
 /// Result of a participant announcing that their ball is in the hole.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "four-seat stroke settlements are plain Copy values moved once per transition"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StrokeHoleOutOutcome {
-    /// The caller finished; the other participant is still playing.
+    /// The caller finished; another participant is still playing.
     Waiting,
     /// The caller had already finished this hole.
     Duplicate,
-    /// Both participants are terminal and settlement is prepared.
+    /// Every participant is terminal and settlement is prepared.
     Settlement(CommitStrokeMatch),
 }
 
@@ -300,11 +320,11 @@ pub enum StrokeMatchError {
     /// Caller is not owner.
     #[error("stroke start requires room owner")]
     NotOwner,
-    /// Start requires exactly two members.
-    #[error("stroke match requires exactly two members")]
+    /// Start requires two to four members.
+    #[error("stroke match requires two to four members")]
     NotExactlyTwo,
-    /// Both members must be ready.
-    #[error("stroke match requires both members ready")]
+    /// Every member must be ready.
+    #[error("stroke match requires every member ready")]
     NotReady,
     /// Account identities must be distinct and match the plan roster.
     #[error("stroke match roster does not match room authority")]
@@ -336,7 +356,7 @@ struct PlayerState {
 #[derive(Clone, Debug, PartialEq)]
 enum ActivePhase {
     Starting,
-    Loading([bool; 2]),
+    Loading(StrokeSeats<bool>),
     LoadingPersistencePending,
     AwaitAction,
     AwaitResult(StrokeShotAction),
@@ -348,7 +368,7 @@ struct ActiveMatch {
     plan: StrokeStartPlan,
     /// One-based hole currently being played.
     current_hole: u8,
-    players: [PlayerState; 2],
+    players: Vec<PlayerState>,
     phase: ActivePhase,
     active: usize,
     turn: u32,
@@ -359,10 +379,10 @@ struct ActiveMatch {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingAbort {
     request: AbortStrokeMatch,
-    roster: [PlayerConnectionId; 2],
+    roster: StrokeSeats<PlayerConnectionId>,
 }
 
-/// Pure exactly-two stroke aggregate.
+/// Pure stroke aggregate for two to four players.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StrokeMatchState {
     active: Option<ActiveMatch>,
@@ -426,11 +446,39 @@ impl StrokeMatchState {
 
     /// Captured connection roster while active or awaiting abort acknowledgement.
     #[must_use]
-    pub fn roster(&self) -> Option<&[PlayerConnectionId; 2]> {
+    pub fn roster(&self) -> Option<&[PlayerConnectionId]> {
         self.active
             .as_ref()
             .map(|active| active.plan.roster())
-            .or_else(|| self.pending_abort.as_ref().map(|pending| &pending.roster))
+            .or_else(|| {
+                self.pending_abort
+                    .as_ref()
+                    .map(|pending| pending.roster.as_slice())
+            })
+    }
+
+    /// Captured roster as a copyable value, while active or awaiting abort acknowledgement.
+    #[must_use]
+    pub fn roster_seats(&self) -> Option<StrokeSeats<PlayerConnectionId>> {
+        self.active
+            .as_ref()
+            .map(|active| active.plan.roster_seats())
+            .or_else(|| self.pending_abort.as_ref().map(|pending| pending.roster))
+    }
+
+    /// Whether forfeiting everyone who left during the load ends the match, because at most one
+    /// participant remains. Only meaningful at the start of the first hole.
+    #[must_use]
+    pub fn departures_end_match(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.players.iter().any(|player| player.departed)
+                && active
+                    .players
+                    .iter()
+                    .filter(|player| !player.departed)
+                    .count()
+                    <= 1
+        })
     }
 
     /// Current turn generation, only in an in-game turn phase.
@@ -468,30 +516,23 @@ impl StrokeMatchState {
             return Err(StrokeMatchError::InvalidPhase);
         }
         let begin = plan.begin().clone();
-        let participants = begin.participants();
+        let players = begin
+            .participants()
+            .iter()
+            .zip(plan.roster())
+            .map(|(participant, connection_id)| PlayerState {
+                connection_id: *connection_id,
+                account_id: participant.account_id(),
+                sequence: 1,
+                strokes: 0,
+                completion: None,
+                last_action: None,
+                last_result: None,
+                departed: false,
+            })
+            .collect();
         self.active = Some(ActiveMatch {
-            players: [
-                PlayerState {
-                    connection_id: plan.roster[0],
-                    account_id: participants[0].account_id(),
-                    sequence: 1,
-                    strokes: 0,
-                    completion: None,
-                    last_action: None,
-                    last_result: None,
-                    departed: false,
-                },
-                PlayerState {
-                    connection_id: plan.roster[1],
-                    account_id: participants[1].account_id(),
-                    sequence: 1,
-                    strokes: 0,
-                    completion: None,
-                    last_action: None,
-                    last_result: None,
-                    departed: false,
-                },
-            ],
+            players,
             current_hole: 1,
             plan,
             phase: ActivePhase::Starting,
@@ -514,7 +555,10 @@ impl StrokeMatchState {
             return Err(StrokeMatchError::InvalidPhase);
         }
         verify_ids(active, match_id, result_key)?;
-        active.phase = ActivePhase::Loading([false; 2]);
+        active.phase = ActivePhase::Loading(
+            StrokeSeats::from_slice(&vec![false; active.players.len()])
+                .map_err(|_| StrokeMatchError::Invariant)?,
+        );
         Ok(())
     }
 
@@ -554,8 +598,8 @@ impl StrokeMatchState {
         if loaded[index] {
             return Ok(StrokeLoadingOutcome::Duplicate);
         }
-        loaded[index] = true;
-        if loaded == [true; 2] {
+        loaded = mark_loaded(loaded, index)?;
+        if loaded.iter().all(|flag| *flag) {
             let begin = active.plan.begin();
             let mark = MarkStrokeInGame::new(begin.match_id(), begin.result_key());
             active.phase = ActivePhase::LoadingPersistencePending;
@@ -579,22 +623,35 @@ impl StrokeMatchState {
         Ok(())
     }
 
-    /// Forfeits a participant who left during the load, once the hole has been entered.
+    /// Forfeits every participant who left during the load, once the hole has been entered.
     ///
-    /// Returns the settlement to persist, or `None` when everyone who loaded is still here.
+    /// Returns the settlement to persist, or `None` while the match continues for the others
+    /// (including when nobody left).
     pub fn forfeit_departed(&mut self) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
         let Some(active) = self.active.as_ref() else {
             return Ok(None);
         };
-        let Some(departed) = active
+        if !active.players.iter().any(|player| player.departed) {
+            return Ok(None);
+        }
+        if !matches!(
+            active.phase,
+            ActivePhase::AwaitAction | ActivePhase::AwaitResult(_)
+        ) {
+            return Err(StrokeMatchError::InvalidPhase);
+        }
+        let departed: Vec<_> = active
             .players
             .iter()
-            .find(|player| player.departed)
+            .filter(|player| player.departed && !is_forfeited(player))
             .map(|player| player.connection_id)
-        else {
-            return Ok(None);
-        };
-        self.forfeit(departed, ForfeitReason::Disconnect).map(Some)
+            .collect();
+        for connection_id in departed {
+            if let Some(commit) = self.forfeit(connection_id, ForfeitReason::Disconnect)? {
+                return Ok(Some(commit));
+            }
+        }
+        Ok(None)
     }
 
     /// Accepts only the active player's expected action, with exact replay recognition even later.
@@ -700,17 +757,7 @@ impl StrokeMatchState {
             .all(|player| player.completion.is_some())
         {
             if active.current_hole < active.plan.begin().config().hole_count() {
-                active.current_hole = active
-                    .current_hole
-                    .checked_add(1)
-                    .ok_or(StrokeMatchError::Invariant)?;
-                for player in &mut active.players {
-                    player.completion = None;
-                    player.sequence = 1;
-                    player.last_action = None;
-                    player.last_result = None;
-                }
-                active.active = 0;
+                start_next_hole(active)?;
                 active.turn_generation = next_generation;
                 active.phase = ActivePhase::AwaitAction;
                 return Ok(StrokeRelayOutcome {
@@ -767,17 +814,7 @@ impl StrokeMatchState {
             .all(|player| player.completion.is_some())
         {
             if active.current_hole < active.plan.begin().config().hole_count() {
-                active.current_hole = active
-                    .current_hole
-                    .checked_add(1)
-                    .ok_or(StrokeMatchError::Invariant)?;
-                for player in &mut active.players {
-                    player.completion = None;
-                    player.sequence = 1;
-                    player.last_action = None;
-                    player.last_result = None;
-                }
-                active.active = 0;
+                start_next_hole(active)?;
                 active.turn_generation = active
                     .turn_generation
                     .checked_add(1)
@@ -804,11 +841,14 @@ impl StrokeMatchState {
         Ok(StrokeHoleOutOutcome::Waiting)
     }
 
-    /// Voluntary participant forfeit; the other becomes winner-by-forfeit.
+    /// Voluntary participant forfeit.
+    ///
+    /// Returns the settlement when the forfeit ends the match (a sole remaining contender who
+    /// had not finished becomes winner-by-forfeit), or `None` while two or more play on.
     pub fn give_up(
         &mut self,
         caller: PlayerConnectionId,
-    ) -> Result<CommitStrokeMatch, StrokeMatchError> {
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
         self.forfeit(caller, ForfeitReason::GiveUp)
     }
 
@@ -846,8 +886,8 @@ impl StrokeMatchState {
                 }
                 let active = self.active.as_mut().ok_or(StrokeMatchError::Invariant)?;
                 active.players[index].departed = true;
-                loaded[index] = true;
-                if loaded == [true; 2] {
+                loaded = mark_loaded(loaded, index)?;
+                if loaded.iter().all(|flag| *flag) {
                     let begin = active.plan.begin();
                     let mark = MarkStrokeInGame::new(begin.match_id(), begin.result_key());
                     active.phase = ActivePhase::LoadingPersistencePending;
@@ -867,7 +907,7 @@ impl StrokeMatchState {
             }
             ActivePhase::AwaitAction | ActivePhase::AwaitResult(_) => self
                 .forfeit(caller, ForfeitReason::Disconnect)
-                .map(StrokeDeadlineOutcome::Settlement),
+                .map(forfeit_outcome),
             ActivePhase::ResultsPending(commit) => Ok(StrokeDeadlineOutcome::Settlement(commit)),
         }
     }
@@ -901,7 +941,7 @@ impl StrokeMatchState {
                 }
                 let caller = active.players[active.active].connection_id;
                 self.forfeit(caller, ForfeitReason::TurnTimeout)
-                    .map(StrokeDeadlineOutcome::Settlement)
+                    .map(forfeit_outcome)
             }
             StrokeDeadline::Game { generation } => {
                 if generation != active.game_generation
@@ -954,7 +994,10 @@ impl StrokeMatchState {
         let ActivePhase::ResultsPending(commit) = active.phase else {
             return Err(StrokeMatchError::InvalidPhase);
         };
-        if result.match_id() != commit.match_id() || result.result_key() != commit.result_key() {
+        if result.match_id() != commit.match_id()
+            || result.result_key() != commit.result_key()
+            || result.players().len() != commit.players().len()
+        {
             return Err(StrokeMatchError::IdentityMismatch);
         }
         for (actual, expected) in result.players().iter().zip(commit.players()) {
@@ -980,7 +1023,7 @@ impl StrokeMatchState {
         let abort = AbortStrokeMatch::new(begin.match_id(), begin.result_key(), reason);
         self.pending_abort = Some(PendingAbort {
             request: abort,
-            roster: *active.plan.roster(),
+            roster: active.plan.roster_seats(),
         });
         Some(abort)
     }
@@ -1025,11 +1068,18 @@ impl StrokeMatchState {
         }
     }
 
+    /// Forfeits one participant.
+    ///
+    /// With one contender left the match settles at once, as it always has for two players: the
+    /// survivor becomes winner-by-forfeit unless they already finished the hole. With more left
+    /// it plays on. SuperSS keeps a versus game running while players remain
+    /// (`Game Server/GAME/versus.cpp:98-215`); pangbox only drops the leaver from the roster
+    /// (`game/room/room.go:952-968`).
     fn forfeit(
         &mut self,
         caller: PlayerConnectionId,
         reason: ForfeitReason,
-    ) -> Result<CommitStrokeMatch, StrokeMatchError> {
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
         let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
         if !matches!(
             active.phase,
@@ -1038,15 +1088,95 @@ impl StrokeMatchState {
             return Err(StrokeMatchError::InvalidPhase);
         }
         let loser = player_index(active, caller)?;
-        let winner = 1 - loser;
-        active.players[loser].completion = Some(StrokeCompletion::Forfeit(reason));
-        if active.players[winner].completion.is_none() {
-            active.players[winner].completion = Some(StrokeCompletion::WinnerByForfeit);
+        if is_forfeited(&active.players[loser]) {
+            return Err(StrokeMatchError::InvalidPhase);
         }
-        let commit = build_commit(active)?;
-        active.phase = ActivePhase::ResultsPending(commit);
-        Ok(commit)
+        active.players[loser].completion = Some(StrokeCompletion::Forfeit(reason));
+        let contenders: Vec<usize> = (0..active.players.len())
+            .filter(|index| !is_forfeited(&active.players[*index]))
+            .collect();
+        if let [survivor] = contenders.as_slice() {
+            if active.players[*survivor].completion.is_none() {
+                active.players[*survivor].completion = Some(StrokeCompletion::WinnerByForfeit);
+            }
+            let commit = build_commit(active)?;
+            active.phase = ActivePhase::ResultsPending(commit);
+            return Ok(Some(commit));
+        }
+        let next_generation = active
+            .turn_generation
+            .checked_add(1)
+            .ok_or(StrokeMatchError::Invariant)?;
+        if active
+            .players
+            .iter()
+            .all(|player| player.completion.is_some())
+        {
+            if active.current_hole < active.plan.begin().config().hole_count() {
+                start_next_hole(active)?;
+                active.turn_generation = next_generation;
+                active.phase = ActivePhase::AwaitAction;
+                return Ok(None);
+            }
+            let commit = build_commit(active)?;
+            active.phase = ActivePhase::ResultsPending(commit);
+            return Ok(Some(commit));
+        }
+        if loser == active.active {
+            active.turn = active
+                .turn
+                .checked_add(1)
+                .ok_or(StrokeMatchError::Invariant)?;
+            active.active = next_unfinished(active, loser);
+            active.turn_generation = next_generation;
+            active.phase = ActivePhase::AwaitAction;
+        }
+        Ok(None)
     }
+}
+
+const fn forfeit_outcome(commit: Option<CommitStrokeMatch>) -> StrokeDeadlineOutcome {
+    match commit {
+        Some(commit) => StrokeDeadlineOutcome::Settlement(commit),
+        None => StrokeDeadlineOutcome::Forfeited,
+    }
+}
+
+const fn is_forfeited(player: &PlayerState) -> bool {
+    matches!(player.completion, Some(StrokeCompletion::Forfeit(_)))
+}
+
+fn mark_loaded(
+    loaded: StrokeSeats<bool>,
+    index: usize,
+) -> Result<StrokeSeats<bool>, StrokeMatchError> {
+    let mut flags = loaded.to_vec();
+    *flags.get_mut(index).ok_or(StrokeMatchError::Invariant)? = true;
+    StrokeSeats::from_slice(&flags).map_err(|_| StrokeMatchError::Invariant)
+}
+
+/// Opens the next hole for everyone still contending; a forfeit lasts the whole match.
+fn start_next_hole(active: &mut ActiveMatch) -> Result<(), StrokeMatchError> {
+    active.current_hole = active
+        .current_hole
+        .checked_add(1)
+        .ok_or(StrokeMatchError::Invariant)?;
+    for player in active
+        .players
+        .iter_mut()
+        .filter(|player| !is_forfeited(player))
+    {
+        player.completion = None;
+        player.sequence = 1;
+        player.last_action = None;
+        player.last_result = None;
+    }
+    active.active = active
+        .players
+        .iter()
+        .position(|player| player.completion.is_none())
+        .ok_or(StrokeMatchError::Invariant)?;
+    Ok(())
 }
 
 fn player_index(
@@ -1060,13 +1190,14 @@ fn player_index(
         .ok_or(StrokeMatchError::NotParticipant)
 }
 
+/// The next unfinished player after `previous` in roster order, wrapping; for two players this
+/// alternates exactly as before.
 fn next_unfinished(active: &ActiveMatch, previous: usize) -> usize {
-    let other = 1 - previous;
-    if active.players[other].completion.is_none() {
-        other
-    } else {
-        previous
-    }
+    let count = active.players.len();
+    (1..=count)
+        .map(|offset| (previous + offset) % count)
+        .find(|index| active.players[*index].completion.is_none())
+        .unwrap_or(previous)
 }
 
 fn verify_ids(
@@ -1087,7 +1218,10 @@ fn completion_order(completion: StrokeCompletion) -> u8 {
         StrokeCompletion::Holed => 0,
         StrokeCompletion::StrokeCap => 1,
         StrokeCompletion::WinnerByForfeit => 2,
-        StrokeCompletion::Forfeit(_) => 3,
+        // Running out of game time is not walking away: with three or more players a direct
+        // forfeit can precede a game timeout, and it must still rank last.
+        StrokeCompletion::Forfeit(ForfeitReason::GameTimeout) => 3,
+        StrokeCompletion::Forfeit(_) => 4,
     }
 }
 
@@ -1119,27 +1253,33 @@ fn domain_completion(completion: StrokeCompletion) -> DomainCompletion {
 }
 
 fn build_commit(active: &ActiveMatch) -> Result<CommitStrokeMatch, StrokeMatchError> {
-    let first_wins =
-        compare_players((0, &active.players[0]), (1, &active.players[1])) != Ordering::Greater;
-    let places = if first_wins {
-        [StrokePlace::First, StrokePlace::Second]
-    } else {
-        [StrokePlace::Second, StrokePlace::First]
-    };
-    let participants = active.plan.begin().participants();
-    let make = |index: usize| {
-        let completion = active.players[index]
-            .completion
-            .ok_or(StrokeMatchError::Invariant)?;
-        StrokePlayerCommit::new(
-            participants[index],
-            active.players[index].strokes,
-            places[index],
-            domain_completion(completion),
+    let mut ranking: Vec<usize> = (0..active.players.len()).collect();
+    ranking.sort_by(|left, right| {
+        compare_players(
+            (*left, &active.players[*left]),
+            (*right, &active.players[*right]),
         )
-        .map_err(|_| StrokeMatchError::Invariant)
-    };
-    let players = [make(0)?, make(1)?];
+    });
+    let participants = active.plan.begin().participants();
+    let players = (0..active.players.len())
+        .map(|index| {
+            let completion = active.players[index]
+                .completion
+                .ok_or(StrokeMatchError::Invariant)?;
+            let rank = ranking
+                .iter()
+                .position(|ranked| *ranked == index)
+                .ok_or(StrokeMatchError::Invariant)?;
+            StrokePlayerCommit::new(
+                participants[index],
+                active.players[index].strokes,
+                StrokePlace::from_rank(rank).ok_or(StrokeMatchError::Invariant)?,
+                domain_completion(completion),
+            )
+            .map_err(|_| StrokeMatchError::Invariant)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let players = StrokeSeats::from_slice(&players).map_err(|_| StrokeMatchError::Invariant)?;
     let begin = active.plan.begin();
     CommitStrokeMatch::new(
         begin.match_id(),
@@ -1172,7 +1312,8 @@ fn same_result(left: StrokeShotResult, right: StrokeShotResult) -> bool {
 mod tests {
     use pangya_domain::{
         AccountId, CatalogFingerprint, CourseId, MatchPlan, MatchSeed, ServerBalances,
-        StrokeParticipant, StrokePlayerResult, StrokeRosterOrder, synthetic_stroke_reward_v1,
+        StrokeParticipant, StrokePlayerResult, StrokeRosterOrder, StrokeSeats,
+        synthetic_stroke_reward_v1,
     };
     use pangya_protocol::Lie;
     use proptest::prelude::*;
@@ -1266,7 +1407,7 @@ mod tests {
         let order = if reverse {
             [roster[1], roster[0]]
         } else {
-            *roster
+            [roster[0], roster[1]]
         };
         assert_eq!(
             state.loading_complete(order[0], 100),
@@ -1277,6 +1418,268 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(state.confirm_in_game(mark).is_ok());
+    }
+
+    fn plan_for(players: usize, hole_count: u8) -> StrokeStartPlan {
+        let seed = MatchSeed::new([0; 32]);
+        let (weather, wind) = deterministic_conditions(seed).unwrap_or_else(|_| unreachable!());
+        let participants: Vec<_> = (0..players)
+            .map(|index| {
+                StrokeParticipant::new(
+                    AccountId::new(11 * (i64::try_from(index).unwrap_or(0) + 1))
+                        .unwrap_or_else(|_| unreachable!()),
+                    StrokeRosterOrder::from_index(index).unwrap_or_else(|| unreachable!()),
+                    MatchResultKey::new(Uuid::from_u128(3 + index as u128)),
+                )
+            })
+            .collect();
+        let begin = BeginStrokeMatch::new(
+            MatchId::new(Uuid::from_u128(1)),
+            MatchResultKey::new(Uuid::from_u128(2)),
+            StrokeSeats::from_slice(&participants).unwrap_or_else(|_| unreachable!()),
+            MatchPlan::with_holes(
+                CourseId::new(1).unwrap_or_else(|_| unreachable!()),
+                hole_count,
+                0,
+                4,
+            )
+            .unwrap_or_else(|_| unreachable!()),
+            CatalogFingerprint::new([7; 32]),
+            seed,
+            weather,
+            wind,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let roster: Vec<_> = (1..=players as u64).map(connection).collect();
+        StrokeStartPlan::new(
+            begin,
+            StrokeSeats::from_slice(&roster).unwrap_or_else(|_| unreachable!()),
+            Duration::from_secs(5),
+            Duration::from_secs(6),
+            Duration::from_secs(30),
+            10,
+        )
+        .unwrap_or_else(|_| unreachable!())
+    }
+
+    fn playing_all(state: &mut StrokeMatchState, plan: &StrokeStartPlan) {
+        loading(state, plan);
+        let roster = plan.roster().to_vec();
+        let (last, rest) = roster.split_last().unwrap_or_else(|| unreachable!());
+        for connection_id in rest {
+            assert_eq!(
+                state.loading_complete(*connection_id, 100),
+                Ok(StrokeLoadingOutcome::Waiting)
+            );
+        }
+        let mark = match state.loading_complete(*last, 100) {
+            Ok(StrokeLoadingOutcome::PersistenceRequired(mark)) => mark,
+            other => unreachable!("{other:?}"),
+        };
+        assert!(state.confirm_in_game(mark).is_ok());
+    }
+
+    fn shoot(
+        state: &mut StrokeMatchState,
+        caller: u64,
+        sequence: u32,
+        holed: bool,
+    ) -> Option<CommitStrokeMatch> {
+        assert_eq!(
+            state.accept_action(connection(caller), action(sequence, 1.0)),
+            Ok(RelayDisposition::Accepted)
+        );
+        state
+            .accept_result(connection(caller), result(sequence, 0.0, holed))
+            .unwrap_or_else(|error| unreachable!("{error:?}"))
+            .settlement()
+    }
+
+    fn active_player(state: &StrokeMatchState) -> Option<PlayerConnectionId> {
+        match state.phase() {
+            StrokeMatchPhase::AwaitAction { active, .. } => Some(active),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn four_players_take_turns_in_roster_order_and_rank_by_strokes() {
+        let plan = plan_for(4, 1);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        for caller in 1..=4 {
+            assert_eq!(active_player(&state), Some(connection(caller)));
+            assert_eq!(shoot(&mut state, caller, 1, caller == 3), None);
+        }
+        // Player three holed in one and drops out of the rotation.
+        for caller in [1, 2, 4] {
+            assert_eq!(active_player(&state), Some(connection(caller)));
+            assert_eq!(shoot(&mut state, caller, 2, caller != 1), None);
+        }
+        assert_eq!(active_player(&state), Some(connection(1)));
+        let commit = shoot(&mut state, 1, 3, true).unwrap_or_else(|| unreachable!());
+        let places: Vec<_> = commit
+            .players()
+            .iter()
+            .map(|player| player.place())
+            .collect();
+        assert_eq!(
+            places,
+            [
+                StrokePlace::Fourth,
+                StrokePlace::Second,
+                StrokePlace::First,
+                StrokePlace::Third
+            ]
+        );
+    }
+
+    #[test]
+    fn a_forfeit_with_two_or_more_left_passes_the_turn_and_the_match_plays_on() {
+        let plan = plan_for(4, 1);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        assert_eq!(state.give_up(connection(1)), Ok(None));
+        assert_eq!(active_player(&state), Some(connection(2)));
+        assert_eq!(
+            state.disconnect(connection(3)),
+            Ok(StrokeDeadlineOutcome::Forfeited)
+        );
+        // Three forfeited out of turn: two still hold the turn and cannot forfeit twice.
+        assert_eq!(active_player(&state), Some(connection(2)));
+        assert_eq!(
+            state.give_up(connection(3)),
+            Err(StrokeMatchError::InvalidPhase)
+        );
+        assert_eq!(shoot(&mut state, 2, 1, false), None);
+        assert_eq!(active_player(&state), Some(connection(4)));
+        let commit = state
+            .give_up(connection(4))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
+        let standings: Vec<_> = commit
+            .players()
+            .iter()
+            .map(|player| (player.place(), player.completion()))
+            .collect();
+        assert_eq!(
+            standings,
+            [
+                (StrokePlace::Second, DomainCompletion::GiveUp),
+                (StrokePlace::First, DomainCompletion::WinnerByForfeit),
+                (StrokePlace::Third, DomainCompletion::Disconnect),
+                (StrokePlace::Fourth, DomainCompletion::GiveUp),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_forfeit_after_the_others_finished_settles_without_a_winner_by_forfeit() {
+        let plan = plan_for(3, 1);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        assert_eq!(shoot(&mut state, 1, 1, true), None);
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        let commit = match state.disconnect(connection(3)) {
+            Ok(StrokeDeadlineOutcome::Settlement(commit)) => commit,
+            other => unreachable!("{other:?}"),
+        };
+        let completions: Vec<_> = commit
+            .players()
+            .iter()
+            .map(|player| player.completion())
+            .collect();
+        assert_eq!(
+            completions,
+            [
+                DomainCompletion::Holed,
+                DomainCompletion::Holed,
+                DomainCompletion::Disconnect
+            ]
+        );
+        assert_eq!(commit.players()[2].place(), StrokePlace::Third);
+    }
+
+    #[test]
+    fn a_forfeit_lasts_the_whole_course_and_the_next_hole_skips_the_forfeiter() {
+        let plan = plan_for(3, 2);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        assert_eq!(state.give_up(connection(1)), Ok(None));
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        assert_eq!(shoot(&mut state, 3, 1, true), None);
+        assert!(matches!(
+            state.phase(),
+            StrokeMatchPhase::AwaitAction { active, hole: 2, sequence: 1, .. } if active == connection(2)
+        ));
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        let commit = shoot(&mut state, 3, 1, false);
+        assert_eq!(commit, None);
+        let commit = shoot(&mut state, 3, 2, true).unwrap_or_else(|| unreachable!());
+        let standings: Vec<_> = commit
+            .players()
+            .iter()
+            .map(|player| (player.place(), player.strokes(), player.completion()))
+            .collect();
+        assert_eq!(
+            standings,
+            [
+                (StrokePlace::Third, 0, DomainCompletion::GiveUp),
+                (StrokePlace::First, 2, DomainCompletion::Holed),
+                (StrokePlace::Second, 3, DomainCompletion::Holed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_direct_forfeit_ranks_below_a_game_timeout() {
+        let plan = plan_for(3, 1);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        assert_eq!(shoot(&mut state, 1, 1, false), None);
+        assert_eq!(state.give_up(connection(2)), Ok(None));
+        let generation = state.game_generation().unwrap_or_else(|| unreachable!());
+        let commit = match state.deadline_expired(StrokeDeadline::Game { generation }) {
+            Ok(StrokeDeadlineOutcome::Settlement(commit)) => commit,
+            other => unreachable!("{other:?}"),
+        };
+        let standings: Vec<_> = commit
+            .players()
+            .iter()
+            .map(|player| (player.place(), player.completion()))
+            .collect();
+        assert_eq!(
+            standings,
+            [
+                (StrokePlace::Second, DomainCompletion::GameTimeout),
+                (StrokePlace::Third, DomainCompletion::GiveUp),
+                (StrokePlace::First, DomainCompletion::GameTimeout),
+            ]
+        );
+    }
+
+    #[test]
+    fn three_way_loading_departure_forfeits_before_the_first_turn() {
+        let plan = plan_for(3, 1).with_loading_departure_continuing();
+        let mut state = StrokeMatchState::new();
+        loading(&mut state, &plan);
+        assert_eq!(
+            state.disconnect(connection(1)),
+            Ok(StrokeDeadlineOutcome::Departed)
+        );
+        assert!(!state.departures_end_match());
+        assert_eq!(
+            state.loading_complete(connection(2), 100),
+            Ok(StrokeLoadingOutcome::Waiting)
+        );
+        let mark = match state.loading_complete(connection(3), 100) {
+            Ok(StrokeLoadingOutcome::PersistenceRequired(mark)) => mark,
+            other => unreachable!("{other:?}"),
+        };
+        assert!(state.confirm_in_game(mark).is_ok());
+        assert_eq!(state.forfeit_departed(), Ok(None));
+        assert_eq!(active_player(&state), Some(connection(2)));
     }
 
     #[test]
@@ -1329,7 +1732,7 @@ mod tests {
         let plan = plan(10);
         let mut state = StrokeMatchState::new();
         playing(&mut state, &plan, false);
-        let roster = *plan.roster();
+        let roster = plan.roster_seats();
         assert_eq!(
             state.accept_action(roster[0], action(1, 1.0)),
             Ok(RelayDisposition::Accepted)
@@ -1397,7 +1800,7 @@ mod tests {
         let plan = plan(10);
         let mut state = StrokeMatchState::new();
         playing(&mut state, &plan, false);
-        let roster = *plan.roster();
+        let roster = plan.roster_seats();
         assert_eq!(
             state.hole_out(roster[0]),
             Err(StrokeMatchError::InvalidPhase)
@@ -1424,7 +1827,7 @@ mod tests {
         let plan = plan(10);
         let mut state = StrokeMatchState::new();
         playing(&mut state, &plan, false);
-        let roster = *plan.roster();
+        let roster = plan.roster_seats();
         // Both play one shot, which returns the turn to the first participant.
         for index in [0_usize, 1_usize] {
             assert_eq!(
@@ -1622,7 +2025,9 @@ mod tests {
         playing(&mut state, &plan, false);
         let commit = state
             .give_up(connection(1))
-            .unwrap_or_else(|_| unreachable!());
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
         assert_eq!(commit.players()[0].place(), StrokePlace::Second);
         assert_eq!(commit.players()[0].completion(), DomainCompletion::GiveUp);
         assert_eq!(commit.players()[0].strokes(), 0);
@@ -1645,7 +2050,11 @@ mod tests {
                 .accept_result(connection(1), result(1, 0.0, false))
                 .is_ok()
         );
-        let commit = state.give_up(connection(1)).expect("nonactive give-up");
+        let commit = state
+            .give_up(connection(1))
+            .ok()
+            .flatten()
+            .expect("nonactive give-up");
         assert_eq!(commit.players()[0].completion(), DomainCompletion::GiveUp);
         assert_eq!(commit.players()[0].place(), StrokePlace::Second);
         assert_eq!(
@@ -1747,7 +2156,11 @@ mod tests {
         let plan = plan(3);
         let mut state = StrokeMatchState::new();
         playing(&mut state, &plan, false);
-        let commit = state.give_up(connection(1)).expect("settlement");
+        let commit = state
+            .give_up(connection(1))
+            .ok()
+            .flatten()
+            .expect("settlement");
         let persisted = persisted(commit);
         let expected_player = commit.players()[0];
         let drifted_input = StrokePlayerCommit::new(
@@ -1944,7 +2357,11 @@ mod tests {
             .accept_action(connection(1), action(1, 1.0))
             .expect("action");
         let mut results_pending = awaiting_action.clone();
-        let commit = results_pending.give_up(connection(1)).expect("commit");
+        let commit = results_pending
+            .give_up(connection(1))
+            .ok()
+            .flatten()
+            .expect("commit");
         let persisted = persisted(commit);
         let wrong_result = StrokeMatchResult::new(
             MatchId::new(Uuid::from_u128(999)),

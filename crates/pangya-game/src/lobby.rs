@@ -1846,10 +1846,14 @@ impl LobbyRegistry {
                 .stroke_hole_out(connection_id)
                 .await
                 .map(LobbyStrokeRouteResult::HoleOut),
-            LobbyStrokeCommand::GiveUp => handle
-                .stroke_give_up(connection_id)
-                .await
-                .map(LobbyStrokeRouteResult::Settlement),
+            LobbyStrokeCommand::GiveUp => {
+                handle.stroke_give_up(connection_id).await.map(|commit| {
+                    commit.map_or(
+                        LobbyStrokeRouteResult::Applied,
+                        LobbyStrokeRouteResult::Settlement,
+                    )
+                })
+            }
             LobbyStrokeCommand::Abort(reason) => handle
                 .abort_stroke(reason)
                 .await
