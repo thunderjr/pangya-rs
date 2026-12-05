@@ -8,7 +8,94 @@ use super::club_sets::quantity_change;
 use super::*;
 use pangya_domain::{
     InventoryQuantityChange, ItemDurability, ItemStacking, LegacyTikiOutcome, LegacyTikiTrade,
+    TikiRecycle, TikiRecycleOutcome,
 };
+
+/// Mileage beyond which a recycle mints Tiki points: one per thousand (`channel.cpp:8680-8690`).
+const MILEAGE_PER_TIKI_POINT: i64 = 1_000;
+
+type StoredRecycle = (i64, i64, i64, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>);
+
+/// Sets a consumable stack of `type_id` to `after` units, creating or deleting its row, and
+/// returns the change; `None` when nothing changed.
+async fn set_stack(
+    transaction: &mut Transaction<'_, Postgres>,
+    account: i64,
+    type_id: u32,
+    key: &str,
+    after: i64,
+) -> Result<Option<InventoryQuantityChange>, RepositoryError> {
+    let type_id = i64::from(type_id);
+    let stack: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT id, quantity FROM inventory_items \
+         WHERE account_id = $1 AND item_type_id = $2 AND inventory_class = 'consumable' \
+         ORDER BY id LIMIT 1 FOR UPDATE",
+    )
+    .bind(account)
+    .bind(type_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?;
+    let before = stack.map_or(0, |row| row.1);
+    if before == after {
+        return Ok(None);
+    }
+    let id = match stack {
+        Some((id, _)) if after == 0 => {
+            sqlx::query("DELETE FROM inventory_items WHERE account_id = $1 AND id = $2")
+                .bind(account)
+                .bind(id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(repository_db_error)?;
+            id
+        }
+        Some((id, _)) => {
+            sqlx::query(
+                "UPDATE inventory_items SET quantity = $3, updated_at = now() \
+                 WHERE account_id = $1 AND id = $2",
+            )
+            .bind(account)
+            .bind(id)
+            .bind(after)
+            .execute(&mut **transaction)
+            .await
+            .map_err(repository_db_error)?;
+            id
+        }
+        None => sqlx::query_scalar(
+            "INSERT INTO inventory_items \
+             (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, $4, 'consumable') RETURNING id",
+        )
+        .bind(account)
+        .bind(type_id)
+        .bind(key)
+        .bind(after)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(repository_db_error)?,
+    };
+    Ok(Some(quantity_change(id, type_id, before, after)?))
+}
+
+async fn stack_quantity(
+    transaction: &mut Transaction<'_, Postgres>,
+    account: i64,
+    type_id: u32,
+) -> Result<i64, RepositoryError> {
+    let quantity: Option<i64> = sqlx::query_scalar(
+        "SELECT quantity FROM inventory_items \
+         WHERE account_id = $1 AND item_type_id = $2 AND inventory_class = 'consumable' \
+         ORDER BY id LIMIT 1 FOR UPDATE",
+    )
+    .bind(account)
+    .bind(i64::from(type_id))
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?;
+    Ok(quantity.unwrap_or(0))
+}
 
 type StoredTrade = (i64, i64, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>);
 
@@ -300,6 +387,184 @@ impl PgRepository {
         Ok(LegacyTikiOutcome::Traded {
             changes,
             points: u64::try_from(points).map_err(|_| RepositoryError::CorruptData)?,
+        })
+    }
+
+    pub(crate) async fn recycle_tiki_inner(
+        &self,
+        recycle: TikiRecycle,
+    ) -> Result<TikiRecycleOutcome, RepositoryError> {
+        let refused = Ok(TikiRecycleOutcome::Refused);
+        let account = recycle.account_id.get();
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, recycle.account_id).await?;
+        let stored: Option<StoredRecycle> = sqlx::query_as(
+            "SELECT account_id, result_pang_balance, tiki_points, item_ids, item_type_ids, \
+                    quantities_before, quantities_after FROM tiki_recycles WHERE operation_id = $1",
+        )
+        .bind(recycle.operation_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        if let Some((owner, balance, points, items, types, before, after)) = stored {
+            if owner != account {
+                return refused;
+            }
+            transaction.commit().await.map_err(repository_db_error)?;
+            let changes = items
+                .into_iter()
+                .zip(types)
+                .zip(before.into_iter().zip(after))
+                .map(|((item, type_id), (before, after))| {
+                    quantity_change(item, type_id, before, after)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(TikiRecycleOutcome::Recycled {
+                changes,
+                pang_balance: u64::try_from(balance).map_err(|_| RepositoryError::CorruptData)?,
+                tiki_points: u32::try_from(points).map_err(|_| RepositoryError::CorruptData)?,
+            });
+        }
+        if recycle.lines.is_empty() {
+            return refused;
+        }
+        let cost = i64::try_from(recycle.pang_cost).map_err(|_| RepositoryError::CorruptData)?;
+        let pang: i64 =
+            sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1 FOR UPDATE")
+                .bind(account)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+        if pang < cost {
+            return refused;
+        }
+        let equipped: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT club_item_id, ball_item_id FROM equipment_sets WHERE account_id = $1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let (club, ball) = equipped.unwrap_or((None, None));
+        let mut changes = Vec::with_capacity(recycle.lines.len() + 2);
+        for line in &recycle.lines {
+            let id = line.inventory_id.get();
+            let row: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT item_type_id, quantity FROM inventory_items \
+                 WHERE account_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(account)
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?;
+            let wanted = i64::from(line.quantity);
+            let Some((type_id, quantity)) = row else {
+                return refused;
+            };
+            if type_id != i64::from(line.type_id)
+                || wanted == 0
+                || quantity < wanted
+                || club == Some(id)
+                || ball == Some(id)
+            {
+                return refused;
+            }
+            let after = quantity - wanted;
+            if after == 0 {
+                sqlx::query(
+                    "DELETE FROM character_part_slots WHERE account_id = $1 AND inventory_item_id = $2",
+                )
+                .bind(account)
+                .bind(id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                sqlx::query("DELETE FROM inventory_items WHERE account_id = $1 AND id = $2")
+                    .bind(account)
+                    .bind(id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+            } else {
+                sqlx::query(
+                    "UPDATE inventory_items SET quantity = $3, updated_at = now() \
+                     WHERE account_id = $1 AND id = $2",
+                )
+                .bind(account)
+                .bind(id)
+                .bind(after)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+            }
+            changes.push(quantity_change(id, type_id, quantity, after)?);
+        }
+        let key = |what: &str| format!("tiki.{what}.{}", recycle.operation_id.get().simple());
+        let mileage_total = stack_quantity(&mut transaction, account, recycle.mileage_type_id)
+            .await?
+            + i64::from(recycle.mileage);
+        let points = mileage_total / MILEAGE_PER_TIKI_POINT;
+        if let Some(change) = set_stack(
+            &mut transaction,
+            account,
+            recycle.mileage_type_id,
+            &key("mileage"),
+            mileage_total % MILEAGE_PER_TIKI_POINT,
+        )
+        .await?
+        {
+            changes.push(change);
+        }
+        if points > 0 {
+            let held =
+                stack_quantity(&mut transaction, account, recycle.tiki_point_type_id).await?;
+            if let Some(change) = set_stack(
+                &mut transaction,
+                account,
+                recycle.tiki_point_type_id,
+                &key("points"),
+                held + points,
+            )
+            .await?
+            {
+                changes.push(change);
+            }
+        }
+        let balance = pang - cost;
+        sqlx::query("UPDATE profiles SET pang = $2, updated_at = now() WHERE account_id = $1")
+            .bind(account)
+            .bind(balance)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?;
+        let column = |pick: fn(&InventoryQuantityChange) -> i64| -> Vec<i64> {
+            changes.iter().map(pick).collect()
+        };
+        sqlx::query(
+            "INSERT INTO tiki_recycles \
+             (operation_id, account_id, pang_cost, result_pang_balance, mileage, tiki_points, \
+              item_ids, item_type_ids, quantities_before, quantities_after) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(recycle.operation_id.get())
+        .bind(account)
+        .bind(cost)
+        .bind(balance)
+        .bind(i64::from(recycle.mileage))
+        .bind(points)
+        .bind(column(|row| row.inventory_id.get()))
+        .bind(column(|row| i64::from(row.type_id)))
+        .bind(column(|row| i64::from(row.before)))
+        .bind(column(|row| i64::from(row.after)))
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)?;
+        Ok(TikiRecycleOutcome::Recycled {
+            changes,
+            pang_balance: u64::try_from(balance).map_err(|_| RepositoryError::CorruptData)?,
+            tiki_points: u32::try_from(points).map_err(|_| RepositoryError::CorruptData)?,
         })
     }
 }

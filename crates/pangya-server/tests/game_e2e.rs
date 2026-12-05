@@ -15404,3 +15404,181 @@ async fn game_retail_legacy_tiki_shop_trades_both_ways(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #20 over the encrypted wire: Tiki recycling (`0x018D`). Two hats worth 600 mileage
+/// each cost 200 pang a line (`0x00C8`); with 500 mileage already held, the 1,700 total mints one
+/// Tiki point and leaves 700 (`0x0216`: both hats, the mileage stack, the new Tiki point), and
+/// the reply reports the 1,200 earned and no bonus (`0x0274`). A hat no longer owned is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_tiki_recycle_mints_points_from_mileage(pool: PgPool) {
+    const HAT: u32 = 0x0800_0800;
+    const MILEAGE: u32 = 0x1a00_02a7;
+    const TIKI: u32 = 0x1a00_02a6;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-recycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let priced = |type_id: u32, size: usize| {
+        let mut row = record(type_id, size);
+        row[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        row[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        row
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[record(
+            0x1000_0000,
+            pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        )],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    manifest += &stat_client_table(
+        &base,
+        "item.bin",
+        "consumable",
+        208,
+        &[
+            priced(0x1a00_0001, 208),
+            priced(TIKI, 208),
+            priced(MILEAGE, 208),
+        ],
+    );
+    // 600 mileage a hat, no bonus weight, Cookie kind, 200 pang a line.
+    let mut hat = priced(HAT, pangya_data::CLIENT_PAK_PART_RECORD_BYTES);
+    let tiki = pangya_data::CLIENT_TIKI_OFFSET;
+    hat[tiki + 8..tiki + 10].copy_from_slice(&600_u16.to_le_bytes());
+    hat[tiki + 16..tiki + 20].copy_from_slice(&2_u32.to_le_bytes());
+    hat[tiki + 20..tiki + 24].copy_from_slice(&200_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "part.bin",
+        "character_part",
+        pangya_data::CLIENT_PAK_PART_RECORD_BYTES,
+        &[hat],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("recycle catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RRecycler", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    sqlx::query("UPDATE profiles SET pang = 1000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let insert = |type_id: u32, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account_id.get())
+            .bind(i64::from(type_id))
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let first = insert(HAT, "recycle.hat.1", 1, "character_part").await;
+    let second = insert(HAT, "recycle.hat.2", 1, "character_part").await;
+    insert(MILEAGE, "recycle.mileage", 500, "consumable").await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("recycle service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RRecycler").await;
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    let wire = |id: i64| u32::try_from(id).expect("id");
+    let recycle = words(&[2, HAT, wire(first), 1, HAT, wire(second), 1]);
+
+    send_packet(&mut stream, key, 3, 0x018d, &recycle).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(
+        (le_u32_at(&spent, 0), le_u32_at(&spent, 8)),
+        (600, 400),
+        "two lines at 200 pang"
+    );
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, le_u32_at(&update, 4)), (0x0216, 4));
+    let entry = |index: usize| {
+        let at = 8 + 50 * index;
+        (
+            le_u32_at(&update, at + 1),
+            le_u32_at(&update, at + 13),
+            le_u32_at(&update, at + 17),
+        )
+    };
+    assert_eq!(
+        [entry(0), entry(1), entry(2), entry(3)],
+        [(HAT, 1, 0), (HAT, 1, 0), (MILEAGE, 500, 700), (TIKI, 0, 1)]
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0274, words(&[0, 1_200, 0]))
+    );
+    send_packet(
+        &mut stream,
+        key,
+        4,
+        0x018d,
+        &words(&[1, HAT, wire(first), 1]),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0274, words(&[0x0520_0900])),
+        "that hat is gone"
+    );
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

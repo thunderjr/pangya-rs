@@ -3036,6 +3036,42 @@ where
                                     break Err(error);
                                 }
                             } else if self.config.retail_bootstrap
+                                && frame.opcode
+                                    == <pangya_protocol::RetailTikiRecycle as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let mut digest = Sha256::new();
+                                digest.update(frame.opcode.to_le_bytes());
+                                digest.update(&frame.payload);
+                                let payload_digest: [u8; 32] = digest.finalize().into();
+                                let sequence =
+                                    tiki_replays.sequence(frame.metadata.salt, payload_digest);
+                                let operation_id = tiki::legacy_tiki_operation_id(
+                                    established.account_id,
+                                    tiki_scope,
+                                    sequence,
+                                    frame.opcode,
+                                    &frame.payload,
+                                );
+                                if let Err(error) = self
+                                    .handle_retail_tiki_recycle(
+                                        &mut framed,
+                                        established.account_id,
+                                        &frame.payload,
+                                        operation_id,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
                                 && tiki::is_legacy_tiki_opcode(frame.opcode)
                             {
                                 let Some(established) = identity.as_ref() else {

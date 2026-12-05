@@ -171,6 +171,94 @@ tiki_reply!(
     true
 );
 
+/// SuperSS-Dev's default `0x0274` refusal (`channel.cpp:8777`).
+pub const TIKI_RECYCLE_REFUSED: u32 = 0x0520_0900;
+
+/// One row of a `0x018D` recycle: `typeid:u32, id:i32, qntd:u32` (`channel.cpp:8534-8540`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailTikiRecycleLine {
+    /// Catalog id.
+    pub type_id: u32,
+    /// Inventory id.
+    pub item_id: u32,
+    /// Units recycled.
+    pub quantity: u32,
+}
+
+/// Client `0x018D`: recycle items at the Tiki shop for mileage (`channel.cpp:8527`): a `u32`
+/// count, then the rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailTikiRecycle {
+    /// Rows.
+    pub lines: Vec<RetailTikiRecycleLine>,
+}
+
+impl DecodePacket for RetailTikiRecycle {
+    const OPCODE: u16 = 0x018D;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        let count = usize::try_from(reader.u32_le()?).unwrap_or(usize::MAX);
+        if count == 0 || count > MAX_LEGACY_TIKI_LINES {
+            return Err(reader.invalid("Tiki recycle line count out of range"));
+        }
+        let lines = (0..count)
+            .map(|_| {
+                Ok(RetailTikiRecycleLine {
+                    type_id: reader.u32_le()?,
+                    item_id: reader.u32_le()?,
+                    quantity: reader.u32_le()?,
+                })
+            })
+            .collect::<Result<Vec<_>, PacketDecodeError>>()?;
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("Tiki recycle has trailing bytes"));
+        }
+        Ok(Self { lines })
+    }
+}
+
+/// Server `0x0274`: the mileage a recycle earned and its bonus (`channel.cpp:8762-8768`), or the
+/// refusal code alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailTikiRecycled {
+    /// `0:u32, mileage:u32, bonus:u32`.
+    Recycled {
+        /// Mileage from the items.
+        mileage: u32,
+        /// Bonus mileage.
+        bonus: u32,
+    },
+    /// Refusal code.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailTikiRecycled {
+    const OPCODE: u16 = 0x0274;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Recycled { mileage, bonus } => {
+                writer.u32_le(0);
+                writer.u32_le(*mileage);
+                writer.u32_le(*bonus);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

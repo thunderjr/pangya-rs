@@ -5889,6 +5889,54 @@ pub enum LegacyTikiOutcome {
     Refused,
 }
 
+/// One row recycled at the Tiki shop (client `0x018D`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TikiRecycleLine {
+    /// The owned row.
+    pub inventory_id: InventoryItemId,
+    /// Its catalog id.
+    pub type_id: u32,
+    /// Units recycled.
+    pub quantity: u32,
+}
+
+/// A Tiki shop recycle: items for mileage, every thousand mileage one Tiki point, both kept as
+/// items (SuperSS-Dev `channel::requestTikiShopExchangeItem`, `Game Server/GAME/channel.cpp:
+/// 8527-8760`). Exactly once per operation id.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TikiRecycle {
+    /// Owner.
+    pub account_id: AccountId,
+    /// Exactly-once key.
+    pub operation_id: EconomyOperationId,
+    /// What is recycled.
+    pub lines: Vec<TikiRecycleLine>,
+    /// Pang the recycling costs.
+    pub pang_cost: u64,
+    /// Mileage earned, bonus included.
+    pub mileage: u32,
+    /// The mileage item's catalog id.
+    pub mileage_type_id: u32,
+    /// The Tiki point item's catalog id.
+    pub tiki_point_type_id: u32,
+}
+
+/// Result of a Tiki shop recycle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TikiRecycleOutcome {
+    /// Applied, or the stored result of the same operation.
+    Recycled {
+        /// Every row it changed: the recycled rows, then mileage and Tiki points.
+        changes: Vec<InventoryQuantityChange>,
+        /// Pang balance afterwards.
+        pang_balance: u64,
+        /// Tiki points earned.
+        tiki_points: u32,
+    },
+    /// An item is missing, short or equipped, or the pang falls short; nothing changed.
+    Refused,
+}
+
 /// How a drawn workshop level-up ends (clients `0x0165` and `0x0166`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClubWorkshopSettle {
@@ -6100,6 +6148,14 @@ pub trait PlayerRepository: Send + Sync {
         _trade: LegacyTikiTrade,
     ) -> RepositoryFuture<'_, Result<LegacyTikiOutcome, RepositoryError>> {
         Box::pin(std::future::ready(Ok(LegacyTikiOutcome::Refused)))
+    }
+
+    /// Recycles items at the Tiki shop exactly once.
+    fn recycle_tiki(
+        &self,
+        _recycle: TikiRecycle,
+    ) -> RepositoryFuture<'_, Result<TikiRecycleOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(TikiRecycleOutcome::Refused)))
     }
 
     /// Keeps or undoes a drawn workshop point (SuperSS-Dev `channel.cpp:10249-10443`).

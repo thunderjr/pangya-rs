@@ -272,7 +272,8 @@ pub use us852_tiki::{
     LEGACY_TIKI_REFUSED, MAX_LEGACY_TIKI_LINES, RETAIL_LEGACY_TIKI_OPEN, RETAIL_LEGACY_TIKI_POINTS,
     RetailLegacyTikiBought, RetailLegacyTikiHandedIn, RetailLegacyTikiOpened,
     RetailLegacyTikiPoints, RetailTikiBuy, RetailTikiBuyLine, RetailTikiHandIn,
-    RetailTikiHandInLine,
+    RetailTikiHandInLine, RetailTikiRecycle, RetailTikiRecycleLine, RetailTikiRecycled,
+    TIKI_RECYCLE_REFUSED,
 };
 pub use writer::PacketWriter;
 
