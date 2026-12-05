@@ -12,7 +12,9 @@ mod club_sets;
 pub mod lobby;
 mod mail;
 pub mod match_state;
+mod papel;
 pub mod room;
+mod scratchy;
 mod statistics;
 pub mod stroke_state;
 
@@ -56,15 +58,16 @@ use pangya_domain::{
     CharacterStatChangeResult, CharacterStatDirection, ConsumeHandover, ConsumeItem, CourseId,
     EconomyCommit, EconomyError, EconomyItemSelector, EconomyOperationId, EconomyRepository,
     EquipmentChange, HandoverRepository, InventoryClass, InventoryItemId, ItemDefinition,
-    ItemDurability, ItemKind, ItemStacking, ItemTypeId, LoginBonusReward, MarkSoloInGame,
-    MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate,
-    MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchResultKey, MatchSeed, MemberCard,
-    MemberSnapshot, Nickname, OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId,
-    PlayerRepository, PlayerSnapshot, PurchaseRequest, RecentPlayer, RepairItem, RepositoryError,
-    RetailEquipmentChange, RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword,
-    RoomProfile, RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind,
-    ShopOverlay, SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
-    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
+    ItemDurability, ItemKind, ItemStacking, ItemTypeId, LoginBonusReward, MailClaimedItem,
+    MarkSoloInGame, MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome,
+    MascotMessageUpdate, MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchResultKey,
+    MatchSeed, MemberCard, MemberSnapshot, Nickname, OfflineNoteClaim, OfflineNoteRequest,
+    PapelPayment, PapelPlay, PapelPrize, PlayerConnectionId, PlayerRepository, PlayerSnapshot,
+    PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
+    RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword, RoomProfile, RoomSettings,
+    RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind, ShopOverlay, SoloMatchResult,
+    SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult,
+    StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
@@ -88,34 +91,36 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
-    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
-    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
-    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
-    RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
-    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
-    RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
-    RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
-    RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
-    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCookieBalanceRequest,
-    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
-    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
-    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
-    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
-    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
-    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
-    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailLoginBonusClaimRequest,
-    RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant, RetailLoginBonusRequest,
-    RetailLoginBonusStatus, RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed,
-    RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer,
-    RetailMatchStart, RetailMatchStatisticsReport, RetailMessageServerList,
-    RetailMessageServerListRequest, RetailMultiplayerJoined, RetailMultiplayerLeft,
-    RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture, RetailMyRoomInventoryRequest,
-    RetailMyRoomLayout, RetailNewSessionKey, RetailNewSessionKeyRequest, RetailPangBalance,
-    RetailPangRate, RetailPangSpent, RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData,
-    RetailPlayerHistoryEntries, RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo,
-    RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailPlayerStartHole, RetailPlayerStatistics,
+    RetailBigPapelPlay, RetailBigPapelPlayed, RetailCaddie, RetailCard, RetailCardExchange,
+    RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
+    RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
+    RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
+    RetailCardSlotRequest, RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice,
+    RetailChannelJoined, RetailCharacter, RetailCharacterMasteryCardApply,
+    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
+    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
+    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
+    RetailCharacterStatusUpdate, RetailClientException, RetailClubChangeAnnounce,
+    RetailClubChangeRequest, RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment,
+    RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate,
+    RetailEquipmentUpdated, RetailEquippedCard, RetailEquippedCards, RetailFinishHole,
+    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
+    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant,
+    RetailLoginBonusRequest, RetailLoginBonusStatus, RetailMascotMessageResult,
+    RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo,
+    RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
+    RetailMatchStatisticsReport, RetailMessageServerList, RetailMessageServerListRequest,
+    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
+    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
+    RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
+    RetailPapelBall, RetailPapelDraw, RetailPapelPlay, RetailPapelPlayed, RetailPapelUnlimited,
+    RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
+    RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerLeftNotice,
+    RetailPlayerQuitGame, RetailPlayerStartHole, RetailPlayerStatistics,
     RetailPlayerStatisticsReport, RetailPointBalance, RetailPracticeShotSync,
     RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem, RetailPurchaseRequest,
     RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened, RetailRateTable,
@@ -126,31 +131,33 @@ use pangya_protocol::{
     RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick,
     RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange,
     RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus, RetailRoomType,
-    RetailSelectChannel, RetailServerEntry, RetailServerList, RetailServerListRequest,
-    RetailServerTime, RetailServerTimeRequest, RetailShopJoin, RetailShopJoined,
-    RetailShotCommitRelay, RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest,
-    RetailShotSync, RetailSlotAssignItem, RetailStanding, RetailSubServerConnect,
-    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd,
-    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
-    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
-    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
-    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
-    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
-    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
-    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
-    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
-    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
-    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
-    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
-    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
-    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
-    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
-    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
-    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
-    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
-    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
-    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,
+    RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused, RetailSelectChannel,
+    RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
+    RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotCommitRelay,
+    RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest, RetailShotSync,
+    RetailSlotAssignItem, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd, RetailTurnStart,
+    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
+    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
+    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
+    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
+    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
+    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
+    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
+    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
+    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
+    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
+    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
+    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
+    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
+    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
+    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
+    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
+    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
+    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
+    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -2682,6 +2689,14 @@ where
                                 // trusting a session copy (`Game Server/GAME/channel.cpp:11578-11588`).
                                 let (_, points) = self.retail_balances(established.account_id).await?;
                                 self.send(&mut framed, &RetailPointBalance { points }).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == <RetailScratchyOpen as DecodePacket>::OPCODE {
+                                decode_packet_payload::<RetailScratchyOpen>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                if identity.is_none() { break Err(GameRuntimeError::Protocol); }
+                                self.send(&mut framed, &RetailScratchyOpened).await?;
+                            } else if self.config.retail_bootstrap && frame.opcode == <RetailScratchySerial as DecodePacket>::OPCODE {
+                                decode_packet_payload::<RetailScratchySerial>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
+                                if identity.is_none() { break Err(GameRuntimeError::Protocol); }
+                                self.send(&mut framed, &RetailScratchySerialRefused).await?;
                             } else if self.config.retail_bootstrap && frame.opcode == RetailRareShopOpen::OPCODE {
                                 decode_packet_payload::<RetailRareShopOpen>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if identity.is_none() { break Err(GameRuntimeError::Protocol); }
@@ -2757,6 +2772,9 @@ where
                                         | <RetailRentalDelete as DecodePacket>::OPCODE
                                         | <RetailCometRefill as DecodePacket>::OPCODE
                                         | <RetailCardPackOpen as DecodePacket>::OPCODE
+                                        | <RetailPapelPlay as DecodePacket>::OPCODE
+                                        | <RetailBigPapelPlay as DecodePacket>::OPCODE
+                                        | <RetailScratchyPlay as DecodePacket>::OPCODE
                                         | <RetailCardExchange as DecodePacket>::OPCODE
                                 )
                             {
@@ -10083,6 +10101,250 @@ where
         .await
     }
 
+    /// Plays Papel Shuffle (`0x014B`) or Big Papel (`0x0186`) once.
+    ///
+    /// The balls are drawn here (`papel::draw`); the repository pays — a Papel coupon when one
+    /// is owned for Papel Shuffle, Pang otherwise — and grants every prize once per frame. The
+    /// replies follow SuperSS (`GAME/channel.cpp:15856-15906`, `:16040-16113`): Big Papel first
+    /// sends the Pang it spent (`0x00C8`), then both send `0x0216` with every item row changed,
+    /// `0x00FB` with the remaining plays (unlimited), and the balls in `0x021B`/`0x026C`.
+    /// A refusal is the result frame with SuperSS's code alone: `0x0102` when Pang or coupon
+    /// falls short, its fallback `0x5900100` otherwise.
+    async fn play_retail_papel(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        big: bool,
+    ) -> Result<(), GameRuntimeError> {
+        let refuse = |status: u32| {
+            if big {
+                PapelReply::Big(RetailBigPapelPlayed::Failed(status))
+            } else {
+                PapelReply::Normal(RetailPapelPlayed::Failed(status))
+            }
+        };
+        let owned: std::collections::BTreeSet<u32> =
+            match self.repository.load_player_snapshot(account_id).await {
+                Ok(snapshot) => snapshot
+                    .inventory
+                    .iter()
+                    .map(|item| item.item_type_id.get())
+                    .collect(),
+                Err(_) => return self.send_papel(framed, refuse(PAPEL_FAILED)).await,
+            };
+        let balls = if big {
+            papel::BIG_PAPEL_BALLS
+        } else {
+            papel::papel_balls(&mut OsRng)
+        };
+        let Some(drawn) = papel::draw(
+            &self.catalog,
+            balls,
+            |type_id| owned.contains(&type_id.get()),
+            &mut OsRng,
+        ) else {
+            return self.send_papel(framed, refuse(PAPEL_FAILED)).await;
+        };
+        let payment = if big {
+            PapelPayment::Pang(papel::BIG_PAPEL_PRICE)
+        } else {
+            PapelPayment::CouponOrPang {
+                coupons: papel::PAPEL_COUPONS.map(ItemTypeId::new),
+                pang: papel::PAPEL_PRICE,
+            }
+        };
+        let played = match self
+            .repository
+            .play_papel(PapelPlay {
+                account_id,
+                operation_id,
+                payment,
+                prizes: drawn
+                    .iter()
+                    .map(|ball| PapelPrize {
+                        definition: ball.definition,
+                        quantity: ball.quantity,
+                        color: ball.color,
+                        rarity: ball.rarity,
+                    })
+                    .collect(),
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(played) | EconomyCommit::Replayed(played)) => played,
+            Err(EconomyError::InsufficientPang) => {
+                return self.send_papel(framed, refuse(PAPEL_NO_PANG)).await;
+            }
+            Err(error) => {
+                tracing::debug!(?error, big, "papel play refused");
+                return self.send_papel(framed, refuse(PAPEL_FAILED)).await;
+            }
+        };
+        let wire_id = |id: InventoryItemId| u32::try_from(id.get()).unwrap_or(0);
+        let change = |item: MailClaimedItem| RetailCardItemChange {
+            item_type_id: item.item_type_id.get(),
+            inventory_id: wire_id(item.inventory_id),
+            quantity_before: item.quantity_before,
+            quantity_after: item.quantity_after,
+        };
+        let mut items: Vec<_> = played
+            .prizes
+            .iter()
+            .map(|prize| change(prize.item))
+            .collect();
+        if let Some(coupon) = played.coupon {
+            items.push(change(coupon));
+        }
+        // The stored draw, not this call's: a replay shows exactly what was granted.
+        let balls = played
+            .prizes
+            .iter()
+            .map(|prize| RetailPapelBall {
+                color: u32::from(prize.color),
+                item_type_id: prize.item.item_type_id.get(),
+                inventory_id: wire_id(prize.item.inventory_id),
+                quantity: prize.item.quantity_after - prize.item.quantity_before,
+                rarity: u32::from(prize.rarity),
+            })
+            .collect();
+        let draw = RetailPapelDraw {
+            coupon_inventory_id: played
+                .coupon
+                .map_or(0, |coupon| wire_id(coupon.inventory_id)),
+            balls,
+            pang: played.pang_balance,
+            cookies: played.points,
+        };
+        if big {
+            self.send(
+                framed,
+                &RetailPangSpent {
+                    remaining: played.pang_balance,
+                    spent: played.pang_cost,
+                },
+            )
+            .await?;
+        }
+        let unix_time = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        self.send(
+            framed,
+            &RetailCardItemsUpdate {
+                unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                items,
+            },
+        )
+        .await?;
+        self.send(framed, &RetailPapelUnlimited).await?;
+        let reply = if big {
+            PapelReply::Big(RetailBigPapelPlayed::Drawn(draw))
+        } else {
+            PapelReply::Normal(RetailPapelPlayed::Drawn(draw))
+        };
+        self.send_papel(framed, reply).await
+    }
+
+    /// Scratches one card for client `0x0070`: the prize is drawn here (`scratchy::draw`), the
+    /// repository spends the card and grants the prize once per operation, then the client gets
+    /// `0x0216` (card first, as K4T removes it before adding, `ScratchCardCoreSystem.cs:139-146`)
+    /// and `0x00DD` with the stored prize.
+    async fn play_retail_scratchy(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+    ) -> Result<(), GameRuntimeError> {
+        let refuse = |status| RetailScratchyPlayed::Failed(status);
+        let owned: std::collections::BTreeSet<u32> =
+            match self.repository.load_player_snapshot(account_id).await {
+                Ok(snapshot) => snapshot
+                    .inventory
+                    .iter()
+                    .map(|item| item.item_type_id.get())
+                    .collect(),
+                Err(_) => return self.send(framed, &refuse(SCRATCHY_FAILED)).await,
+            };
+        let Some(prize) = scratchy::draw(
+            &self.catalog,
+            |type_id| owned.contains(&type_id.get()),
+            &mut OsRng,
+        ) else {
+            return self.send(framed, &refuse(SCRATCHY_FAILED)).await;
+        };
+        let played = match self
+            .repository
+            .play_papel(PapelPlay {
+                account_id,
+                operation_id,
+                payment: PapelPayment::Item {
+                    items: scratchy::SCRATCHY_CARDS.map(ItemTypeId::new),
+                },
+                prizes: vec![PapelPrize {
+                    definition: prize.definition,
+                    quantity: prize.quantity,
+                    color: 0,
+                    rarity: prize.rarity,
+                }],
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(played) | EconomyCommit::Replayed(played)) => played,
+            Err(EconomyError::NotOwned) => {
+                return self.send(framed, &refuse(SCRATCHY_NO_CARD)).await;
+            }
+            Err(error) => {
+                tracing::debug!(?error, "scratchy play refused");
+                return self.send(framed, &refuse(SCRATCHY_FAILED)).await;
+            }
+        };
+        let Some(card) = played.coupon else {
+            return self.send(framed, &refuse(SCRATCHY_FAILED)).await;
+        };
+        let wire_id = |id: InventoryItemId| u32::try_from(id.get()).unwrap_or(0);
+        let change = |item: MailClaimedItem| RetailCardItemChange {
+            item_type_id: item.item_type_id.get(),
+            inventory_id: wire_id(item.inventory_id),
+            quantity_before: item.quantity_before,
+            quantity_after: item.quantity_after,
+        };
+        let mut items = vec![change(card)];
+        items.extend(played.prizes.iter().map(|prize| change(prize.item)));
+        let unix_time = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        self.send(
+            framed,
+            &RetailCardItemsUpdate {
+                unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                items,
+            },
+        )
+        .await?;
+        let prizes = played
+            .prizes
+            .iter()
+            .map(|prize| RetailScratchyPrize {
+                item_type_id: prize.item.item_type_id.get(),
+                inventory_id: wire_id(prize.item.inventory_id),
+                quantity: prize.item.quantity_after - prize.item.quantity_before,
+            })
+            .collect();
+        self.send(framed, &RetailScratchyPlayed::Won(prizes)).await
+    }
+
+    async fn send_papel(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        reply: PapelReply,
+    ) -> Result<(), GameRuntimeError> {
+        match reply {
+            PapelReply::Normal(reply) => self.send(framed, &reply).await,
+            PapelReply::Big(reply) => self.send(framed, &reply).await,
+        }
+    }
+
     /// Opens one card pack (client `0x00CA`): the server draws the cards (`cards::draw_pack`),
     /// the repository consumes the pack and grants them once per frame, and the reply is
     /// `0x0154`. Anything refused answers `0x0154` with SuperSS's single failure code.
@@ -10155,6 +10417,38 @@ where
         let operation_id =
             inventory_removal_operation_id(account_id, opcode, payload, scope, sequence);
         match opcode {
+            <RetailPapelPlay as DecodePacket>::OPCODE
+            | <RetailBigPapelPlay as DecodePacket>::OPCODE => {
+                let big = opcode == <RetailBigPapelPlay as DecodePacket>::OPCODE;
+                let decoded = if big {
+                    decode_packet_payload::<RetailBigPapelPlay>(payload, profile, ServiceKind::Game)
+                        .map(drop)
+                } else {
+                    decode_packet_payload::<RetailPapelPlay>(payload, profile, ServiceKind::Game)
+                        .map(drop)
+                };
+                if decoded.is_err() {
+                    let reply = if big {
+                        PapelReply::Big(RetailBigPapelPlayed::Failed(PAPEL_FAILED))
+                    } else {
+                        PapelReply::Normal(RetailPapelPlayed::Failed(PAPEL_FAILED))
+                    };
+                    return self.send_papel(framed, reply).await;
+                }
+                self.play_retail_papel(framed, account_id, operation_id, big)
+                    .await
+            }
+            <RetailScratchyPlay as DecodePacket>::OPCODE => {
+                if decode_packet_payload::<RetailScratchyPlay>(payload, profile, ServiceKind::Game)
+                    .is_err()
+                {
+                    return self
+                        .send(framed, &RetailScratchyPlayed::Failed(SCRATCHY_FAILED))
+                        .await;
+                }
+                self.play_retail_scratchy(framed, account_id, operation_id)
+                    .await
+            }
             <RetailCardExchange as DecodePacket>::OPCODE => {
                 match decode_packet_payload::<RetailCardExchange>(
                     payload,
@@ -12624,6 +12918,21 @@ fn card_slot_operation_id(
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// `0x021B`/`0x026C` refusal for too little Pang (SuperSS `0x5900102`, `GAME/channel.cpp:15753`).
+/// Scratchy refusal when no card is owned (K4T `ScratchCardCoreSystem.cs:149`).
+const SCRATCHY_NO_CARD: u32 = 3_000_036;
+/// Scratchy refusal for anything else; K4T's code for a failed grant (`:185`).
+const SCRATCHY_FAILED: u32 = 5;
+const PAPEL_NO_PANG: u32 = 0x0102;
+/// `0x021B`/`0x026C` fallback refusal (SuperSS `GAME/channel.cpp:15908-15913`).
+const PAPEL_FAILED: u32 = 0x0590_0100;
+
+/// A Papel result frame, normal or Big.
+enum PapelReply {
+    Normal(RetailPapelPlayed),
+    Big(RetailBigPapelPlayed),
 }
 
 fn inventory_removal_operation_id(

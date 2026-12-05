@@ -965,6 +965,13 @@ impl PgRepository {
 }
 
 impl EconomyRepository for PgRepository {
+    fn play_papel(
+        &self,
+        request: pangya_domain::PapelPlay,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::PapelPlayed>, EconomyError>> {
+        Box::pin(self.observed(self.play_papel_economy(request)))
+    }
+
     fn exchange_cards(
         &self,
         request: pangya_domain::CardExchange,
