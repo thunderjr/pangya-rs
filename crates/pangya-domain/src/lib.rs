@@ -1122,6 +1122,79 @@ pub struct CardExchanged {
     pub pang_balance: u64,
 }
 
+/// How one Papel play is paid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PapelPayment {
+    /// Pang, the server's price.
+    Pang(u64),
+    /// One coupon of any of these consumable catalog ids, the first owned; Pang when none is.
+    CouponOrPang {
+        /// Coupon catalog ids, in preference order.
+        coupons: [ItemTypeId; 3],
+        /// Price when no coupon is owned.
+        pang: u64,
+    },
+    /// One of these play items, the first owned; refused as not owned when none is. Scratchy
+    /// cards pay this way and share the Papel ledger, being the same trade: one item spent,
+    /// server-drawn prizes granted.
+    Item {
+        /// Play item catalog ids, in preference order.
+        items: [ItemTypeId; 4],
+    },
+}
+
+/// Play Papel once: pay, then grant the server-drawn prizes, once per operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PapelPlay {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// Payment.
+    pub payment: PapelPayment,
+    /// Prizes in draw order.
+    pub prizes: Vec<PapelPrize>,
+}
+
+/// One ball of a Papel play.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PapelPrize {
+    /// The prize's catalog definition.
+    pub definition: ItemDefinition,
+    /// Units won.
+    pub quantity: u32,
+    /// Ball colour 0–2, kept so a replay shows the same draw.
+    pub color: u8,
+    /// Prize rarity 0–2.
+    pub rarity: u8,
+}
+
+/// One ball of a committed Papel play.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PapelPrizeWon {
+    /// The row the prize landed in.
+    pub item: MailClaimedItem,
+    /// Ball colour 0–2.
+    pub color: u8,
+    /// Prize rarity 0–2.
+    pub rarity: u8,
+}
+
+/// Durable result of one Papel play.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PapelPlayed {
+    /// The coupon row used, with its quantity afterwards, when a coupon paid.
+    pub coupon: Option<MailClaimedItem>,
+    /// Pang charged (zero when a coupon paid).
+    pub pang_cost: u64,
+    /// One granted row per prize, in draw order.
+    pub prizes: Vec<PapelPrizeWon>,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+    /// Cookie balance afterwards.
+    pub points: u64,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4506,6 +4579,17 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: CardSlotChange,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<CardSlotChanged>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Plays Papel once, or exactly replays the committed result. Repositories without durable
+    /// inventory refuse it without mutating.
+    fn play_papel(
+        &self,
+        _request: PapelPlay,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<PapelPlayed>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))

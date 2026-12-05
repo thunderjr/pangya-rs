@@ -56,6 +56,7 @@ mod club_sets;
 mod economy;
 mod magic_box;
 mod mail;
+mod papel;
 mod quests;
 mod shop_bundles;
 mod statistics;
