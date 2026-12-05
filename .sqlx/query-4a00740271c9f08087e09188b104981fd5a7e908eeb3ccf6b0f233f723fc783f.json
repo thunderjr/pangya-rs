@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT c.id, c.account_id, c.item_type_id, c.starter_key, c.mastery, c.stat_power, c.stat_control, c.stat_accuracy, c.stat_spin, c.stat_curve FROM characters c JOIN profiles p ON p.selected_character_id = c.id WHERE p.account_id = $1",
+  "query": "SELECT c.id, c.account_id, c.item_type_id, c.starter_key, c.mastery, c.stat_power, c.stat_control, c.stat_accuracy, c.stat_spin, c.stat_curve, c.hair_color FROM characters c JOIN profiles p ON p.selected_character_id = c.id WHERE p.account_id = $1",
   "describe": {
     "columns": [
       {
@@ -52,6 +52,11 @@
         "ordinal": 9,
         "name": "stat_curve",
         "type_info": "Int2"
+      },
+      {
+        "ordinal": 10,
+        "name": "hair_color",
+        "type_info": "Int2"
       }
     ],
     "parameters": {
@@ -69,8 +74,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "5a1cf027404b936a704d03762dc1177bfc5c1fbe2bced6431815e9bde70c69ab"
+  "hash": "4a00740271c9f08087e09188b104981fd5a7e908eeb3ccf6b0f233f723fc783f"
 }

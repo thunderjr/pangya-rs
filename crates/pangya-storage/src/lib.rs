@@ -688,7 +688,7 @@ impl PgRepository {
         let characters = sqlx::query_as!(
             CharacterRow,
             "SELECT id, account_id, item_type_id, starter_key, mastery, stat_power, \
-                    stat_control, stat_accuracy, stat_spin, stat_curve FROM characters \
+                    stat_control, stat_accuracy, stat_spin, stat_curve, hair_color FROM characters \
              WHERE account_id = $1 ORDER BY id LIMIT $2",
             account_id.get(),
             character_limit
@@ -3745,12 +3745,14 @@ struct CharacterRow {
     stat_accuracy: i16,
     stat_spin: i16,
     stat_curve: i16,
+    hair_color: i16,
 }
 
-/// Decodes the five stat columns and mastery into the domain projection.
+/// Decodes the five stat columns, mastery and hair colour into the domain projection.
 pub(crate) fn character_progress_from_columns(
     mastery: i32,
     stats: [i16; CHARACTER_STAT_COUNT],
+    hair_color: i16,
 ) -> Result<CharacterProgress, RepositoryError> {
     let mut levels = [0_u8; CHARACTER_STAT_COUNT];
     for (level, value) in levels.iter_mut().zip(stats) {
@@ -3760,6 +3762,7 @@ pub(crate) fn character_progress_from_columns(
         stats: levels,
         mastery: u32::try_from(mastery).map_err(|_| RepositoryError::CorruptData)?,
         cards: [0; pangya_domain::CHARACTER_CARD_SLOTS],
+        hair_color: u8::try_from(hair_color).map_err(|_| RepositoryError::CorruptData)?,
     })
 }
 
@@ -4594,6 +4597,7 @@ fn player_snapshot_from_rows(
                         row.stat_spin,
                         row.stat_curve,
                     ],
+                    row.hair_color,
                 )?,
             })
         })
@@ -4689,7 +4693,7 @@ async fn load_aggregate_in_transaction(
     let character = sqlx::query_as!(
         CharacterRow,
         "SELECT c.id, c.account_id, c.item_type_id, c.starter_key, c.mastery, c.stat_power, \
-                c.stat_control, c.stat_accuracy, c.stat_spin, c.stat_curve \
+                c.stat_control, c.stat_accuracy, c.stat_spin, c.stat_curve, c.hair_color \
          FROM characters c JOIN profiles p ON p.selected_character_id = c.id \
          WHERE p.account_id = $1",
         account_id.get()
@@ -4752,6 +4756,7 @@ async fn load_aggregate_in_transaction(
                     character.stat_spin,
                     character.stat_curve,
                 ],
+                character.hair_color,
             )?,
         },
         inventory: inventory
