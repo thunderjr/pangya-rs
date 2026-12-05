@@ -8,17 +8,82 @@
 use super::*;
 use pangya_data::ClubSetDefinition;
 use pangya_domain::{
-    CHARACTER_STAT_COUNT, ClubSetWorkshop, ClubStatChange, ClubStatOutcome, ClubWorkshopLevelUp,
-    ClubWorkshopLevelUpOutcome, ClubWorkshopSettle, ClubWorkshopSettleOutcome, InventoryItemId,
+    CHARACTER_STAT_COUNT, ClubMasteryGrant, ClubSetTransformAnswer, ClubSetTransformOutcome,
+    ClubSetWorkshop, ClubStatChange, ClubStatOutcome, ClubWorkshopLevelUp,
+    ClubWorkshopLevelUpOutcome, ClubWorkshopRankUp, ClubWorkshopRankUpOutcome, ClubWorkshopSettle,
+    ClubWorkshopSettleOutcome, InventoryItemId, InventoryQuantityChange,
 };
 use pangya_protocol::{
-    RetailClubWorkshopStatus, RetailWorkshopLevelDrawn, RetailWorkshopLevelKept,
-    RetailWorkshopLevelUndone, RetailWorkshopLevelUp, workshop_refusal,
+    RetailClubItemEntry, RetailClubItemsUpdate, RetailClubWorkshopStatus, RetailWorkshopLevelDrawn,
+    RetailWorkshopLevelKept, RetailWorkshopLevelUndone, RetailWorkshopLevelUp,
+    RetailWorkshopRankUp, RetailWorkshopRanked, RetailWorkshopTransformDeclined,
+    RetailWorkshopTransformOffer, RetailWorkshopTransformed, rank_refusal, workshop_refusal,
 };
 use rand::RngCore;
 
 /// Achievement counter a kept workshop level-up advances (`channel.cpp:10322`).
 const WORKSHOP_LEVEL_UP_COUNTER: u32 = 0x6C40_00A2;
+/// Achievement counter a rank-up advances (`channel.cpp:10709`, `:10889`).
+const WORKSHOP_RANK_UP_COUNTER: u32 = 0x6C40_00A3;
+/// Achievement counter a transform advances (`channel.cpp:10838`).
+const WORKSHOP_TRANSFORM_COUNTER: u32 = 0x6C40_00A4;
+/// Achievement counter a rank S rank-up advances as well (`channel.cpp:10706-10707`).
+const WORKSHOP_RANK_S_COUNTER: u32 = 0x6C40_00A7;
+/// Rank S, the last.
+const RANK_S: u32 = 5;
+/// The special sets a rank-up may transform a set into, each drawn with weight 250 against
+/// 10,500 for none (`channel.cpp:10644-10650`).
+const TRANSFORM_DRAWS: [(u32, u32); 4] = [
+    (250, 0x1000_005D),
+    (250, 0x1000_005E),
+    (250, 0x1000_005F),
+    (750 * 14, 0),
+];
+
+/// The stat a rank-up raises for its card count: none raises accuracy, then curve, power, spin
+/// and control (`channel.cpp:10534`).
+const fn rank_up_stat(cards: u16) -> Option<usize> {
+    match cards {
+        0 => Some(2),
+        1 => Some(4),
+        2 => Some(0),
+        3 => Some(3),
+        4 => Some(1),
+        _ => None,
+    }
+}
+
+/// The workshop level within a rank: points past 30, modulo five (`ClubsetWorkshop::calcLevel`,
+/// `TYPE/pangya_game_st.h:1260-1267`); `-1` outside 30 to 59 points.
+fn workshop_level(slots: [u16; CHARACTER_STAT_COUNT], points: [i16; CHARACTER_STAT_COUNT]) -> i32 {
+    let total: i32 = slots
+        .iter()
+        .zip(points)
+        .map(|(slot, point)| i32::from(*slot) + i32::from(point))
+        .sum();
+    if (30..60).contains(&total) {
+        (total - 30) % 5
+    } else {
+        -1
+    }
+}
+
+/// Picks from `(weight, value)` pairs with one ticket.
+fn weighted<T: Copy>(choices: &[(u32, T)], rng: &mut impl RngCore) -> Option<T> {
+    let total: u32 = choices.iter().map(|(weight, _)| weight).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut ticket = rng.next_u32() % total;
+    choices.iter().find_map(|(weight, value)| {
+        if ticket < *weight {
+            Some(*value)
+        } else {
+            ticket -= weight;
+            None
+        }
+    })
+}
 
 /// The workshop rank of a set whose base slots and workshop points add up as given: one rank per
 /// five points from 30, none from 60 (SuperSS-Dev `ClubsetWorkshop::calcRank`,
@@ -113,6 +178,43 @@ fn workshop_status(
 pub(crate) struct PendingWorkshopLevelUp {
     operation_id: EconomyOperationId,
     club_id: InventoryItemId,
+}
+
+/// The transform a connection's last rank-up offered and the player has not yet answered
+/// (SuperSS-Dev `player_info::cwtc`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingTransform {
+    operation_id: EconomyOperationId,
+}
+
+/// Derives the exactly-once key of one `0x0167` frame on one transport.
+pub(crate) fn workshop_rank_up_operation_id(
+    account_id: AccountId,
+    scope: uuid::Uuid,
+    sequence: u64,
+    request: &RetailWorkshopRankUp,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-club-workshop-rank-up");
+    hasher.update(scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(sequence.to_le_bytes());
+    hasher.update(request.card_type_id.to_le_bytes());
+    hasher.update(request.quantity.to_le_bytes());
+    hasher.update(request.club_id.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+fn spent_entry(consumed: &InventoryQuantityChange) -> RetailClubItemEntry {
+    RetailClubItemEntry::Item {
+        type_id: consumed.type_id,
+        id: u32::try_from(consumed.inventory_id.get()).unwrap_or(0),
+        before: consumed.before,
+        after: consumed.after,
+    }
 }
 
 /// Derives the exactly-once key of one `0x0164` frame on one transport.
@@ -495,6 +597,357 @@ where
             }
         }
     }
+
+    /// Handles `0x0167`: spends the set's mastery (and any cards) on its next rank and one stat
+    /// point, then either answers `0x0240` or offers a transform with `0x0241`
+    /// (SuperSS-Dev `channel.cpp:10445-10720`).
+    pub(crate) async fn handle_retail_workshop_rank_up(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        payload: &[u8],
+        scope: uuid::Uuid,
+        sequence: u64,
+        pending: &mut Option<PendingTransform>,
+    ) -> Result<(), GameRuntimeError> {
+        let refused = RetailWorkshopRanked::Refused(rank_refusal::RANK_UP);
+        let Ok(request) = decode_packet_payload::<RetailWorkshopRankUp>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) else {
+            return self.send(framed, &refused).await;
+        };
+        let operation_id = workshop_rank_up_operation_id(account_id, scope, sequence, &request);
+        let Some((rank_up, type_id)) = self
+            .workshop_rank_up(account_id, &request, operation_id)
+            .await
+        else {
+            tracing::debug!(club_id = request.club_id, "workshop rank-up refused");
+            return self.send(framed, &refused).await;
+        };
+        let (consumed, workshop) = match self.repository.rank_up_club_workshop(rank_up).await {
+            Ok(ClubWorkshopRankUpOutcome::Ranked { consumed, workshop }) => (consumed, workshop),
+            Ok(ClubWorkshopRankUpOutcome::Refused) => return self.send(framed, &refused).await,
+            Err(error) => {
+                tracing::warn!(?error, "workshop rank-up could not be saved");
+                return self.send(framed, &refused).await;
+            }
+        };
+        let wire_club = u32::try_from(rank_up.club_id.get()).unwrap_or(0);
+        let now = unix_seconds(self.clock.now());
+        let mut entries: Vec<RetailClubItemEntry> = consumed.iter().map(spent_entry).collect();
+        entries.push(RetailClubItemEntry::Workshop(workshop_status(
+            now, type_id, wire_club, &workshop,
+        )));
+        self.send(
+            framed,
+            &RetailClubItemsUpdate {
+                unix_time: now,
+                entries,
+            },
+        )
+        .await?;
+        if rank_up.transform_type_id.is_some() {
+            *pending = Some(PendingTransform { operation_id });
+            return self.send(framed, &RetailWorkshopTransformOffer).await;
+        }
+        let stat = u32::try_from(rank_up.stat.index()).unwrap_or(0);
+        self.send(
+            framed,
+            &RetailWorkshopRanked::Ranked {
+                stat,
+                club_id: wire_club,
+            },
+        )
+        .await?;
+        let mut counters = BTreeMap::from([(WORKSHOP_RANK_UP_COUNTER, 1)]);
+        if rank_up.rank == RANK_S as i32 {
+            counters.insert(WORKSHOP_RANK_S_COUNTER, 1);
+        }
+        self.advance_achievements(framed, account_id, counters)
+            .await
+    }
+
+    /// Validates a rank-up against the catalog, picks its stat and draws any transform.
+    async fn workshop_rank_up(
+        &self,
+        account_id: AccountId,
+        request: &RetailWorkshopRankUp,
+        operation_id: EconomyOperationId,
+    ) -> Option<(ClubWorkshopRankUp, u32)> {
+        let stat_index = rank_up_stat(request.quantity)?;
+        let cards = if request.quantity > 0 {
+            self.catalog.card(ItemTypeId::new(request.card_type_id))?;
+            Some((request.card_type_id, request.quantity))
+        } else {
+            None
+        };
+        let club_id = InventoryItemId::new(i64::from(request.club_id)).ok()?;
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let item = snapshot.inventory.iter().find(|item| item.id == club_id)?;
+        let club = self.catalog.club_set(item.item_type_id)?;
+        let workshop_type = u32::try_from(club.workshop_type).ok()?;
+        let workshop = self
+            .repository
+            .load_club_sets(account_id)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|progress| progress.inventory_id == club_id.get())
+            .unwrap_or_default()
+            .workshop;
+        let rank = workshop_rank(club.slots, workshop.stats)? + 1;
+        let limit = self
+            .catalog
+            .club_workshop_level_limit(workshop_type, rank)?;
+        let reached = i32::from(club.slots[stat_index]) + i32::from(workshop.stats[stat_index]);
+        if i32::from(limit[stat_index]) <= reached {
+            return None;
+        }
+        let costs = self.catalog.club_workshop_rank_exp(club.rank_exp_type)?;
+        let mastery_cost = *costs.get(usize::try_from(rank).ok()?)?;
+        if u32::try_from(workshop.mastery).unwrap_or(0) < mastery_cost {
+            return None;
+        }
+        let stat = CharacterStat::ALL.get(stat_index).copied()?;
+        let mut points = workshop.stats;
+        points[stat_index] += 1;
+        let bonus_stat = if rank == RANK_S {
+            let bonus = CharacterStat::ALL
+                .get(usize::try_from(club.rank_s_stat).ok()?)
+                .copied()?;
+            points[bonus.index()] += 1;
+            Some(bonus)
+        } else {
+            None
+        };
+        let transform_type_id = if club.transformable {
+            self.transform_offer(&snapshot, rank, &mut OsRng)
+        } else {
+            None
+        };
+        Some((
+            ClubWorkshopRankUp {
+                account_id,
+                operation_id,
+                club_id,
+                cards,
+                stat,
+                bonus_stat,
+                rank: i32::try_from(rank).ok()?,
+                level: workshop_level(club.slots, points),
+                mastery_cost,
+                expected: workshop,
+                transform_type_id,
+            },
+            item.item_type_id.get(),
+        ))
+    }
+
+    /// Draws whether a rank-up offers a transform, and into which member of the drawn special
+    /// family: the one whose own slots sit at the new rank, if the player does not own it
+    /// (`channel.cpp:10641-10690`).
+    fn transform_offer(
+        &self,
+        snapshot: &PlayerSnapshot,
+        rank: u32,
+        rng: &mut impl RngCore,
+    ) -> Option<u32> {
+        let drawn = weighted(&TRANSFORM_DRAWS, rng)?;
+        if drawn == 0 {
+            return None;
+        }
+        let member = self
+            .catalog
+            .club_set_family(ItemTypeId::new(drawn))
+            .into_iter()
+            .find(|club| workshop_rank(club.slots, [0; CHARACTER_STAT_COUNT]) == Some(rank))?;
+        let owned = snapshot
+            .inventory
+            .iter()
+            .any(|item| item.item_type_id == member.type_id);
+        (!owned).then_some(member.type_id.get())
+    }
+
+    /// Handles `0x0168` (`accept`) and `0x0169`: answers the transform the last rank-up offered
+    /// (SuperSS-Dev `channel.cpp:10722-10900`).
+    pub(crate) async fn handle_retail_workshop_transform(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        accept: bool,
+        pending: &mut Option<PendingTransform>,
+    ) -> Result<(), GameRuntimeError> {
+        let outcome = match pending.take() {
+            Some(offer) => match self
+                .repository
+                .answer_club_transform(ClubSetTransformAnswer {
+                    account_id,
+                    rank_up: offer.operation_id,
+                    accept,
+                })
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(?error, "club transform could not be saved");
+                    ClubSetTransformOutcome::Refused
+                }
+            },
+            None => ClubSetTransformOutcome::Refused,
+        };
+        match (outcome, accept) {
+            (
+                ClubSetTransformOutcome::Transformed {
+                    removed,
+                    removed_type_id,
+                    club_id,
+                    type_id,
+                    first,
+                },
+                true,
+            ) => {
+                let wire_club = u32::try_from(club_id.get()).unwrap_or(0);
+                self.send(
+                    framed,
+                    &RetailClubItemsUpdate {
+                        unix_time: unix_seconds(self.clock.now()),
+                        entries: vec![
+                            RetailClubItemEntry::Item {
+                                type_id: removed_type_id,
+                                id: u32::try_from(removed.get()).unwrap_or(0),
+                                before: 1,
+                                after: 0,
+                            },
+                            RetailClubItemEntry::Item {
+                                type_id,
+                                id: wire_club,
+                                before: 0,
+                                after: 1,
+                            },
+                        ],
+                    },
+                )
+                .await?;
+                self.send(
+                    framed,
+                    &RetailWorkshopTransformed::Transformed {
+                        type_id,
+                        club_id: wire_club,
+                    },
+                )
+                .await?;
+                if first {
+                    self.advance_achievements(
+                        framed,
+                        account_id,
+                        BTreeMap::from([(WORKSHOP_TRANSFORM_COUNTER, 1)]),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            (
+                ClubSetTransformOutcome::Declined {
+                    club_id,
+                    stat,
+                    first,
+                },
+                false,
+            ) => {
+                self.send(
+                    framed,
+                    &RetailWorkshopTransformDeclined::Declined {
+                        stat: u32::try_from(stat.index()).unwrap_or(0),
+                        club_id: u32::try_from(club_id.get()).unwrap_or(0),
+                    },
+                )
+                .await?;
+                if first {
+                    self.advance_achievements(
+                        framed,
+                        account_id,
+                        BTreeMap::from([(WORKSHOP_RANK_UP_COUNTER, 1)]),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            (_, true) => {
+                self.send(
+                    framed,
+                    &RetailWorkshopTransformed::Refused(rank_refusal::TRANSFORM),
+                )
+                .await
+            }
+            (_, false) => {
+                self.send(
+                    framed,
+                    &RetailWorkshopTransformDeclined::Refused(rank_refusal::DECLINE),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Adds a settled match's mastery to the club set the player had equipped: ten points times
+    /// the set's `ClubSet.iff` rate for each hole reached, truncated per hole as SuperSS-Dev's
+    /// counter is (`GAME/game.cpp:1435`), once per match, then shows the set's new workshop
+    /// state (`:1632-1660`).
+    pub(crate) async fn grant_match_mastery(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        match_id: MatchId,
+        holes: u8,
+    ) -> Result<(), GameRuntimeError> {
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return Ok(());
+        };
+        let Some(club_id) = snapshot.equipment.club_item_id else {
+            return Ok(());
+        };
+        let Some(item) = snapshot.inventory.iter().find(|item| item.id == club_id) else {
+            return Ok(());
+        };
+        let Some(club) = self.catalog.club_set(item.item_type_id) else {
+            return Ok(());
+        };
+        let per_hole = (10.0 * club.mastery_rate).max(0.0) as u32;
+        let points = per_hole.saturating_mul(u32::from(holes));
+        let granted = match self
+            .repository
+            .grant_club_mastery(ClubMasteryGrant {
+                account_id,
+                match_id,
+                club_id,
+                points,
+            })
+            .await
+        {
+            Ok(Some(workshop)) => workshop,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(?error, "club mastery could not be saved");
+                return Ok(());
+            }
+        };
+        self.send(
+            framed,
+            &workshop_status(
+                unix_seconds(self.clock.now()),
+                item.item_type_id.get(),
+                u32::try_from(club_id.get()).unwrap_or(0),
+                &granted,
+            ),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +980,10 @@ mod tests {
             workshop_type: 0,
             recovery_points: 3,
             mastery_rate: 1.0,
+            rank_s_stat: 0,
+            rank_exp_type: 0,
+            transformable: false,
+            pangya_logo: 0,
         }
     }
 
@@ -582,5 +1039,32 @@ mod tests {
             draw_workshop_stat(&club, [6, 3, 4, 2, 2], limit, weights, None, &mut Fixed(0)),
             None
         );
+    }
+
+    #[test]
+    fn rank_ups_raise_accuracy_without_cards_and_steer_with_them() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(rank_up_stat),
+            [Some(2), Some(4), Some(0), Some(3), Some(1), None]
+        );
+    }
+
+    #[test]
+    fn level_counts_points_within_a_rank() {
+        assert_eq!(workshop_level([6, 6, 6, 6, 6], [0; 5]), 0);
+        assert_eq!(workshop_level([6, 6, 6, 6, 6], [4, 0, 0, 0, 0]), 4);
+        assert_eq!(workshop_level([6, 6, 6, 6, 6], [5, 0, 0, 0, 0]), 0);
+        assert_eq!(workshop_level([12, 12, 12, 12, 12], [0; 5]), -1);
+    }
+
+    #[test]
+    fn transform_draws_follow_their_weights() {
+        assert_eq!(weighted(&TRANSFORM_DRAWS, &mut Fixed(0)), Some(0x1000_005D));
+        assert_eq!(
+            weighted(&TRANSFORM_DRAWS, &mut Fixed(500)),
+            Some(0x1000_005F)
+        );
+        assert_eq!(weighted(&TRANSFORM_DRAWS, &mut Fixed(750)), Some(0));
+        assert_eq!(weighted::<u32>(&[], &mut Fixed(0)), None);
     }
 }

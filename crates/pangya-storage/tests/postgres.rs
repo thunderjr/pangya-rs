@@ -7196,3 +7196,152 @@ async fn club_workshop_level_ups_spend_once_and_settle_one_way(pool: PgPool) {
         ([0, 0, 0, 1, 0], 1)
     );
 }
+
+/// Issue #18: mastery is granted once per match; a rank-up spends it and its cards exactly once
+/// and refuses short mastery; a transform offer is answered one way only, and accepting it
+/// replaces the ranked set, equipped slot included.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn club_rank_ups_spend_mastery_once_and_transform_one_way(pool: PgPool) {
+    use pangya_domain::{
+        CharacterStat, ClubMasteryGrant, ClubSetTransformAnswer, ClubSetTransformOutcome,
+        ClubSetWorkshop, ClubWorkshopRankUp, ClubWorkshopRankUpOutcome,
+    };
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("RankSmith", Some("RankSmith")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let insert = |type_id: i64, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account_id.get())
+            .bind(type_id)
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let club = insert(0x1000_0001, "rank.club", 1, "club_set").await;
+    let card = insert(0x7c80_0001, "rank.card", 1, "card").await;
+    sqlx::query("UPDATE equipment_sets SET club_item_id = $2 WHERE account_id = $1")
+        .bind(account_id.get())
+        .bind(club)
+        .execute(&pool)
+        .await
+        .expect("equip");
+    let club_id = InventoryItemId::new(club).expect("id");
+    let grant = ClubMasteryGrant {
+        account_id,
+        match_id: MatchId::new(Uuid::new_v4()),
+        club_id,
+        points: 1_500,
+    };
+    let workshop = repository
+        .grant_club_mastery(grant)
+        .await
+        .expect("grant")
+        .expect("granted");
+    assert_eq!(workshop.mastery, 1_500);
+    assert_eq!(
+        repository.grant_club_mastery(grant).await.expect("again"),
+        None,
+        "one grant per match"
+    );
+
+    let rank_up = |cards, expected: ClubSetWorkshop, transform| ClubWorkshopRankUp {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        club_id,
+        cards,
+        stat: CharacterStat::Power,
+        bonus_stat: None,
+        rank: 1,
+        level: 0,
+        mastery_cost: 1_200,
+        expected,
+        transform_type_id: transform,
+    };
+    let first = rank_up(Some((0x7c80_0001, 1)), workshop, Some(0x1000_005d));
+    let ranked = repository.rank_up_club_workshop(first).await.expect("rank");
+    let ClubWorkshopRankUpOutcome::Ranked { consumed, workshop } = ranked else {
+        panic!("refused: {ranked:?}");
+    };
+    assert_eq!(
+        consumed.map(|spent| (spent.inventory_id.get(), spent.after)),
+        Some((card, 0))
+    );
+    assert_eq!(
+        (workshop.stats, workshop.mastery, workshop.rank),
+        ([1, 0, 0, 0, 0], 300, 1)
+    );
+    assert_eq!(
+        repository
+            .rank_up_club_workshop(first)
+            .await
+            .expect("replay"),
+        ranked
+    );
+    assert_eq!(
+        repository
+            .rank_up_club_workshop(rank_up(None, workshop, None))
+            .await
+            .expect("short"),
+        ClubWorkshopRankUpOutcome::Refused,
+        "300 mastery cannot pay 1,200"
+    );
+
+    let answer = |accept| ClubSetTransformAnswer {
+        account_id,
+        rank_up: first.operation_id,
+        accept,
+    };
+    let transformed = repository
+        .answer_club_transform(answer(true))
+        .await
+        .expect("accept");
+    let ClubSetTransformOutcome::Transformed {
+        removed,
+        club_id: new,
+        type_id,
+        first: true,
+        ..
+    } = transformed
+    else {
+        panic!("not transformed: {transformed:?}");
+    };
+    assert_eq!((removed, type_id), (club_id, 0x1000_005d));
+    assert_eq!(
+        repository
+            .answer_club_transform(answer(false))
+            .await
+            .expect("decline"),
+        ClubSetTransformOutcome::Refused,
+        "answered the other way already"
+    );
+    assert!(matches!(
+        repository
+            .answer_club_transform(answer(true))
+            .await
+            .expect("repeat"),
+        ClubSetTransformOutcome::Transformed { first: false, .. }
+    ));
+    let (equipped, old_rows): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT (SELECT club_item_id FROM equipment_sets WHERE account_id = $1), \
+                (SELECT count(*) FROM inventory_items WHERE id = $2)",
+    )
+    .bind(account_id.get())
+    .bind(club)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((equipped, old_rows), (Some(new.get()), 0));
+}

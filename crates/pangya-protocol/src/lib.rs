@@ -174,9 +174,11 @@ pub use us852_character::{
     RetailCharacterStatusUpdate, downgrade_status, upgrade_status,
 };
 pub use us852_club::{
-    RetailClubStatRequest, RetailClubStatResult, RetailClubWorkshopStatus,
-    RetailWorkshopLevelDrawn, RetailWorkshopLevelKept, RetailWorkshopLevelUndone,
-    RetailWorkshopLevelUp, workshop_refusal,
+    RetailClubItemEntry, RetailClubItemsUpdate, RetailClubStatRequest, RetailClubStatResult,
+    RetailClubWorkshopStatus, RetailWorkshopLevelDrawn, RetailWorkshopLevelKept,
+    RetailWorkshopLevelUndone, RetailWorkshopLevelUp, RetailWorkshopRankUp, RetailWorkshopRanked,
+    RetailWorkshopTransformDeclined, RetailWorkshopTransformOffer, RetailWorkshopTransformed,
+    rank_refusal, workshop_refusal,
 };
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
