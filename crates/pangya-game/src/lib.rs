@@ -37,6 +37,7 @@ pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
     RoomDisconnect, RoomEvent, RoomHandle, RoomIdentity, spawn_room,
 };
+pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
     MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome,
     StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
@@ -897,6 +898,10 @@ struct ConnectionMatchContext {
     /// A settled match whose achievement counters wait for the same `0x0006` as
     /// [`Self::settled`], so the client-reported counters join the server's in one batch.
     pending_achievements: Option<PendingAchievements>,
+    /// A Practice card just settled; its end-of-game `0x0006` is answered with the player's
+    /// statistics (`0x0045`) but records nothing, as SuperSS's Practice saves no lifetime
+    /// statistics (`Game Server/GAME/practice.cpp:408-466`).
+    practice_report_due: bool,
 }
 
 /// A settled match's achievement inputs, held until the client's `0x0006`.
@@ -1474,6 +1479,8 @@ where
     shop_overlay: watch::Receiver<ShopOverlay>,
     /// Box prize tables (`data.box_table`); empty unless the operator supplies one.
     box_tables: Arc<BoxTables>,
+    /// Scratchy cards and prizes (`data.scratchy_table`); empty unless the operator supplies one.
+    scratchy_table: Arc<ScratchyTable>,
     config: GameRuntimeConfig,
     clock: Arc<dyn GameClock>,
     message_server: pangya_protocol::MessageServerEntry,
@@ -1528,6 +1535,13 @@ where
     #[must_use]
     pub fn with_box_tables(mut self, tables: BoxTables) -> Self {
         self.box_tables = Arc::new(tables);
+        self
+    }
+    /// Installs the Scratchy cards and prizes client `0x0070` draws from. Without them every
+    /// play is refused.
+    #[must_use]
+    pub fn with_scratchy_table(mut self, table: ScratchyTable) -> Self {
+        self.scratchy_table = Arc::new(table);
         self
     }
     /// Injects the wall clock used by login-bonus server-day calculations and timestamps.
@@ -1758,6 +1772,7 @@ where
             // admin surface is enabled.
             shop_overlay: watch::channel(ShopOverlay::default()).1,
             box_tables: Arc::new(BoxTables::default()),
+            scratchy_table: Arc::new(ScratchyTable::default()),
             connection_ids: AtomicU64::new(1),
             global_connections: Arc::new(Semaphore::new(limits.global_connections)),
             source_connections: KeyedCapacityRegistry::new(
@@ -2218,6 +2233,7 @@ where
                             match_context = ConnectionMatchContext {
                                 settled: match_context.settled.take(),
                                 pending_achievements: match_context.pending_achievements.take(),
+                                practice_report_due: match_context.practice_report_due,
                                 ..ConnectionMatchContext::default()
                             };
                         }
@@ -6542,6 +6558,7 @@ where
                     // atomic from an observer's point of view.
                     self.record_retail_match_history(result).await?;
                     self.record_forfeit_statistics(result).await;
+                    match_context.practice_report_due = false;
                     match_context.settled = match_context.stroke.and_then(|context| {
                         let index = context
                             .roster
@@ -7462,6 +7479,38 @@ where
         Ok(delta)
     }
 
+    /// Sends the player's lifetime statistics (`0x0045`) as they stand.
+    async fn send_retail_player_statistics(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+    ) -> Result<(), GameRuntimeError> {
+        let totals = self
+            .repository
+            .load_player_statistics(account_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(?error, "player statistics unavailable");
+                pangya_domain::PlayerStatistics::default()
+            });
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        self.send(
+            framed,
+            &RetailPlayerStatisticsReport {
+                statistics: statistics::retail_statistics(
+                    &totals,
+                    u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    snapshot.profile.pang,
+                ),
+            },
+        )
+        .await
+    }
+
     /// Settles a match whose `0x0006` never came with the server's counters alone.
     async fn settle_pending_achievements(
         &self,
@@ -7938,6 +7987,25 @@ where
             return Ok(state);
         }
         if opcode == RetailMatchStatisticsReport::OPCODE
+            && std::mem::take(&mut match_context.practice_report_due)
+        {
+            // The body is validated but its counters are not kept: Practice pays Pang and
+            // experience at settlement and saves no lifetime statistics (SuperSS
+            // `Game Server/GAME/practice.cpp:427-455`, which answers with `0x0045`).
+            if decode_packet_payload::<RetailMatchStatisticsReport>(
+                payload,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game,
+            )
+            .is_err()
+            {
+                tracing::debug!("malformed Practice statistics report");
+            }
+            self.send_retail_player_statistics(framed, identity.account_id)
+                .await?;
+            return Ok(state);
+        }
+        if opcode == RetailMatchStatisticsReport::OPCODE
             && let Some(settled) = match_context.settled.take()
         {
             let statistics = self
@@ -8278,6 +8346,7 @@ where
                     None,
                 )
                 .await?;
+                match_context.practice_report_due = true;
                 Ok(GameState::InRoom)
             }
             _ => Err(GameRuntimeError::Protocol),
@@ -11670,6 +11739,10 @@ where
         operation_id: EconomyOperationId,
     ) -> Result<(), GameRuntimeError> {
         let refuse = |status| RetailScratchyPlayed::Failed(status);
+        // Without an operator table there is nothing to spend or draw: K4T's failed-grant code.
+        let Some(cards) = self.scratchy_table.cards() else {
+            return self.send(framed, &refuse(SCRATCHY_FAILED)).await;
+        };
         let owned: std::collections::BTreeSet<u32> =
             match self.repository.load_player_snapshot(account_id).await {
                 Ok(snapshot) => snapshot
@@ -11681,6 +11754,7 @@ where
             };
         let Some(prize) = scratchy::draw(
             &self.catalog,
+            &self.scratchy_table,
             |type_id| owned.contains(&type_id.get()),
             &mut OsRng,
         ) else {
@@ -11691,9 +11765,7 @@ where
             .play_papel(PapelPlay {
                 account_id,
                 operation_id,
-                payment: PapelPayment::Item {
-                    items: scratchy::SCRATCHY_CARDS.map(ItemTypeId::new),
-                },
+                payment: PapelPayment::Item { items: cards },
                 prizes: vec![PapelPrize {
                     definition: prize.definition,
                     quantity: prize.quantity,

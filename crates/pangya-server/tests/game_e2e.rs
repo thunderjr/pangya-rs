@@ -20,8 +20,8 @@ use pangya_domain::{
 };
 use pangya_game::{
     BoxTables, EconomyRuntimeConfig, GameClock, GameObserver, GameRuntimeConfig, GameRuntimeLimits,
-    GameService, GameTermination, LoginBonusRuntimeConfig, SoloRuntimeConfig, StrokeRuntimeConfig,
-    UnknownOpcodePolicy, deterministic_conditions,
+    GameService, GameTermination, LoginBonusRuntimeConfig, ScratchyTable, SoloRuntimeConfig,
+    StrokeRuntimeConfig, UnknownOpcodePolicy, deterministic_conditions,
 };
 use pangya_login::{
     AdvertisedGameServer, BoundedCredentialExecutor, CredentialPolicy, LoginRuntimeConfig,
@@ -9102,6 +9102,23 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
             .expect("settlement");
     assert_eq!(strokes, 3, "one stroke on each of the three holes");
 
+    // The results screen closes with the client's 0x0006: answered with its statistics
+    // (0x0045), as SuperSS's Practice does, and only once.
+    let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
+    send_packet(&mut stream, key, salt, 0x0006, &[0; 239]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0045,
+        "statistics"
+    );
+    send_packet(&mut stream, key, salt.wrapping_add(1), 0x0006, &[0; 239]).await;
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(600))
+            .await
+            .is_empty(),
+        "a second report is not answered"
+    );
+
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
@@ -13532,7 +13549,14 @@ async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
             },
             Arc::new(M2Metrics::default()),
         )
-        .expect("scratchy service"),
+        .expect("scratchy service")
+        .with_scratchy_table(
+            ScratchyTable::parse(
+                "card 0x1a0000a3\ncard 0x1a000030\n\
+                 prize 0x1800000b 20 1 1\nprize 0x18000006 20 5 1\n",
+            )
+            .expect("scratchy table"),
+        ),
     );
     let (address, shutdown, task) = start_service(service).await;
     let (mut stream, key, _) =
