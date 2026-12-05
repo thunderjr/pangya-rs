@@ -184,6 +184,11 @@ use pangya_protocol::{
     us852_game_hello,
 };
 use pangya_protocol::{
+    GRAND_PRIX_ROOM_REFUSED, RETAIL_GRAND_PRIX_ENTER_LOBBY, RETAIL_GRAND_PRIX_LEAVE_LOBBY,
+    RETAIL_GRAND_PRIX_LEAVE_ROOM, RetailGrandPrixEnterRoom, RetailGrandPrixLobbyJoined,
+    RetailGrandPrixLobbyLeft, RetailGrandPrixRoomRefused, grand_prix_average_score,
+};
+use pangya_protocol::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
     RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
@@ -3352,6 +3357,29 @@ where
                                 // stateful request as implemented.
                                 tracing::debug!(opcode = frame.opcode, "retail social request refused");
                                 self.observer.unknown(GameUnknownObservation::Ignored);
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
+                                    RETAIL_GRAND_PRIX_ENTER_LOBBY
+                                        | RETAIL_GRAND_PRIX_LEAVE_LOBBY
+                                        | RETAIL_GRAND_PRIX_LEAVE_ROOM
+                                        | <RetailGrandPrixEnterRoom as DecodePacket>::OPCODE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Err(error) = self
+                                    .handle_retail_grand_prix(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
                             } else if self.config.retail_bootstrap
                                 && is_retail_accepted_session_opcode(frame.opcode)
                             {
@@ -8696,6 +8724,62 @@ where
                     .iter()
                     .any(|item| item.item_type_id.get() == type_id && item.quantity > 0)
             })
+    }
+
+    /// Answers the Grand Prix menu (issue #16; SuperSS-Dev `channel.cpp:527-604`, `:4355-4640`).
+    ///
+    /// The lobby opens with the player's average score and closes on request. A Grand Prix
+    /// room is a match against AI opponents this server cannot run yet, so entering one is
+    /// refused with SuperSS-Dev's default code, which the client shows as a failed entry
+    /// rather than a stall; leaving a room the player never entered changes nothing.
+    async fn handle_retail_grand_prix(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        match opcode {
+            RETAIL_GRAND_PRIX_ENTER_LOBBY => {
+                let average_score = self
+                    .repository
+                    .load_player_statistics(account_id)
+                    .await
+                    .map_or(0.0, |totals| {
+                        grand_prix_average_score(
+                            totals.score,
+                            totals.holes,
+                            totals.holes_unfinished,
+                        )
+                    });
+                self.send(framed, &RetailGrandPrixLobbyJoined { average_score })
+                    .await
+            }
+            RETAIL_GRAND_PRIX_LEAVE_LOBBY => self.send(framed, &RetailGrandPrixLobbyLeft).await,
+            RETAIL_GRAND_PRIX_LEAVE_ROOM => {
+                self.observer.unknown(GameUnknownObservation::Ignored);
+                Ok(())
+            }
+            _ => {
+                let event = decode_packet_payload::<RetailGrandPrixEnterRoom>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                )
+                .map_or(0, |request| request.event_type_id);
+                tracing::debug!(
+                    event,
+                    "Grand Prix room refused: AI rooms are not implemented"
+                );
+                self.send(
+                    framed,
+                    &RetailGrandPrixRoomRefused {
+                        code: GRAND_PRIX_ROOM_REFUSED,
+                    },
+                )
+                .await
+            }
+        }
     }
 
     /// Validates and debits one in-match consumable use, returning the announcement seed.
