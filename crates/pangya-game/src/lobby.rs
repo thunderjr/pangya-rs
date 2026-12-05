@@ -293,6 +293,8 @@ pub enum LobbyStrokeCommand {
     LoadProgress(u8),
     /// Participant give-up.
     GiveUp,
+    /// The survivor's answer to the continue-alone offer: play on (`true`) or end the match.
+    ContinueAlone(bool),
     /// Explicit no-reward abort.
     Abort(MatchAbortReason),
 }
@@ -1854,6 +1856,15 @@ impl LobbyRegistry {
                     )
                 })
             }
+            LobbyStrokeCommand::ContinueAlone(play_on) => handle
+                .stroke_continue_answer(connection_id, play_on)
+                .await
+                .map(|commit| {
+                    commit.map_or(
+                        LobbyStrokeRouteResult::Applied,
+                        LobbyStrokeRouteResult::Settlement,
+                    )
+                }),
             LobbyStrokeCommand::Abort(reason) => handle
                 .abort_stroke(reason)
                 .await
