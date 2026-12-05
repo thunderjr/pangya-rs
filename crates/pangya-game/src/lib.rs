@@ -8317,8 +8317,10 @@ where
             if worn_by != character.id {
                 return None;
             }
-            data.chunks_exact(4)
-                .filter_map(|bytes| bytes.try_into().ok().map(u32::from_le_bytes))
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
                 .filter(|id| *id != 0)
                 .filter_map(|id| {
                     snapshot
