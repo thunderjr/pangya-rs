@@ -1,14 +1,15 @@
 //! Card Holic inventory changes (issue #5).
 
 use pangya_domain::{
-    CardPackOpen, CardPackOpened, CardSlotChange, CardSlotChangeKind, CardSlotChanged, CardStack,
-    EconomyCommit, EconomyError,
+    CardExchange, CardExchanged, CardPackOpen, CardPackOpened, CardSlotChange, CardSlotChangeKind,
+    CardSlotChanged, CardStack, EconomyCommit, EconomyError,
 };
 use sqlx::Row as _;
 
 use super::*;
 use crate::economy::{
-    economy_db_error, lock_economy_account, lock_operation, validate_operation_id,
+    economy_db_error, lock_economy_account, lock_operation, lock_profile_pang,
+    validate_operation_id,
 };
 
 /// Most cards one opening may grant; the largest reference pack draws three.
@@ -397,6 +398,145 @@ impl PgRepository {
         transaction.commit().await.map_err(economy_db_error)?;
         Ok(EconomyCommit::Committed(result))
     }
+}
+
+impl PgRepository {
+    /// Exchanges three owned cards and the fee for one new card (client `0x0155`), or replays
+    /// the committed result for the same operation key.
+    ///
+    /// SuperSS checks each card only for a quantity of one, so three copies of one id pass
+    /// with a single card owned (`GAME/channel.cpp:12900-12919`); here each input is a distinct
+    /// row. It also charges the Pang after the cards moved (`:12983`); here an unaffordable fee
+    /// refuses before anything changes.
+    pub(crate) async fn exchange_cards_economy(
+        &self,
+        request: CardExchange,
+    ) -> Result<EconomyCommit<CardExchanged>, EconomyError> {
+        validate_operation_id(request.operation_id)?;
+        let cost = i64::try_from(request.pang_cost).map_err(|_| EconomyError::Invalid)?;
+        if cost <= 0 {
+            return Err(EconomyError::Invalid);
+        }
+        let input_types: Vec<i64> = request
+            .cards
+            .iter()
+            .map(|card| i64::from(card.get()))
+            .collect();
+        let mut transaction = self.pool.begin().await.map_err(economy_db_error)?;
+        lock_operation(&mut transaction, request.operation_id).await?;
+        if let Some(row) = sqlx::query(
+            "SELECT account_id, input_type_ids, input_inventory_ids, pang_cost, \
+                    result_pang_balance, result_type_id, result_inventory_id \
+             FROM card_exchange_operations WHERE operation_id = $1",
+        )
+        .bind(request.operation_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        {
+            let get = |name: &str| row.try_get::<i64, _>(name).map_err(economy_db_error);
+            let stored_types: Vec<i64> = row.try_get("input_type_ids").map_err(economy_db_error)?;
+            let stored_ids: Vec<i64> = row
+                .try_get("input_inventory_ids")
+                .map_err(economy_db_error)?;
+            if get("account_id")? != request.account_id.get()
+                || stored_types != input_types
+                || get("pang_cost")? != cost
+            {
+                return Err(EconomyError::IdempotencyDrift);
+            }
+            let removed = exchange_removed(&stored_ids, &stored_types)?;
+            let result = CardExchanged {
+                removed,
+                granted: stack(get("result_inventory_id")?, get("result_type_id")?, 1)?,
+                pang_cost: request.pang_cost,
+                pang_balance: u64::try_from(get("result_pang_balance")?)
+                    .map_err(|_| EconomyError::CorruptData)?,
+            };
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(EconomyCommit::Replayed(result));
+        }
+        lock_economy_account(&mut transaction, request.account_id).await?;
+        let pang = lock_profile_pang(&mut transaction, request.account_id).await?;
+        let mut taken: Vec<i64> = Vec::with_capacity(3);
+        for type_id in &input_types {
+            let id: i64 = sqlx::query_scalar(
+                "SELECT id FROM inventory_items \
+                 WHERE account_id = $1 AND item_type_id = $2 AND inventory_class = 'card' \
+                   AND NOT (id = ANY($3)) \
+                 ORDER BY id LIMIT 1 FOR UPDATE",
+            )
+            .bind(request.account_id.get())
+            .bind(type_id)
+            .bind(&taken)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?
+            .ok_or(EconomyError::NotOwned)?;
+            taken.push(id);
+        }
+        if pang < cost {
+            return Err(EconomyError::InsufficientPang);
+        }
+        let balance = pang - cost;
+        sqlx::query("DELETE FROM inventory_items WHERE id = ANY($1)")
+            .bind(&taken)
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        sqlx::query("UPDATE profiles SET pang = $2, updated_at = now() WHERE account_id = $1")
+            .bind(request.account_id.get())
+            .bind(balance)
+            .execute(&mut *transaction)
+            .await
+            .map_err(economy_db_error)?;
+        let key = format!("card.{}.x", request.operation_id.get());
+        let granted: i64 = sqlx::query_scalar(
+            "INSERT INTO inventory_items \
+             (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, 1, 'card') RETURNING id",
+        )
+        .bind(request.account_id.get())
+        .bind(i64::from(request.result.get()))
+        .bind(&key)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        sqlx::query(
+            "INSERT INTO card_exchange_operations \
+             (operation_id, account_id, input_type_ids, input_inventory_ids, pang_cost, \
+              result_pang_balance, result_type_id, result_inventory_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(request.operation_id.get())
+        .bind(request.account_id.get())
+        .bind(&input_types)
+        .bind(&taken)
+        .bind(cost)
+        .bind(balance)
+        .bind(i64::from(request.result.get()))
+        .bind(granted)
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        transaction.commit().await.map_err(economy_db_error)?;
+        Ok(EconomyCommit::Committed(CardExchanged {
+            removed: exchange_removed(&taken, &input_types)?,
+            granted: stack(granted, i64::from(request.result.get()), 1)?,
+            pang_cost: request.pang_cost,
+            pang_balance: u64::try_from(balance).map_err(|_| EconomyError::CorruptData)?,
+        }))
+    }
+}
+
+fn exchange_removed(ids: &[i64], types: &[i64]) -> Result<[CardStack; 3], EconomyError> {
+    let [a, b, c] = ids else {
+        return Err(EconomyError::CorruptData);
+    };
+    let [ta, tb, tc] = types else {
+        return Err(EconomyError::CorruptData);
+    };
+    Ok([stack(*a, *ta, 0)?, stack(*b, *tb, 0)?, stack(*c, *tc, 0)?])
 }
 
 /// Uses up one unit of a locked inventory row, deleting it at zero.

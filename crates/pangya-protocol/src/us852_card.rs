@@ -302,6 +302,147 @@ pub struct RetailCardItemChange {
     pub quantity_after: u32,
 }
 
+impl RetailCardItemChange {
+    /// One 50-byte type-2 item: type id, id, time flag, before, after, signed change, 25 zero
+    /// bytes (the empty UCC block SuperSS's `pacote216` writes, `packet_func_sv.cpp:5761-5799`).
+    fn encode(self, writer: &mut PacketWriter) {
+        writer.u8(0x02);
+        writer.u32_le(self.item_type_id);
+        writer.u32_le(self.inventory_id);
+        writer.u32_le(0);
+        writer.u32_le(self.quantity_before);
+        writer.u32_le(self.quantity_after);
+        let change = i64::from(self.quantity_after) - i64::from(self.quantity_before);
+        writer.u32_le(i32::try_from(change).unwrap_or(0).cast_unsigned());
+        writer.bytes(&[0; 25]);
+    }
+}
+
+/// Inventory status update for a card exchange, server opcode `0x0216`: `u32` Unix time, `u32`
+/// count, then the 50-byte items — the three cards given up, then the new one (SuperSS
+/// `GAME/channel.cpp:13007-13022`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailCardItemsUpdate {
+    /// UTC Unix time.
+    pub unix_time: u32,
+    /// Inventory rows changed.
+    pub items: Vec<RetailCardItemChange>,
+}
+
+impl EncodePacket for RetailCardItemsUpdate {
+    const OPCODE: u16 = 0x0216;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.unix_time);
+        writer.u32_le(u32::try_from(self.items.len()).unwrap_or(u32::MAX));
+        for item in &self.items {
+            item.encode(writer);
+        }
+        Ok(())
+    }
+}
+
+/// Lolo card exchange, client opcode `0x0155`: three cards and the fee become one card.
+///
+/// # Provenance
+///
+/// PacketDoc `client/0155.ksy`: `u32` Pang cost, four zero bytes, three `u32` card ids.
+/// SuperSS reads the same bytes as its `LoloCardCompose` (`u64 pang`, `u32 _typeid[3]`;
+/// `TYPE/card_type.hpp:62-66`, `GAME/channel.cpp:12870`), so the fee is read as a `u64`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardExchange {
+    /// Fee the client computed.
+    pub pang: u64,
+    /// Catalog ids of the three cards given up.
+    pub cards: [u32; 3],
+}
+
+impl DecodePacket for RetailCardExchange {
+    const OPCODE: u16 = 0x0155;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        let pang = reader.u64_le()?;
+        let cards = [reader.u32_le()?, reader.u32_le()?, reader.u32_le()?];
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("card exchange has trailing bytes"));
+        }
+        Ok(Self { pang, cards })
+    }
+}
+
+/// Rarity of the exchanged card, server opcode `0x0229`.
+///
+/// PacketDoc `server/0229.ksy` names four bytes "All 0x00?"; SuperSS writes the result card's
+/// rarity there (`GAME/channel.cpp:13025-13029`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailCardExchangeRarity {
+    /// 0 normal, 1 rare, 2 super rare, 3 secret.
+    pub rarity: u32,
+}
+
+impl EncodePacket for RetailCardExchangeRarity {
+    const OPCODE: u16 = 0x0229;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.rarity);
+        Ok(())
+    }
+}
+
+/// Card exchange result, server opcode `0x022A`.
+///
+/// PacketDoc `server/022a.ksy`: four zero bytes, then the new card's id. SuperSS sends that on
+/// success and the status alone on failure (`GAME/channel.cpp:13031-13050`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailCardExchangeResult {
+    /// The new card.
+    Exchanged {
+        /// Its catalog id.
+        card_type_id: u32,
+    },
+    /// Nothing changed.
+    Failed {
+        /// Refusal code.
+        status: u32,
+    },
+}
+
+impl EncodePacket for RetailCardExchangeResult {
+    const OPCODE: u16 = 0x022a;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        match *self {
+            Self::Exchanged { card_type_id } => {
+                writer.u32_le(0);
+                writer.u32_le(card_type_id);
+            }
+            Self::Failed { status } => writer.u32_le(status),
+        }
+        Ok(())
+    }
+}
+
 /// Status update for a card slot change, server opcode `0x0216`.
 ///
 /// # Provenance
@@ -341,15 +482,7 @@ impl EncodePacket for RetailCardSlotUpdate {
         writer.u32_le(self.unix_time);
         writer.u32_le(u32::try_from(self.items.len() + 1).unwrap_or(u32::MAX));
         for item in &self.items {
-            writer.u8(0x02);
-            writer.u32_le(item.item_type_id);
-            writer.u32_le(item.inventory_id);
-            writer.u32_le(0);
-            writer.u32_le(item.quantity_before);
-            writer.u32_le(item.quantity_after);
-            let change = i64::from(item.quantity_after) - i64::from(item.quantity_before);
-            writer.u32_le(i32::try_from(change).unwrap_or(0) as u32);
-            writer.bytes(&[0; 25]);
+            item.encode(writer);
         }
         writer.u8(0xcb);
         writer.u32_le(self.character_type_id);

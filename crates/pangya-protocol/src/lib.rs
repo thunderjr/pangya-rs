@@ -145,7 +145,8 @@ pub use us852_bootstrap::{
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };
 pub use us852_card::{
-    MAX_RETAIL_CARD_ENTRIES, RetailCard, RetailCardInventory, RetailCardItemChange,
+    MAX_RETAIL_CARD_ENTRIES, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
+    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
     RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
     RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
     RetailCardSlotUpdate, RetailEquippedCard, RetailEquippedCards,
