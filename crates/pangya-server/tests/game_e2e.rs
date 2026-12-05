@@ -12485,3 +12485,146 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #5: three cards and the exact rarity fee become one new card; the replies follow
+/// SuperSS (`0x00C8`, `0x0216`, `0x0229`, `0x022A`), a replayed frame charges nothing twice, and a
+/// wrong fee, a Secret card or a card not owned is refused with `0x022A` and changes nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool) {
+    let owner = create_account(&pool, "CardSwap", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    for (index, type_id) in [
+        CARDS_BOOK_ONE[0],
+        CARDS_BOOK_ONE[0],
+        CARDS_BOOK_ONE[1],
+        CARDS_BOOK_ONE[3],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, 1, 'card')",
+        )
+        .bind(account.get())
+        .bind(i64::from(type_id))
+        .bind(format!("e2e.swap.{index}"))
+        .execute(&pool)
+        .await
+        .expect("card");
+    }
+    sqlx::query("UPDATE profiles SET pang = 10000 WHERE account_id = $1")
+        .bind(account.get())
+        .execute(&pool)
+        .await
+        .expect("pang");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            card_catalog("swap"),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("card exchange service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _, _) = connect_retail_cards(&pool, address, account, "CardSwap").await;
+    let exchange = |pang: u64, cards: [u32; 3]| {
+        let mut body = pang.to_le_bytes().to_vec();
+        for card in cards {
+            body.extend_from_slice(&card.to_le_bytes());
+        }
+        body
+    };
+    let refused = (0x022a, 0x0540_0150_u32.to_le_bytes().to_vec());
+
+    // A wrong fee and a Secret card are refused before anything moves.
+    let inputs = [CARDS_BOOK_ONE[0], CARDS_BOOK_ONE[0], CARDS_BOOK_ONE[1]];
+    send_packet(&mut stream, key, 3, 0x0155, &exchange(3_000, inputs)).await;
+    assert_eq!(receive_packet(&mut stream, key).await, refused);
+    send_packet(
+        &mut stream,
+        key,
+        4,
+        0x0155,
+        &exchange(
+            3_000,
+            [CARDS_BOOK_ONE[0], CARDS_BOOK_ONE[0], CARDS_BOOK_ONE[3]],
+        ),
+    )
+    .await;
+    assert_eq!(receive_packet(&mut stream, key).await, refused);
+
+    // N + N + R = 1,000 + 1,000 + 2,000.
+    let frame = exchange(4_000, inputs);
+    send_packet(&mut stream, key, 5, 0x0155, &frame).await;
+    let (opcode, pang) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(&pang[0..8], &6_000_u64.to_le_bytes(), "balance after");
+    assert_eq!(&pang[8..16], &4_000_u64.to_le_bytes(), "fee");
+    let (opcode, items) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, items.len()), (0x0216, 8 + 4 * 50));
+    let (opcode, rarity) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0229);
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, &result[0..4]), (0x022a, &[0_u8; 4][..]));
+    let granted = u32::from_le_bytes(result[4..8].try_into().expect("card"));
+    assert!(CARDS_BOOK_ONE.contains(&granted) || granted == CARD_BOOK_TWO);
+    let expected_rarity = CARDS_BOOK_ONE
+        .iter()
+        .position(|card| *card == granted)
+        .map_or(0, |index| u32::try_from(index).expect("rarity"));
+    assert_eq!(rarity, expected_rarity.to_le_bytes().to_vec());
+
+    // The same frame again: the same replies, no second charge.
+    send_packet(&mut stream, key, 5, 0x0155, &frame).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x00c8, pang.clone())
+    );
+    let _ = receive_packet(&mut stream, key).await;
+    let _ = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022a, result.clone())
+    );
+    let balance: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account.get())
+        .fetch_one(&pool)
+        .await
+        .expect("balance");
+    assert_eq!(balance, 6_000);
+    let owned: Vec<i64> = sqlx::query_scalar(
+        "SELECT item_type_id FROM inventory_items WHERE account_id = $1 AND inventory_class = 'card' \
+         ORDER BY id",
+    )
+    .bind(account.get())
+    .fetch_all(&pool)
+    .await
+    .expect("cards");
+    assert_eq!(
+        owned,
+        vec![i64::from(CARDS_BOOK_ONE[3]), i64::from(granted)]
+    );
+
+    // The two Normal cards are gone now, so the same three cannot be given again.
+    send_packet(&mut stream, key, 6, 0x0155, &exchange(4_000, inputs)).await;
+    assert_eq!(receive_packet(&mut stream, key).await, refused);
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

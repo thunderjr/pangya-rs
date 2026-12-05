@@ -965,6 +965,14 @@ impl PgRepository {
 }
 
 impl EconomyRepository for PgRepository {
+    fn exchange_cards(
+        &self,
+        request: pangya_domain::CardExchange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::CardExchanged>, EconomyError>>
+    {
+        Box::pin(self.observed(self.exchange_cards_economy(request)))
+    }
+
     fn change_card_slot(
         &self,
         request: pangya_domain::CardSlotChange,
@@ -1087,7 +1095,7 @@ pub(crate) async fn lock_economy_account(
         })
 }
 
-async fn lock_profile_pang(
+pub(crate) async fn lock_profile_pang(
     transaction: &mut Transaction<'_, Postgres>,
     account_id: AccountId,
 ) -> Result<i64, EconomyError> {

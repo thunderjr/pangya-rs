@@ -50,20 +50,20 @@ use pangya_data::Catalog;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
-    BeginStrokeMatchOutcome, CardPackOpen, CardSlotChange, CardSlotChangeKind, CardStack,
-    CatalogFingerprint, CharacterId, CharacterStat, CharacterStatChange, CharacterStatChangeResult,
-    CharacterStatDirection, ConsumeHandover, ConsumeItem, CourseId, EconomyCommit, EconomyError,
-    EconomyItemSelector, EconomyOperationId, EconomyRepository, EquipmentChange,
-    HandoverRepository, InventoryClass, InventoryItemId, ItemDefinition, ItemDurability, ItemKind,
-    ItemStacking, ItemTypeId, LoginBonusReward, MarkSoloInGame, MarkSoloInGameOutcome,
-    MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate, MatchAbortReason, MatchId,
-    MatchPlan, MatchRepository, MatchResultKey, MatchSeed, MemberCard, MemberSnapshot, Nickname,
-    OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId, PlayerRepository, PlayerSnapshot,
-    PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
-    RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword, RoomProfile, RoomSettings,
-    RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind, ShopOverlay, SoloMatchResult,
-    SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult,
-    StrokeParticipant, StrokeRosterOrder,
+    BeginStrokeMatchOutcome, CardExchange, CardPackOpen, CardSlotChange, CardSlotChangeKind,
+    CardStack, CatalogFingerprint, CharacterId, CharacterStat, CharacterStatChange,
+    CharacterStatChangeResult, CharacterStatDirection, ConsumeHandover, ConsumeItem, CourseId,
+    EconomyCommit, EconomyError, EconomyItemSelector, EconomyOperationId, EconomyRepository,
+    EquipmentChange, HandoverRepository, InventoryClass, InventoryItemId, ItemDefinition,
+    ItemDurability, ItemKind, ItemStacking, ItemTypeId, LoginBonusReward, MarkSoloInGame,
+    MarkSoloInGameOutcome, MarkStrokeInGame, MarkStrokeInGameOutcome, MascotMessageUpdate,
+    MatchAbortReason, MatchId, MatchPlan, MatchRepository, MatchResultKey, MatchSeed, MemberCard,
+    MemberSnapshot, Nickname, OfflineNoteClaim, OfflineNoteRequest, PlayerConnectionId,
+    PlayerRepository, PlayerSnapshot, PurchaseRequest, RecentPlayer, RepairItem, RepositoryError,
+    RetailEquipmentChange, RetailEquipmentState, RoomError, RoomId, RoomName, RoomPassword,
+    RoomProfile, RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind,
+    ShopOverlay, SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
+    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
@@ -86,11 +86,12 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailCaddie, RetailCard, RetailCardInventory, RetailCardItemChange, RetailCardMarker,
-    RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip, RetailCardPatcherEquipResult,
-    RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest, RetailCardSlotUpdate,
-    RetailChannel, RetailChannelJoinNotice, RetailChannelJoined, RetailCharacter,
-    RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
+    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
+    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
+    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
+    RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
+    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
     RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
     RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
     RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
@@ -2748,6 +2749,7 @@ where
                                         | <RetailRentalDelete as DecodePacket>::OPCODE
                                         | <RetailCometRefill as DecodePacket>::OPCODE
                                         | <RetailCardPackOpen as DecodePacket>::OPCODE
+                                        | <RetailCardExchange as DecodePacket>::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -9843,6 +9845,106 @@ where
         }
     }
 
+    /// Exchanges three cards and the fee for one new card (client `0x0155`).
+    ///
+    /// The fee is the server's sum of each card's rarity fee and must equal the client's, as
+    /// SuperSS requires (`GAME/channel.cpp:12930-12935`). On success the replies follow SuperSS's
+    /// order (`:12999-13037`): `0x00C8` Pang, `0x0216` items, `0x0229` rarity, `0x022A` card.
+    /// Any refusal is `0x022A` with SuperSS's fallback code.
+    async fn exchange_retail_cards(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        request: RetailCardExchange,
+    ) -> Result<(), GameRuntimeError> {
+        let refused = RetailCardExchangeResult::Failed {
+            status: RETAIL_CARD_EXCHANGE_FAILED,
+        };
+        let mut fee = 0_u64;
+        let mut last = None;
+        for card in request.cards {
+            let Some(info) = self.catalog.card(ItemTypeId::new(card)) else {
+                return self.send(framed, &refused).await;
+            };
+            let Some(card_fee) = info
+                .kind
+                .is_drawable()
+                .then(|| cards::exchange_fee(info.rarity))
+                .flatten()
+            else {
+                return self.send(framed, &refused).await;
+            };
+            fee += card_fee;
+            last = Some(info.rarity);
+        }
+        let (Some(last), true) = (last, fee == request.pang) else {
+            return self.send(framed, &refused).await;
+        };
+        let Some(result) = cards::draw_exchange(&self.catalog, last, &mut OsRng) else {
+            return self.send(framed, &refused).await;
+        };
+        let exchanged = match self
+            .repository
+            .exchange_cards(CardExchange {
+                account_id,
+                operation_id,
+                cards: request.cards.map(ItemTypeId::new),
+                pang_cost: fee,
+                result,
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(exchanged) | EconomyCommit::Replayed(exchanged)) => {
+                exchanged
+            }
+            Err(error) => {
+                tracing::debug!(?error, "card exchange refused");
+                return self.send(framed, &refused).await;
+            }
+        };
+        let row = |stack: CardStack, before: u32| RetailCardItemChange {
+            item_type_id: stack.item_type_id.get(),
+            inventory_id: u32::try_from(stack.inventory_id.get()).unwrap_or(0),
+            quantity_before: before,
+            quantity_after: stack.quantity,
+        };
+        let mut items: Vec<_> = exchanged.removed.iter().map(|card| row(*card, 1)).collect();
+        items.push(row(exchanged.granted, 0));
+        let unix_time = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let rarity = self
+            .catalog
+            .card(exchanged.granted.item_type_id)
+            .map_or(0, |info| info.rarity as u32);
+        self.send(
+            framed,
+            &RetailPangSpent {
+                remaining: exchanged.pang_balance,
+                spent: exchanged.pang_cost,
+            },
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailCardItemsUpdate {
+                unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                items,
+            },
+        )
+        .await?;
+        self.send(framed, &RetailCardExchangeRarity { rarity })
+            .await?;
+        self.send(
+            framed,
+            &RetailCardExchangeResult::Exchanged {
+                card_type_id: exchanged.granted.item_type_id.get(),
+            },
+        )
+        .await
+    }
+
     /// Opens one card pack (client `0x00CA`): the server draws the cards (`cards::draw_pack`),
     /// the repository consumes the pack and grants them once per frame, and the reply is
     /// `0x0154`. Anything refused answers `0x0154` with SuperSS's single failure code.
@@ -9915,6 +10017,27 @@ where
         let operation_id =
             inventory_removal_operation_id(account_id, opcode, payload, scope, sequence);
         match opcode {
+            <RetailCardExchange as DecodePacket>::OPCODE => {
+                match decode_packet_payload::<RetailCardExchange>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.exchange_retail_cards(framed, account_id, operation_id, request)
+                            .await
+                    }
+                    Err(_) => {
+                        self.send(
+                            framed,
+                            &RetailCardExchangeResult::Failed {
+                                status: RETAIL_CARD_EXCHANGE_FAILED,
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
             <RetailCardPackOpen as DecodePacket>::OPCODE => {
                 let reply = match decode_packet_payload::<RetailCardPackOpen>(
                     payload,
@@ -12293,6 +12416,9 @@ const fn card_slot_kind(slot: u32) -> u32 {
         _ => 5,
     }
 }
+
+/// `0x022A` fallback refusal (SuperSS `GAME/channel.cpp:13046-13050`).
+const RETAIL_CARD_EXCHANGE_FAILED: u32 = 0x0540_0150;
 
 /// The Club Patcher, which slots 4 and 8 use up (SuperSS `CLUB_PATCHER_TYPEID`,
 /// `Game Server/TYPE/pangya_game_st.h:54`).

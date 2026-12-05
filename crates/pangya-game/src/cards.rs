@@ -105,3 +105,55 @@ pub fn draw_pack(
     }
     Some(drawn)
 }
+
+/// Pang one card costs to give up in an exchange: Normal 1,000, Rare 2,000, Super Rare 5,000
+/// (SuperSS `GAME/channel.cpp:12930`). Secret cards cannot be exchanged (`:12888`).
+#[must_use]
+pub const fn exchange_fee(rarity: CardRarity) -> Option<u64> {
+    match rarity {
+        CardRarity::Normal => Some(1_000),
+        CardRarity::Rare => Some(2_000),
+        CardRarity::SuperRare => Some(5_000),
+        CardRarity::Secret => None,
+    }
+}
+
+/// Draws the card a three-card exchange yields.
+///
+/// SuperSS (`GAME/card_system.cpp:339-376`) draws once from every card in books 1–5, adding
+/// `3 × (rarity + 1) × 20` to the weight of each non-Normal card, where `rarity` is that of the
+/// last card given up (`GAME/channel.cpp:12928`). Its base weights are per-card database values
+/// the dump does not carry, so K4T's pack weights stand in for them.
+pub fn draw_exchange(
+    catalog: &Catalog,
+    last_rarity: CardRarity,
+    rng: &mut impl RngCore,
+) -> Option<ItemTypeId> {
+    let bonus = 3 * (last_rarity as u32 + 1) * 20;
+    let pool: Vec<(ItemTypeId, u32)> = catalog
+        .drawable_cards()
+        .filter(|(_, info)| (1..=5).contains(&info.volume))
+        .map(|(type_id, info)| {
+            let base = weight(Pool::All, info.rarity);
+            let weight = if info.rarity == CardRarity::Normal {
+                base
+            } else {
+                base + bonus
+            };
+            (type_id, weight)
+        })
+        .collect();
+    let total: u32 = pool.iter().map(|(_, weight)| weight).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut ticket = rng.next_u32() % total;
+    pool.into_iter().find_map(|(type_id, weight)| {
+        if ticket < weight {
+            Some(type_id)
+        } else {
+            ticket -= weight;
+            None
+        }
+    })
+}

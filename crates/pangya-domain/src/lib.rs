@@ -1094,6 +1094,34 @@ pub struct CardSlotChanged {
     pub tool: Option<CardStack>,
 }
 
+/// Exchange three owned cards and a Pang fee for one new card, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardExchange {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The three cards given up, by catalog id; the same id may repeat when that many are owned.
+    pub cards: [ItemTypeId; 3],
+    /// Server-computed fee.
+    pub pang_cost: u64,
+    /// Server-drawn card granted.
+    pub result: ItemTypeId,
+}
+
+/// Durable result of one card exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CardExchanged {
+    /// The three card rows given up, each now empty.
+    pub removed: [CardStack; 3],
+    /// The new card row.
+    pub granted: CardStack,
+    /// Fee charged.
+    pub pang_cost: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4459,6 +4487,17 @@ pub trait EconomyRepository: Send + Sync {
         _operation_id: EconomyOperationId,
     ) -> RepositoryFuture<'_, Result<Option<CharacterStatChangeResult>, EconomyError>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Exchanges three owned cards for one, or exactly replays the committed result.
+    /// Repositories without durable inventory refuse it without mutating.
+    fn exchange_cards(
+        &self,
+        _request: CardExchange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<CardExchanged>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
     }
 
     /// Changes one character card slot, or exactly replays the committed result. Repositories
