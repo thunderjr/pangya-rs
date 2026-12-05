@@ -58,6 +58,7 @@ mod economy;
 mod locker;
 mod magic_box;
 mod mail;
+mod mastery;
 mod papel;
 mod quests;
 mod shop_bundles;
@@ -3121,6 +3122,13 @@ impl PlayerRepository for PgRepository {
         tool_use: pangya_domain::ClubWorkshopToolUse,
     ) -> RepositoryFuture<'_, Result<pangya_domain::ClubWorkshopToolOutcome, RepositoryError>> {
         Box::pin(self.observed(self.use_club_workshop_tool_inner(tool_use)))
+    }
+
+    fn expand_character_mastery(
+        &self,
+        expansion: pangya_domain::CharacterMasteryExpansion,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::CharacterMasteryOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.expand_character_mastery_inner(expansion)))
     }
 
     fn refresh_daily_quests(

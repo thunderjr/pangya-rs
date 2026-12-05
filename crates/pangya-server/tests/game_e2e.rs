@@ -15040,3 +15040,179 @@ async fn game_retail_cut_ins_play_what_is_owned_or_worn(pool: PgPool) {
     pair.shutdown.cancel();
     assert!(pair.task.await.expect("join").is_ok());
 }
+
+/// Issue #17 over the encrypted wire: mastery slot unlocks (`0x0187`) from
+/// `CharacterMastery.iff`. The first step needs two of an item: one is refused, three unlock it
+/// (`0x0216` with the spent row and the character's `0xCD` mastery entry, then `0x026E {0}`);
+/// the second step also needs an uncleared achievement objective and is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_mastery_slots_unlock_from_the_catalog(pool: PgPool) {
+    const TICKET: u32 = 0x1a00_02a6;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-mastery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let priced = |type_id: u32| {
+        let mut row = record(type_id, 208);
+        row[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        row[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        row
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[record(
+            0x1000_0000,
+            pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        )],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    manifest += &stat_client_table(
+        &base,
+        "item.bin",
+        "consumable",
+        208,
+        &[priced(0x1a00_0001), priced(TICKET)],
+    );
+    let step = |seq: u32, level: u32, conditions: &[(u32, u32)]| {
+        let mut row = vec![0_u8; pangya_data::CLIENT_CHARACTER_MASTERY_RECORD_BYTES];
+        for (at, value) in [(4, 0x0400_0000_u32), (8, seq), (12, 1), (16, level)] {
+            row[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, (type_id, quantity)) in conditions.iter().enumerate() {
+            row[20 + 4 * index..24 + 4 * index].copy_from_slice(&type_id.to_le_bytes());
+            row[40 + 4 * index..44 + 4 * index].copy_from_slice(&quantity.to_le_bytes());
+        }
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "mastery.bin",
+        "character_mastery",
+        pangya_data::CLIENT_CHARACTER_MASTERY_RECORD_BYTES,
+        &[
+            step(1, 0, &[(TICKET, 2)]),
+            step(2, 0, &[(TICKET, 1), (0x7480_0330, 1)]),
+        ],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("mastery catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RMastery", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    let character: i64 =
+        sqlx::query_scalar("SELECT selected_character_id FROM profiles WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("character");
+    let ticket: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'mastery.tickets', 1, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(TICKET))
+    .fetch_one(&pool)
+    .await
+    .expect("tickets");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("mastery service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RMastery").await;
+    let character_wire = u32::try_from(character).expect("id");
+    let mut expand = 0x0400_0000_u32.to_le_bytes().to_vec();
+    expand.extend_from_slice(&character_wire.to_le_bytes());
+    let refused = (0x026e, 0x0520_0650_u32.to_le_bytes().to_vec());
+
+    send_packet(&mut stream, key, 3, 0x0187, &expand).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        refused,
+        "one ticket of two"
+    );
+    sqlx::query("UPDATE inventory_items SET quantity = 3 WHERE id = $1")
+        .bind(ticket)
+        .execute(&pool)
+        .await
+        .expect("more tickets");
+    send_packet(&mut stream, key, 4, 0x0187, &expand).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, le_u32_at(&update, 4)), (0x0216, 2));
+    assert_eq!(
+        (
+            update[8],
+            le_u32_at(&update, 9),
+            le_u32_at(&update, 21),
+            le_u32_at(&update, 25)
+        ),
+        (0x02, TICKET, 3, 1),
+        "two tickets spent"
+    );
+    let mastery_entry = &update[8 + 50..];
+    assert_eq!(
+        (
+            mastery_entry[0],
+            le_u32_at(mastery_entry, 1),
+            le_u32_at(mastery_entry, 1 + 4 + 4 + 16 + 25)
+        ),
+        (0xCD, 0x0400_0000, 1)
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x026e, 0_u32.to_le_bytes().to_vec())
+    );
+    send_packet(&mut stream, key, 5, 0x0187, &expand).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        refused,
+        "the second step's objective is not cleared"
+    );
+    drop(stream);
+    let mastery: i32 = sqlx::query_scalar("SELECT mastery FROM characters WHERE id = $1")
+        .bind(character)
+        .fetch_one(&pool)
+        .await
+        .expect("mastery");
+    assert_eq!(mastery, 1);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

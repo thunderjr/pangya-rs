@@ -148,6 +148,7 @@ class AuthorClientIffTests(unittest.TestCase):
                 "ClubSetWorkShopLevelUpProb.iff": 24,
                 "ClubSetWorkShopRankUpExp.iff": 28,
                 "CutinInfomation.iff": 208,
+                "CharacterMastery.iff": 60,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":
@@ -185,7 +186,8 @@ class AuthorClientIffTests(unittest.TestCase):
                 self.assertIn(f'filename = "{filename}"', (server_dir / "manifest.toml").read_text())
                 self.assertIn(f'kind = "{kind}"', (server_dir / "manifest.toml").read_text())
             self.assertIn("record_size = 140", (server_dir / "manifest.toml").read_text())
-            self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 24)
+            # The server reads at most `MAX_MANIFEST_FILES` (48) tables.
+            self.assertLessEqual(len(author.SERVER_TABLE_KINDS), 48)
 
             retail_pak = author.build_retail_pak(
                 "data/pangya_gb.iff", destination.read_bytes(), "us"

@@ -66,6 +66,9 @@ pub mod downgrade_status {
 /// character (`channel.cpp:7553`). The U.S. 851 client ships no such table.
 pub const RETAIL_MASTERY_EXPAND_NO_TABLE: u32 = 0x0520_0652;
 
+/// SuperSS-Dev's generic `0x0187` refusal (`channel.cpp:7693`).
+pub const RETAIL_MASTERY_EXPAND_FAILED: u32 = 0x0520_0650;
+
 /// SuperSS-Dev's generic `0x018A` refusal (`channel.cpp:7930`).
 pub const RETAIL_MASTERY_CARD_FAILED: u32 = 0x0520_0750;
 

@@ -185,6 +185,7 @@ use pangya_protocol::{
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
     RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
 };
+use pangya_protocol::{RETAIL_MASTERY_EXPAND_FAILED, RetailClubItemEntry, RetailClubItemsUpdate};
 use pangya_protocol::{
     RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE, RETAIL_RING_SET_ACTIVATE, RetailCutInActivate,
     RetailCutInActivated, RetailEarcuffActivate, RetailEarcuffActivated, RetailGloveActivate,
@@ -10180,6 +10181,150 @@ where
         Ok(0)
     }
 
+    /// Unlocks a character's next mastery slot (client `0x0187`, SuperSS-Dev
+    /// `channel::requestCharacterMasteryExpand`, `Game Server/GAME/channel.cpp:7526-7697`).
+    ///
+    /// The step is the character's `CharacterMastery.iff` row whose `seq` is its mastery plus
+    /// one. Its level must not exceed the player's ([`retail_player_level`]). Its item
+    /// conditions are spent and its `QuestStuff.iff` conditions must be cleared achievement
+    /// objectives.
+    async fn expand_retail_mastery(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        request: RetailCharacterMasteryExpand,
+        operation: CharacterStatOperation,
+    ) -> Result<(), GameRuntimeError> {
+        const ITEM_GROUP: u32 = 0x06;
+        const QUEST_STUFF_GROUP: u32 = 0x1D;
+        let refuse = |status| RetailCharacterMasteryExpandResult { status };
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return self
+                .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                .await;
+        };
+        let Some(character) = snapshot.characters.iter().find(|character| {
+            character.id.get() == i64::from(request.character_uid)
+                && character.item_type_id.get() == request.character_iff_id
+        }) else {
+            return self
+                .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                .await;
+        };
+        let steps = self.catalog.character_mastery(request.character_iff_id);
+        if steps.is_empty() {
+            return self
+                .send(framed, &refuse(RETAIL_MASTERY_EXPAND_NO_TABLE))
+                .await;
+        }
+        let current = character.progress.mastery;
+        let step = usize::try_from(current)
+            .ok()
+            .and_then(|index| steps.get(index))
+            .filter(|step| {
+                step.seq == current.saturating_add(1)
+                    && step.level <= retail_player_level(&snapshot)
+            });
+        let Some(step) = step.copied() else {
+            return self
+                .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                .await;
+        };
+        let mut items = Vec::new();
+        let mut objectives = Vec::new();
+        for (type_id, quantity) in step.conditions {
+            if type_id == 0 {
+                continue;
+            }
+            match type_id >> 26 {
+                ITEM_GROUP => items.push((type_id, quantity.max(1))),
+                QUEST_STUFF_GROUP => objectives.push(type_id),
+                _ => {
+                    return self
+                        .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                        .await;
+                }
+            }
+        }
+        if !objectives.is_empty() {
+            let quests = self
+                .repository
+                .load_quest_progress(account_id)
+                .await
+                .unwrap_or_default();
+            let cleared = |objective: u32| {
+                quests.iter().any(|quest| {
+                    quest.counters.iter().any(|counter| {
+                        counter.objective_type_id == objective && counter.cleared_at.is_some()
+                    })
+                })
+            };
+            if !objectives.into_iter().all(cleared) {
+                return self
+                    .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                    .await;
+            }
+        }
+        let outcome = self
+            .repository
+            .expand_character_mastery(pangya_domain::CharacterMasteryExpansion {
+                account_id,
+                operation_id: mastery_expansion_operation_id(account_id, &request, operation),
+                character_id: character.id,
+                expected_mastery: current,
+                items,
+            })
+            .await;
+        let (consumed, mastery) = match outcome {
+            Ok(pangya_domain::CharacterMasteryOutcome::Expanded { consumed, mastery }) => {
+                (consumed, mastery)
+            }
+            Ok(pangya_domain::CharacterMasteryOutcome::Refused) => {
+                return self
+                    .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "mastery slot unlock could not be saved");
+                return self
+                    .send(framed, &refuse(RETAIL_MASTERY_EXPAND_FAILED))
+                    .await;
+            }
+        };
+        let mut entries: Vec<RetailClubItemEntry> = consumed
+            .iter()
+            .map(|spent| RetailClubItemEntry::Item {
+                type_id: spent.type_id,
+                id: u32::try_from(spent.inventory_id.get()).unwrap_or(0),
+                before: spent.before,
+                after: spent.after,
+            })
+            .collect();
+        entries.push(RetailClubItemEntry::CharacterMastery {
+            type_id: request.character_iff_id,
+            id: request.character_uid,
+            mastery,
+        });
+        self.send(
+            framed,
+            &RetailClubItemsUpdate {
+                unix_time: unix_seconds(self.clock.now()),
+                entries,
+            },
+        )
+        .await?;
+        self.send(framed, &refuse(RETAIL_CHARACTER_STAT_OK)).await?;
+        if !operation.replay {
+            self.advance_achievements(
+                framed,
+                account_id,
+                BTreeMap::from([(achievements::counter::MASTERY_EXPAND, 1)]),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn handle_retail_character_mastery(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -10191,26 +10336,22 @@ where
         let profile = &CompatibilityProfile::US_852;
         match opcode {
             <RetailCharacterMasteryExpand as DecodePacket>::OPCODE => {
-                let request = decode_packet_payload::<RetailCharacterMasteryExpand>(
+                let Ok(request) = decode_packet_payload::<RetailCharacterMasteryExpand>(
                     payload,
                     profile,
                     ServiceKind::Game,
-                );
-                tracing::debug!(
-                    decoded = request.is_ok(),
-                    payload_bytes = payload.len(),
-                    "retail mastery slot unlock refused"
-                );
-                // SuperSS-Dev unlocks a slot from `CharacterMastery.iff` and refuses with this
-                // code when the server holds no row for the character (`channel.cpp:7549-7553`).
-                // The U.S. 851 client ships no such table, so every character is in that case.
-                self.send(
-                    framed,
-                    &RetailCharacterMasteryExpandResult {
-                        status: RETAIL_MASTERY_EXPAND_NO_TABLE,
-                    },
-                )
-                .await
+                ) else {
+                    return self
+                        .send(
+                            framed,
+                            &RetailCharacterMasteryExpandResult {
+                                status: RETAIL_MASTERY_EXPAND_FAILED,
+                            },
+                        )
+                        .await;
+                };
+                self.expand_retail_mastery(framed, account_id, request, operation)
+                    .await
             }
             <RetailCharacterMasteryCardApply as DecodePacket>::OPCODE => {
                 let request = decode_packet_payload::<RetailCharacterMasteryCardApply>(
@@ -14013,6 +14154,31 @@ impl CardSlotAction {
 }
 
 /// Derives the durable key of one card slot frame on this transport.
+/// The player level mastery steps are gated on. Levels are not modelled yet: the lifetime record
+/// (`0x0045`) reports zero, so a step that needs any level stays locked until they are.
+fn retail_player_level(_snapshot: &PlayerSnapshot) -> u32 {
+    0
+}
+
+/// Derives the exactly-once key of one `0x0187` frame on one transport.
+fn mastery_expansion_operation_id(
+    account_id: AccountId,
+    request: &RetailCharacterMasteryExpand,
+    operation: CharacterStatOperation,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-mastery-expansion");
+    hasher.update(operation.scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(operation.sequence.to_le_bytes());
+    hasher.update(request.character_iff_id.to_le_bytes());
+    hasher.update(request.character_uid.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
 fn card_slot_operation_id(
     account_id: AccountId,
     opcode: u16,
