@@ -5695,6 +5695,66 @@ pub struct ClubMasteryGrant {
     pub points: u32,
 }
 
+/// One club set workshop tool: an item spent on a set's recovery points, mastery or reset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubWorkshopTool {
+    /// `0x016B`: one recovery item restores every recovery point spent
+    /// (`channel.cpp:9906-10041`).
+    Recover,
+    /// `0x016C`: `chips` UCIM chips move up to 300 mastery each from `club` to `to`
+    /// (`channel.cpp:9715-9904`).
+    TransferMastery {
+        /// The set receiving the mastery.
+        to: InventoryItemId,
+        /// Chips spent.
+        chips: u16,
+    },
+    /// `0x016D`: one reset item clears the set's bought stats and workshop; a hard reset
+    /// also refunds half the mastery its ranks cost and half the pang its stats cost
+    /// (`channel.cpp:10912-11130`).
+    Reset {
+        /// Mastery refunded.
+        mastery_refund: u32,
+        /// Pang refunded.
+        pang_refund: u64,
+    },
+}
+
+/// One use of a [`ClubWorkshopTool`], exactly once per operation id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubWorkshopToolUse {
+    /// Owner.
+    pub account_id: AccountId,
+    /// Exactly-once key.
+    pub operation_id: EconomyOperationId,
+    /// The set worked on (the source of a transfer).
+    pub club_id: InventoryItemId,
+    /// Catalog id of the item spent.
+    pub item_type_id: u32,
+    /// What it does.
+    pub tool: ClubWorkshopTool,
+    /// The set's state the use was priced against; anything else refuses.
+    pub expected: ClubSetProgress,
+}
+
+/// Result of a workshop tool use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubWorkshopToolOutcome {
+    /// Applied, or the stored result of the same operation.
+    Used {
+        /// The spent item's row.
+        consumed: InventoryQuantityChange,
+        /// The set afterwards.
+        club: ClubSetProgress,
+        /// A transfer's receiving set afterwards.
+        receiver: Option<ClubSetProgress>,
+        /// The pang balance after a refund.
+        pang_balance: Option<u64>,
+    },
+    /// Not the player's sets, the state moved, nothing to do, or the item is missing.
+    Refused,
+}
+
 /// How a drawn workshop level-up ends (clients `0x0165` and `0x0166`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClubWorkshopSettle {
@@ -5870,6 +5930,15 @@ pub trait PlayerRepository: Send + Sync {
         _grant: ClubMasteryGrant,
     ) -> RepositoryFuture<'_, Result<Option<ClubSetWorkshop>, RepositoryError>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Spends a workshop tool item exactly once (SuperSS-Dev `channel.cpp:9715-10041`,
+    /// `:10912-11130`).
+    fn use_club_workshop_tool(
+        &self,
+        _use: ClubWorkshopToolUse,
+    ) -> RepositoryFuture<'_, Result<ClubWorkshopToolOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ClubWorkshopToolOutcome::Refused)))
     }
 
     /// Keeps or undoes a drawn workshop point (SuperSS-Dev `channel.cpp:10249-10443`).

@@ -8,16 +8,19 @@
 use super::*;
 use pangya_data::ClubSetDefinition;
 use pangya_domain::{
-    CHARACTER_STAT_COUNT, ClubMasteryGrant, ClubSetTransformAnswer, ClubSetTransformOutcome,
-    ClubSetWorkshop, ClubStatChange, ClubStatOutcome, ClubWorkshopLevelUp,
+    CHARACTER_STAT_COUNT, ClubMasteryGrant, ClubSetProgress, ClubSetTransformAnswer,
+    ClubSetTransformOutcome, ClubSetWorkshop, ClubStatChange, ClubStatOutcome, ClubWorkshopLevelUp,
     ClubWorkshopLevelUpOutcome, ClubWorkshopRankUp, ClubWorkshopRankUpOutcome, ClubWorkshopSettle,
-    ClubWorkshopSettleOutcome, InventoryItemId, InventoryQuantityChange,
+    ClubWorkshopSettleOutcome, ClubWorkshopTool, ClubWorkshopToolOutcome, ClubWorkshopToolUse,
+    InventoryItemId, InventoryQuantityChange,
 };
 use pangya_protocol::{
-    RetailClubItemEntry, RetailClubItemsUpdate, RetailClubWorkshopStatus, RetailWorkshopLevelDrawn,
-    RetailWorkshopLevelKept, RetailWorkshopLevelUndone, RetailWorkshopLevelUp,
-    RetailWorkshopRankUp, RetailWorkshopRanked, RetailWorkshopTransformDeclined,
-    RetailWorkshopTransformOffer, RetailWorkshopTransformed, rank_refusal, workshop_refusal,
+    RetailClubItemEntry, RetailClubItemsUpdate, RetailClubSetResetResult, RetailClubWorkshopStatus,
+    RetailMasteryTransferResult, RetailRecoveryResult, RetailWorkshopItemUse,
+    RetailWorkshopLevelDrawn, RetailWorkshopLevelKept, RetailWorkshopLevelUndone,
+    RetailWorkshopLevelUp, RetailWorkshopRankUp, RetailWorkshopRanked, RetailWorkshopTransfer,
+    RetailWorkshopTransformDeclined, RetailWorkshopTransformOffer, RetailWorkshopTransformed,
+    rank_refusal, tool_refusal, workshop_refusal,
 };
 use rand::RngCore;
 
@@ -29,8 +32,29 @@ const WORKSHOP_RANK_UP_COUNTER: u32 = 0x6C40_00A3;
 const WORKSHOP_TRANSFORM_COUNTER: u32 = 0x6C40_00A4;
 /// Achievement counter a rank S rank-up advances as well (`channel.cpp:10706-10707`).
 const WORKSHOP_RANK_S_COUNTER: u32 = 0x6C40_00A7;
+/// Achievement counter a mastery transfer advances (`channel.cpp:9895`).
+const WORKSHOP_TRANSFER_COUNTER: u32 = 0x6C40_00A5;
+/// Achievement counter a recovery advances (`channel.cpp:10032`).
+const WORKSHOP_RECOVERY_COUNTER: u32 = 0x6C40_00A6;
+/// Abbot Coating Spray, the recovery item (K4T `Functions/ClubCoreSystem.cs:332`; the real
+/// `Item.iff` names it).
+const ABBOT_COATING_SPRAY: u32 = 0x1A00_0210;
+/// UCIM Chip, the mastery transfer item (K4T `ClubCoreSystem.cs:466`).
+const UCIM_CHIP: u32 = 0x1A00_0211;
+/// Titan Cleansing Powder (Soft): a reset without refunds (`channel.cpp:10928`).
+const TITAN_POWDER_SOFT: u32 = 0x1A00_0247;
+/// Titan Cleansing Powder (Hard): a reset refunding half the mastery and pang spent
+/// (`channel.cpp:10928`, `:10966-10996`).
+const TITAN_POWDER_HARD: u32 = 0x1A00_024B;
+
 /// Rank S, the last.
 const RANK_S: u32 = 5;
+/// Client `0x016B`: recover a set's spent recovery points.
+pub(crate) const RETAIL_WORKSHOP_RECOVER: u16 = 0x016B;
+/// Client `0x016C`: move mastery between two sets.
+pub(crate) const RETAIL_WORKSHOP_TRANSFER: u16 = 0x016C;
+/// Client `0x016D`: reset a set.
+pub(crate) const RETAIL_WORKSHOP_RESET: u16 = 0x016D;
 /// The special sets a rank-up may transform a set into, each drawn with weight 250 against
 /// 10,500 for none (`channel.cpp:10644-10650`).
 const TRANSFORM_DRAWS: [(u32, u32); 4] = [
@@ -185,6 +209,40 @@ pub(crate) struct PendingWorkshopLevelUp {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PendingTransform {
     operation_id: EconomyOperationId,
+}
+
+/// Derives the exactly-once key of one workshop tool frame (`0x016B`-`0x016D`) on one
+/// transport.
+pub(crate) fn workshop_tool_operation_id(
+    account_id: AccountId,
+    scope: uuid::Uuid,
+    sequence: u64,
+    opcode: u16,
+    payload: &[u8],
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-club-workshop-tool");
+    hasher.update(scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(sequence.to_le_bytes());
+    hasher.update(opcode.to_le_bytes());
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+fn stats_entry(
+    type_id: u32,
+    club_id: u32,
+    stats: [u8; CHARACTER_STAT_COUNT],
+) -> RetailClubItemEntry {
+    RetailClubItemEntry::Stats {
+        type_id,
+        id: club_id,
+        stats: stats.map(u16::from),
+    }
 }
 
 /// Derives the exactly-once key of one `0x0167` frame on one transport.
@@ -947,6 +1005,297 @@ where
             ),
         )
         .await
+    }
+
+    /// Loads one owned club set with its catalog row and progress.
+    async fn owned_club_set(
+        &self,
+        account_id: AccountId,
+        club_id: u32,
+    ) -> Option<(InventoryItemId, ClubSetDefinition, ClubSetProgress)> {
+        let club_id = InventoryItemId::new(i64::from(club_id)).ok()?;
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let item = snapshot.inventory.iter().find(|item| item.id == club_id)?;
+        let club = self.catalog.club_set(item.item_type_id)?;
+        let progress = self
+            .repository
+            .load_club_sets(account_id)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|progress| progress.inventory_id == club_id.get())
+            .unwrap_or(ClubSetProgress {
+                inventory_id: club_id.get(),
+                ..ClubSetProgress::default()
+            });
+        Some((club_id, club, progress))
+    }
+
+    /// Handles the workshop tools: `0x016B` recovery (`channel.cpp:9906-10041`), `0x016C`
+    /// mastery transfer (`:9715-9904`) and `0x016D` reset (`:10912-11130`).
+    pub(crate) async fn handle_retail_workshop_tool(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        opcode: u16,
+        payload: &[u8],
+        scope: uuid::Uuid,
+        sequence: u64,
+    ) -> Result<(), GameRuntimeError> {
+        let operation_id = workshop_tool_operation_id(account_id, scope, sequence, opcode, payload);
+        let planned = match opcode {
+            RETAIL_WORKSHOP_RECOVER => self.plan_recovery(account_id, payload, operation_id).await,
+            RETAIL_WORKSHOP_RESET => self.plan_reset(account_id, payload, operation_id).await,
+            _ => self.plan_transfer(account_id, payload, operation_id).await,
+        };
+        let outcome = match planned {
+            Some((tool_use, _)) => match self.repository.use_club_workshop_tool(tool_use).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(?error, "workshop tool could not be saved");
+                    ClubWorkshopToolOutcome::Refused
+                }
+            },
+            None => ClubWorkshopToolOutcome::Refused,
+        };
+        let (
+            Some((tool_use, type_ids)),
+            ClubWorkshopToolOutcome::Used {
+                consumed,
+                club,
+                receiver,
+                pang_balance,
+            },
+        ) = (planned, outcome)
+        else {
+            tracing::debug!(opcode, "workshop tool refused");
+            return match opcode {
+                RETAIL_WORKSHOP_RECOVER => {
+                    self.send(
+                        framed,
+                        &RetailRecoveryResult {
+                            status: tool_refusal::RECOVER,
+                        },
+                    )
+                    .await
+                }
+                RETAIL_WORKSHOP_RESET => {
+                    self.send(
+                        framed,
+                        &RetailClubSetResetResult::Refused(tool_refusal::RESET),
+                    )
+                    .await
+                }
+                _ => {
+                    self.send(
+                        framed,
+                        &RetailMasteryTransferResult {
+                            status: tool_refusal::TRANSFER,
+                        },
+                    )
+                    .await
+                }
+            };
+        };
+        let now = unix_seconds(self.clock.now());
+        let wire = |id: i64| u32::try_from(id).unwrap_or(0);
+        let mut entries = vec![spent_entry(&consumed)];
+        entries.push(RetailClubItemEntry::Workshop(workshop_status(
+            now,
+            type_ids.0,
+            wire(club.inventory_id),
+            &club.workshop,
+        )));
+        if let (Some(receiver), Some(receiver_type)) = (receiver, type_ids.1) {
+            entries.push(RetailClubItemEntry::Workshop(workshop_status(
+                now,
+                receiver_type,
+                wire(receiver.inventory_id),
+                &receiver.workshop,
+            )));
+        }
+        let reset = matches!(tool_use.tool, ClubWorkshopTool::Reset { .. });
+        if reset {
+            entries.push(stats_entry(type_ids.0, wire(club.inventory_id), club.stats));
+        }
+        if let ClubWorkshopTool::Reset { pang_refund, .. } = tool_use.tool
+            && pang_refund > 0
+            && let Some(pang) = pang_balance
+        {
+            // SuperSS-Dev answers a hard reset's refund with `0xC8` before the items
+            // (`channel.cpp:10992-10996`).
+            self.send(
+                framed,
+                &RetailPangSpent {
+                    remaining: pang,
+                    spent: pang_refund,
+                },
+            )
+            .await?;
+        }
+        self.send(
+            framed,
+            &RetailClubItemsUpdate {
+                unix_time: now,
+                entries,
+            },
+        )
+        .await?;
+        match tool_use.tool {
+            ClubWorkshopTool::Recover => {
+                self.send(framed, &RetailRecoveryResult { status: 0 })
+                    .await?;
+                self.advance_achievements(
+                    framed,
+                    account_id,
+                    BTreeMap::from([(WORKSHOP_RECOVERY_COUNTER, 1)]),
+                )
+                .await
+            }
+            ClubWorkshopTool::TransferMastery { .. } => {
+                self.send(framed, &RetailMasteryTransferResult { status: 0 })
+                    .await?;
+                self.advance_achievements(
+                    framed,
+                    account_id,
+                    BTreeMap::from([(WORKSHOP_TRANSFER_COUNTER, 1)]),
+                )
+                .await
+            }
+            ClubWorkshopTool::Reset { .. } => {
+                self.send(
+                    framed,
+                    &RetailClubSetResetResult::Reset {
+                        type_id: type_ids.0,
+                        club_id: wire(club.inventory_id),
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn plan_recovery(
+        &self,
+        account_id: AccountId,
+        payload: &[u8],
+        operation_id: EconomyOperationId,
+    ) -> Option<(ClubWorkshopToolUse, (u32, Option<u32>))> {
+        let request = RetailWorkshopItemUse::decode_body(payload).ok()?;
+        if request.item_type_id != ABBOT_COATING_SPRAY {
+            return None;
+        }
+        let (club_id, club, progress) = self.owned_club_set(account_id, request.club_id).await?;
+        if club.workshop_type < 0 || progress.workshop.recovery <= 0 {
+            return None;
+        }
+        Some((
+            ClubWorkshopToolUse {
+                account_id,
+                operation_id,
+                club_id,
+                item_type_id: request.item_type_id,
+                tool: ClubWorkshopTool::Recover,
+                expected: progress,
+            },
+            (club.type_id.get(), None),
+        ))
+    }
+
+    async fn plan_transfer(
+        &self,
+        account_id: AccountId,
+        payload: &[u8],
+        operation_id: EconomyOperationId,
+    ) -> Option<(ClubWorkshopToolUse, (u32, Option<u32>))> {
+        let request = decode_packet_payload::<RetailWorkshopTransfer>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .ok()?;
+        let chips = u16::try_from(request.chips)
+            .ok()
+            .filter(|chips| *chips > 0)?;
+        if request.chip_type_id != UCIM_CHIP || request.from_club_id == request.to_club_id {
+            return None;
+        }
+        let (from_id, from, progress) = self
+            .owned_club_set(account_id, request.from_club_id)
+            .await?;
+        let (to_id, to, receiver) = self.owned_club_set(account_id, request.to_club_id).await?;
+        // The receiver must take mastery and not be at rank S already (`channel.cpp:9775-9789`).
+        if to.workshop_type < 0
+            || workshop_rank(to.slots, receiver.workshop.stats) == Some(RANK_S)
+            || progress.workshop.mastery <= 0
+        {
+            return None;
+        }
+        Some((
+            ClubWorkshopToolUse {
+                account_id,
+                operation_id,
+                club_id: from_id,
+                item_type_id: request.chip_type_id,
+                tool: ClubWorkshopTool::TransferMastery { to: to_id, chips },
+                expected: progress,
+            },
+            (from.type_id.get(), Some(to.type_id.get())),
+        ))
+    }
+
+    async fn plan_reset(
+        &self,
+        account_id: AccountId,
+        payload: &[u8],
+        operation_id: EconomyOperationId,
+    ) -> Option<(ClubWorkshopToolUse, (u32, Option<u32>))> {
+        let request = RetailWorkshopItemUse::decode_body(payload).ok()?;
+        let hard = match request.item_type_id {
+            TITAN_POWDER_HARD => true,
+            TITAN_POWDER_SOFT => false,
+            _ => return None,
+        };
+        let (club_id, club, progress) = self.owned_club_set(account_id, request.club_id).await?;
+        let base_rank = workshop_rank(club.slots, [0; CHARACTER_STAT_COUNT])?;
+        let rank = workshop_rank(club.slots, progress.workshop.stats)?;
+        let costs = self.catalog.club_workshop_rank_exp(club.rank_exp_type)?;
+        let (mastery_refund, pang_refund) = if hard {
+            // Half of every rank bought since the set's own, and half of every stat level
+            // bought (`channel.cpp:10966-10990`).
+            let mastery: u64 = (base_rank + 1..=rank)
+                .filter_map(|rank| costs.get(usize::try_from(rank).ok()?).copied())
+                .map(u64::from)
+                .sum();
+            let mut pang = 0_u64;
+            for (stat, levels) in CharacterStat::ALL.into_iter().zip(progress.stats) {
+                for level in 0..levels {
+                    pang = pang
+                        .saturating_add(self.catalog.enchant_pang_cost(stat, level).unwrap_or(0));
+                }
+            }
+            (u32::try_from(mastery / 2).unwrap_or(u32::MAX), pang / 2)
+        } else {
+            (0, 0)
+        };
+        Some((
+            ClubWorkshopToolUse {
+                account_id,
+                operation_id,
+                club_id,
+                item_type_id: request.item_type_id,
+                tool: ClubWorkshopTool::Reset {
+                    mastery_refund,
+                    pang_refund,
+                },
+                expected: progress,
+            },
+            (club.type_id.get(), None),
+        ))
     }
 }
 

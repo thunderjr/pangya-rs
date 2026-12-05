@@ -489,6 +489,16 @@ pub enum RetailClubItemEntry {
     },
     /// A club set's workshop state, subtype `0xCC` (72 bytes).
     Workshop(RetailClubWorkshopStatus),
+    /// A club set's bought stats, subtype `0xC9`: the `0x02` shape with `c[5]:u16` in the first
+    /// ten of the 25 trailing bytes (`channel.cpp:11080-11097`).
+    Stats {
+        /// Catalog id.
+        type_id: u32,
+        /// Inventory id.
+        id: u32,
+        /// Stat levels.
+        stats: [u16; 5],
+    },
 }
 
 /// Server `0x0216` with several entries, in the order SuperSS-Dev sends them after a rank-up
@@ -532,7 +542,181 @@ impl EncodePacket for RetailClubItemsUpdate {
                     writer.bytes(&[0; 25]);
                 }
                 RetailClubItemEntry::Workshop(status) => status.encode_entry(writer),
+                RetailClubItemEntry::Stats { type_id, id, stats } => {
+                    writer.u8(0xC9);
+                    writer.u32_le(*type_id);
+                    writer.u32_le(*id);
+                    writer.bytes(&[0; 16]);
+                    for stat in stats {
+                        writer.u16_le(*stat);
+                    }
+                    writer.bytes(&[0; 15]);
+                }
             }
+        }
+        Ok(())
+    }
+}
+
+/// Client `0x016B` (recover) and `0x016D` (reset): `item_typeid:u32, clubset_id:i32`
+/// (`channel.cpp:9915-9916`, `:10921-10922`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailWorkshopItemUse {
+    /// The item spent.
+    pub item_type_id: u32,
+    /// Club set inventory id.
+    pub club_id: u32,
+}
+
+impl RetailWorkshopItemUse {
+    /// Decodes either opcode's body.
+    ///
+    /// # Errors
+    ///
+    /// When the body is not exactly eight bytes.
+    pub fn decode_body(payload: &[u8]) -> Result<Self, PacketDecodeError> {
+        let mut reader = PacketReader::new(
+            payload,
+            crate::Direction::ClientToServer,
+            crate::ServiceKind::Game,
+            None,
+        );
+        let item_type_id = reader.u32_le()?;
+        let club_id = reader.u32_le()?;
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("workshop item use has trailing bytes"));
+        }
+        Ok(Self {
+            item_type_id,
+            club_id,
+        })
+    }
+}
+
+/// Client `0x016C`: move mastery between two club sets with UCIM chips
+/// (`channel.cpp:9722-9728`: `chip_typeid:u32, clubset[2]:i32, qntd:u32`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailWorkshopTransfer {
+    /// The chip's catalog id.
+    pub chip_type_id: u32,
+    /// The set giving mastery.
+    pub from_club_id: u32,
+    /// The set receiving it.
+    pub to_club_id: u32,
+    /// Chips spent.
+    pub chips: u32,
+}
+
+impl DecodePacket for RetailWorkshopTransfer {
+    const OPCODE: u16 = 0x016C;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        let chip_type_id = reader.u32_le()?;
+        let from_club_id = reader.u32_le()?;
+        let to_club_id = reader.u32_le()?;
+        let chips = reader.u32_le()?;
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("mastery transfer has trailing bytes"));
+        }
+        Ok(Self {
+            chip_type_id,
+            from_club_id,
+            to_club_id,
+            chips,
+        })
+    }
+}
+
+/// SuperSS-Dev's default refusal codes for the workshop tools (`channel.cpp:9900`, `:10037`,
+/// `:11126`).
+pub mod tool_refusal {
+    /// `0x0245`: the mastery transfer failed.
+    pub const TRANSFER: u32 = 0x0530_0100;
+    /// `0x0246`: the recovery failed.
+    pub const RECOVER: u32 = 0x0530_0150;
+    /// `0x0247`: the reset failed.
+    pub const RESET: u32 = 0x0530_0500;
+}
+
+/// Server `0x0245`: `0:u32` after a mastery transfer, else the error code
+/// (`channel.cpp:9887-9891`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailMasteryTransferResult {
+    /// Zero, or the error code.
+    pub status: u32,
+}
+
+impl EncodePacket for RetailMasteryTransferResult {
+    const OPCODE: u16 = 0x0245;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(self.status);
+        Ok(())
+    }
+}
+
+/// Server `0x0246`: `0:u32` after a recovery, else the error code (`channel.cpp:10024-10028`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailRecoveryResult {
+    /// Zero, or the error code.
+    pub status: u32,
+}
+
+impl EncodePacket for RetailRecoveryResult {
+    const OPCODE: u16 = 0x0246;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(self.status);
+        Ok(())
+    }
+}
+
+/// Server `0x0247`: the reset set (`channel.cpp:11110-11116`), or an error code alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailClubSetResetResult {
+    /// `0:u32, typeid:u32, id:i32`.
+    Reset {
+        /// Club set catalog id.
+        type_id: u32,
+        /// Club set inventory id.
+        club_id: u32,
+    },
+    /// Error code alone.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailClubSetResetResult {
+    const OPCODE: u16 = 0x0247;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Reset { type_id, club_id } => {
+                writer.u32_le(0);
+                writer.u32_le(*type_id);
+                writer.u32_le(*club_id);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
         }
         Ok(())
     }
@@ -763,5 +947,57 @@ mod tests {
         assert_eq!(update.len(), 8 + 50 + 73);
         assert_eq!(&update[4..8], &2_u32.to_le_bytes());
         assert_eq!(update[8 + 50], 0xCC);
+    }
+
+    #[test]
+    fn workshop_tool_requests_decode() {
+        let mut body = 0x1a00_0210_u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&9_u32.to_le_bytes());
+        assert_eq!(
+            RetailWorkshopItemUse::decode_body(&body).expect("decodes"),
+            RetailWorkshopItemUse {
+                item_type_id: 0x1a00_0210,
+                club_id: 9
+            }
+        );
+        let mut payload = 0x1a00_0211_u32.to_le_bytes().to_vec();
+        for value in [9_u32, 10, 2] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut reader = PacketReader::new(
+            &payload,
+            Direction::ClientToServer,
+            ServiceKind::Game,
+            Some(0x016C),
+        );
+        assert_eq!(
+            RetailWorkshopTransfer::decode(&mut reader, &CompatibilityProfile::US_852)
+                .expect("decodes"),
+            RetailWorkshopTransfer {
+                chip_type_id: 0x1a00_0211,
+                from_club_id: 9,
+                to_club_id: 10,
+                chips: 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_stats_entry_is_fifty_bytes_with_its_levels_first() {
+        let body = encode_packet_payload(
+            &RetailClubItemsUpdate {
+                unix_time: 0,
+                entries: vec![RetailClubItemEntry::Stats {
+                    type_id: 1,
+                    id: 2,
+                    stats: [3, 0, 0, 0, 0],
+                }],
+            },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encodes");
+        assert_eq!(body.len(), 8 + 50);
+        assert_eq!(body[8], 0xC9);
+        assert_eq!(&body[8 + 25..8 + 27], &3_u16.to_le_bytes());
     }
 }
