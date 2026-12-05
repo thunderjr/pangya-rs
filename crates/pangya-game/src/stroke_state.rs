@@ -192,6 +192,15 @@ pub enum StrokeMatchPhase {
         /// Sequence of the pending action.
         sequence: u32,
     },
+    /// Every other participant left an eighteen-hole match past its third hole; the one left is
+    /// asked whether to play on alone (SuperSS `VersusBase::checkNextStepGame`,
+    /// `Game Server/GAME/versus_base.cpp:3441-3472`).
+    AwaitContinue {
+        /// The participant still playing.
+        survivor: PlayerConnectionId,
+        /// One-based hole currently in progress.
+        hole: u8,
+    },
     /// Automatic aggregate commit is pending.
     ResultsPending,
     /// Exact no-reward abort is retained until acknowledgement.
@@ -360,6 +369,8 @@ enum ActivePhase {
     LoadingPersistencePending,
     AwaitAction,
     AwaitResult(StrokeShotAction),
+    /// Waiting for the sole survivor's answer to the continue-alone offer.
+    AwaitContinue,
     ResultsPending(CommitStrokeMatch),
 }
 
@@ -374,6 +385,8 @@ struct ActiveMatch {
     turn: u32,
     turn_generation: u64,
     game_generation: u64,
+    /// The continue-alone offer is due once the survivor's shot in flight lands.
+    continue_offer_due: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -426,6 +439,10 @@ impl StrokeMatchState {
                         hole: active.current_hole,
                         turn: active.turn,
                         sequence: action.sequence(),
+                    },
+                    ActivePhase::AwaitContinue => StrokeMatchPhase::AwaitContinue {
+                        survivor: player.connection_id,
+                        hole: active.current_hole,
                     },
                     ActivePhase::ResultsPending(_) => StrokeMatchPhase::ResultsPending,
                 }
@@ -487,7 +504,7 @@ impl StrokeMatchState {
         self.active.as_ref().and_then(|active| {
             matches!(
                 active.phase,
-                ActivePhase::AwaitAction | ActivePhase::AwaitResult(_)
+                ActivePhase::AwaitAction | ActivePhase::AwaitResult(_) | ActivePhase::AwaitContinue
             )
             .then_some(active.turn_generation)
         })
@@ -540,6 +557,7 @@ impl StrokeMatchState {
             turn: 1,
             turn_generation: 0,
             game_generation: 0,
+            continue_offer_due: false,
         });
         Ok(begin)
     }
@@ -775,10 +793,64 @@ impl StrokeMatchState {
         active.active = next_unfinished(active, index);
         active.turn_generation = next_generation;
         active.phase = ActivePhase::AwaitAction;
+        if active.continue_offer_due {
+            let survivor = active.active;
+            open_continue_offer(active, survivor)?;
+        }
         Ok(StrokeRelayOutcome {
             disposition: RelayDisposition::Accepted,
             settlement: None,
         })
+    }
+
+    /// Answers the continue-alone offer (client `0x0036`): play on alone, or end the match now
+    /// as the winner by forfeit (SuperSS `room::requestReplyContinueVersus`,
+    /// `Game Server/GAME/room.cpp:4295-4330`).
+    ///
+    /// Returns the settlement when the match ends, or `None` when it plays on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrokeMatchError::InvalidPhase`] when no offer is open and
+    /// [`StrokeMatchError::InvalidTurn`] when the caller is not the survivor.
+    pub fn answer_continue_offer(
+        &mut self,
+        caller: PlayerConnectionId,
+        play_on: bool,
+    ) -> Result<Option<CommitStrokeMatch>, StrokeMatchError> {
+        let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
+        if active.phase != ActivePhase::AwaitContinue {
+            return Err(StrokeMatchError::InvalidPhase);
+        }
+        let index = player_index(active, caller)?;
+        if index != active.active {
+            return Err(StrokeMatchError::InvalidTurn);
+        }
+        if !play_on {
+            return settle_for_survivor(active, index).map(Some);
+        }
+        let next_generation = active
+            .turn_generation
+            .checked_add(1)
+            .ok_or(StrokeMatchError::Invariant)?;
+        if active.players[index].completion.is_some() {
+            // The survivor had already finished this hole: on to the next one, or the end.
+            if active.current_hole < active.plan.begin().config().hole_count() {
+                start_next_hole(active)?;
+            } else {
+                let commit = build_commit(active)?;
+                active.phase = ActivePhase::ResultsPending(commit);
+                return Ok(Some(commit));
+            }
+        } else {
+            active.turn = active
+                .turn
+                .checked_add(1)
+                .ok_or(StrokeMatchError::Invariant)?;
+        }
+        active.turn_generation = next_generation;
+        active.phase = ActivePhase::AwaitAction;
+        Ok(None)
     }
 
     /// Records that a participant's ball is in the hole, without charging a stroke.
@@ -908,6 +980,18 @@ impl StrokeMatchState {
             ActivePhase::AwaitAction | ActivePhase::AwaitResult(_) => self
                 .forfeit(caller, ForfeitReason::Disconnect)
                 .map(forfeit_outcome),
+            // The survivor left without answering: nobody is left to play on.
+            ActivePhase::AwaitContinue => {
+                let active = self.active.as_mut().ok_or(StrokeMatchError::Invariant)?;
+                let index = player_index(active, caller)?;
+                if active.players[index].completion.is_none() {
+                    active.players[index].completion =
+                        Some(StrokeCompletion::Forfeit(ForfeitReason::Disconnect));
+                }
+                let commit = build_commit(active)?;
+                active.phase = ActivePhase::ResultsPending(commit);
+                Ok(StrokeDeadlineOutcome::Settlement(commit))
+            }
             ActivePhase::ResultsPending(commit) => Ok(StrokeDeadlineOutcome::Settlement(commit)),
         }
     }
@@ -931,6 +1015,15 @@ impl StrokeMatchState {
                 Ok(StrokeDeadlineOutcome::Aborted(abort))
             }
             StrokeDeadline::Turn { generation } => {
+                if generation == active.turn_generation
+                    && active.phase == ActivePhase::AwaitContinue
+                {
+                    // An unanswered offer ends the match, as declining it would.
+                    let active = self.active.as_mut().ok_or(StrokeMatchError::Invariant)?;
+                    let survivor = active.active;
+                    return settle_for_survivor(active, survivor)
+                        .map(StrokeDeadlineOutcome::Settlement);
+                }
                 if generation != active.turn_generation
                     || !matches!(
                         active.phase,
@@ -947,7 +1040,9 @@ impl StrokeMatchState {
                 if generation != active.game_generation
                     || !matches!(
                         active.phase,
-                        ActivePhase::AwaitAction | ActivePhase::AwaitResult(_)
+                        ActivePhase::AwaitAction
+                            | ActivePhase::AwaitResult(_)
+                            | ActivePhase::AwaitContinue
                     )
                 {
                     return Ok(StrokeDeadlineOutcome::Stale);
@@ -1096,12 +1191,19 @@ impl StrokeMatchState {
             .filter(|index| !is_forfeited(&active.players[*index]))
             .collect();
         if let [survivor] = contenders.as_slice() {
-            if active.players[*survivor].completion.is_none() {
-                active.players[*survivor].completion = Some(StrokeCompletion::WinnerByForfeit);
+            let survivor = *survivor;
+            if offers_continue_alone(active, reason) {
+                if matches!(active.phase, ActivePhase::AwaitResult(_)) && survivor == active.active
+                {
+                    // The survivor's shot is in flight; SuperSS asks once it lands
+                    // (`versus_base.cpp:853-883`).
+                    active.continue_offer_due = true;
+                } else {
+                    open_continue_offer(active, survivor)?;
+                }
+                return Ok(None);
             }
-            let commit = build_commit(active)?;
-            active.phase = ActivePhase::ResultsPending(commit);
-            return Ok(Some(commit));
+            return settle_for_survivor(active, survivor).map(Some);
         }
         let next_generation = active
             .turn_generation
@@ -1153,6 +1255,42 @@ fn mark_loaded(
     let mut flags = loaded.to_vec();
     *flags.get_mut(index).ok_or(StrokeMatchError::Invariant)? = true;
     StrokeSeats::from_slice(&flags).map_err(|_| StrokeMatchError::Invariant)
+}
+
+/// Whether a forfeit that leaves one contender offers that player to play on alone instead of
+/// settling: SuperSS does so in an eighteen-hole versus once the leaver is past its third hole
+/// (`seq >= 4`, `Game Server/GAME/versus_base.cpp:3441-3472`); any shorter match, or an earlier
+/// departure, ends at once (`:3474-3534`). A whole-game timeout never offers.
+fn offers_continue_alone(active: &ActiveMatch, reason: ForfeitReason) -> bool {
+    reason != ForfeitReason::GameTimeout
+        && active.plan.begin().config().hole_count() == 18
+        && active.current_hole >= 4
+}
+
+/// Hands the turn to the survivor and waits for its answer to the offer.
+fn open_continue_offer(active: &mut ActiveMatch, survivor: usize) -> Result<(), StrokeMatchError> {
+    active.continue_offer_due = false;
+    active.active = survivor;
+    active.turn_generation = active
+        .turn_generation
+        .checked_add(1)
+        .ok_or(StrokeMatchError::Invariant)?;
+    active.phase = ActivePhase::AwaitContinue;
+    Ok(())
+}
+
+/// Ends the match for its sole contender: winner by forfeit unless it already finished the hole.
+fn settle_for_survivor(
+    active: &mut ActiveMatch,
+    survivor: usize,
+) -> Result<CommitStrokeMatch, StrokeMatchError> {
+    active.continue_offer_due = false;
+    if active.players[survivor].completion.is_none() {
+        active.players[survivor].completion = Some(StrokeCompletion::WinnerByForfeit);
+    }
+    let commit = build_commit(active)?;
+    active.phase = ActivePhase::ResultsPending(commit);
+    Ok(commit)
 }
 
 /// Opens the next hole for everyone still contending; a forfeit lasts the whole match.
@@ -1500,6 +1638,132 @@ mod tests {
             StrokeMatchPhase::AwaitAction { active, .. } => Some(active),
             _ => None,
         }
+    }
+
+    /// A two-player eighteen-hole match with three holes played, waiting on player one at the
+    /// fourth.
+    fn at_hole_four() -> StrokeMatchState {
+        let plan = plan_with_holes(30, 18);
+        let mut state = StrokeMatchState::new();
+        playing(&mut state, &plan, false);
+        for _ in 1..4 {
+            assert_eq!(shoot(&mut state, 1, 1, true), None);
+            assert_eq!(shoot(&mut state, 2, 1, true), None);
+        }
+        assert!(matches!(
+            state.phase(),
+            StrokeMatchPhase::AwaitAction { hole: 4, active, .. } if active == connection(1)
+        ));
+        state
+    }
+
+    #[test]
+    fn a_departure_past_the_third_of_eighteen_holes_lets_the_survivor_play_on_alone() {
+        let mut state = at_hole_four();
+        assert_eq!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Forfeited)
+        );
+        assert!(matches!(
+            state.phase(),
+            StrokeMatchPhase::AwaitContinue { survivor, hole: 4 } if survivor == connection(1)
+        ));
+        assert_eq!(
+            state.answer_continue_offer(connection(2), true),
+            Err(StrokeMatchError::InvalidTurn)
+        );
+        assert_eq!(state.answer_continue_offer(connection(1), true), Ok(None));
+        assert_eq!(active_player(&state), Some(connection(1)));
+        for hole in 4..=18 {
+            let settled = shoot(&mut state, 1, 1, true);
+            if hole < 18 {
+                assert_eq!(settled, None, "hole {hole}");
+                assert_eq!(active_player(&state), Some(connection(1)));
+            } else {
+                let commit = settled.unwrap_or_else(|| unreachable!());
+                assert_eq!(commit.players()[0].strokes(), 18);
+                assert_eq!(commit.players()[0].completion(), DomainCompletion::Holed);
+                assert_eq!(
+                    commit.players()[1].completion(),
+                    DomainCompletion::Disconnect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declining_or_ignoring_the_offer_ends_the_match_for_the_survivor() {
+        let mut state = at_hole_four();
+        assert_eq!(state.give_up(connection(2)), Ok(None));
+        let commit = state
+            .answer_continue_offer(connection(1), false)
+            .unwrap_or_else(|error| unreachable!("{error:?}"))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            commit.players()[0].completion(),
+            DomainCompletion::WinnerByForfeit
+        );
+        assert_eq!(state.phase(), StrokeMatchPhase::ResultsPending);
+
+        let mut state = at_hole_four();
+        assert_eq!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Forfeited)
+        );
+        let generation = state.turn_generation().unwrap_or_else(|| unreachable!());
+        assert!(matches!(
+            state.deadline_expired(StrokeDeadline::Turn { generation }),
+            Ok(StrokeDeadlineOutcome::Settlement(_))
+        ));
+    }
+
+    #[test]
+    fn the_offer_waits_for_the_survivors_shot_in_flight() {
+        let mut state = at_hole_four();
+        assert_eq!(
+            state.accept_action(connection(1), action(1, 1.0)),
+            Ok(RelayDisposition::Accepted)
+        );
+        assert_eq!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Forfeited)
+        );
+        assert!(matches!(
+            state.phase(),
+            StrokeMatchPhase::AwaitResult { .. }
+        ));
+        assert!(
+            state
+                .accept_result(connection(1), result(1, 0.0, false))
+                .is_ok_and(|outcome| outcome.settlement().is_none())
+        );
+        assert!(matches!(
+            state.phase(),
+            StrokeMatchPhase::AwaitContinue { survivor, .. } if survivor == connection(1)
+        ));
+    }
+
+    #[test]
+    fn a_departure_before_the_fourth_hole_or_in_a_short_match_settles_at_once() {
+        let plan = plan_with_holes(30, 18);
+        let mut state = StrokeMatchState::new();
+        playing(&mut state, &plan, false);
+        assert!(matches!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Settlement(_))
+        ));
+
+        let plan = plan_with_holes(30, 9);
+        let mut state = StrokeMatchState::new();
+        playing(&mut state, &plan, false);
+        for _ in 1..6 {
+            assert_eq!(shoot(&mut state, 1, 1, true), None);
+            assert_eq!(shoot(&mut state, 2, 1, true), None);
+        }
+        assert!(matches!(
+            state.disconnect(connection(2)),
+            Ok(StrokeDeadlineOutcome::Settlement(_))
+        ));
     }
 
     #[test]

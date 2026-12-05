@@ -440,6 +440,52 @@ impl DecodePacket for RetailShotArrowSequence {
     }
 }
 
+/// Offer to play on alone, server opcode `0x0092`: no body. SuperSS sends it to the one player
+/// left in an eighteen-hole versus once the others have gone past the third hole
+/// (`Game Server/GAME/versus_base.cpp:3452-3462`, `:657-681`, `:853-883`); pangbox defines the
+/// same empty frame as `ServerOpponentQuit` (`game/packet/server.go:704-706`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailContinueAloneOffer;
+
+impl EncodePacket for RetailContinueAloneOffer {
+    const OPCODE: u16 = 0x0092;
+
+    fn encode(
+        &self,
+        _writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)
+    }
+}
+
+/// Answer to the offer, client opcode `0x0036`: `u8` `0` to end the match, `1` to play on
+/// (SuperSS `room::requestReplyContinueVersus`, `Game Server/GAME/room.cpp:4295-4330`). SuperSS
+/// ignores any other value; here it does not decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailContinueAloneAnswer {
+    /// Whether to play on alone.
+    pub play_on: bool,
+}
+
+impl DecodePacket for RetailContinueAloneAnswer {
+    const OPCODE: u16 = 0x0036;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let play_on = match reader.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(reader.invalid("continue-alone answer is neither 0 nor 1")),
+        };
+        require_end(reader)?;
+        Ok(Self { play_on })
+    }
+}
+
 /// A participant left the game in progress, server opcode `0x0061`.
 ///
 /// # Provenance
@@ -535,6 +581,22 @@ mod tests {
                 ServiceKind::Game
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn the_continue_alone_answer_is_one_byte_zero_or_one() {
+        let decode = |body: &[u8]| {
+            decode_packet_payload::<RetailContinueAloneAnswer>(body, &PROFILE, ServiceKind::Game)
+        };
+        assert!(decode(&[1]).expect("play on").play_on);
+        assert!(!decode(&[0]).expect("end").play_on);
+        assert!(decode(&[2]).is_err());
+        assert!(decode(&[]).is_err());
+        assert!(
+            encode_packet_payload(&RetailContinueAloneOffer, &PROFILE)
+                .expect("offer")
+                .is_empty()
         );
     }
 
