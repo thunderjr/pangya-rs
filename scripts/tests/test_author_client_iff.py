@@ -143,6 +143,10 @@ class AuthorClientIffTests(unittest.TestCase):
                 # The PAK's real Magic Box widths (issue #19).
                 "CadieMagicBox.iff": 140,
                 "CadieMagicBoxRandom.iff": 16,
+                # The PAK's real club workshop widths (issue #18).
+                "ClubSetWorkShopLevelUpLimit.iff": 20,
+                "ClubSetWorkShopLevelUpProb.iff": 24,
+                "ClubSetWorkShopRankUpExp.iff": 28,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":

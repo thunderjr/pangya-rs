@@ -6,7 +6,135 @@
 //! `0x00A5 {0}`, never a disconnect.
 
 use super::*;
-use pangya_domain::{ClubStatChange, ClubStatOutcome, InventoryItemId};
+use pangya_data::ClubSetDefinition;
+use pangya_domain::{
+    CHARACTER_STAT_COUNT, ClubSetWorkshop, ClubStatChange, ClubStatOutcome, ClubWorkshopLevelUp,
+    ClubWorkshopLevelUpOutcome, ClubWorkshopSettle, ClubWorkshopSettleOutcome, InventoryItemId,
+};
+use pangya_protocol::{
+    RetailClubWorkshopStatus, RetailWorkshopLevelDrawn, RetailWorkshopLevelKept,
+    RetailWorkshopLevelUndone, RetailWorkshopLevelUp, workshop_refusal,
+};
+use rand::RngCore;
+
+/// Achievement counter a kept workshop level-up advances (`channel.cpp:10322`).
+const WORKSHOP_LEVEL_UP_COUNTER: u32 = 0x6C40_00A2;
+
+/// The workshop rank of a set whose base slots and workshop points add up as given: one rank per
+/// five points from 30, none from 60 (SuperSS-Dev `ClubsetWorkshop::calcRank`,
+/// `TYPE/pangya_game_st.h:1252-1259`).
+fn workshop_rank(
+    slots: [u16; CHARACTER_STAT_COUNT],
+    points: [i16; CHARACTER_STAT_COUNT],
+) -> Option<u32> {
+    let total: i32 = slots
+        .iter()
+        .zip(points)
+        .map(|(slot, point)| i32::from(*slot) + i32::from(point))
+        .sum();
+    (30..60)
+        .contains(&total)
+        .then(|| u32::try_from((total - 30) / 5).ok())
+        .flatten()
+}
+
+/// The stat cards of a given count favour, and by how much (`channel.cpp:10125-10130`).
+const fn card_bias(quantity: u16) -> (usize, u32) {
+    let stat = match quantity {
+        2 => 4,
+        3 => 0,
+        4 => 3,
+        5 => 1,
+        _ => 2,
+    };
+    (stat, quantity as u32 * 200)
+}
+
+/// Draws the stat a workshop level-up raises: every stat still under its rank ceiling, weighted
+/// by `ClubSetWorkShopLevelUpProb.iff` plus the card bias (`channel.cpp:10171-10184`). `None`
+/// when no stat has room; SuperSS-Dev would then raise power regardless, which this refuses.
+fn draw_workshop_stat(
+    club: &ClubSetDefinition,
+    points: [i16; CHARACTER_STAT_COUNT],
+    limit: [u16; CHARACTER_STAT_COUNT],
+    weights: [u32; CHARACTER_STAT_COUNT],
+    bias: Option<(usize, u32)>,
+    rng: &mut impl RngCore,
+) -> Option<CharacterStat> {
+    let mut pool = [0_u32; CHARACTER_STAT_COUNT];
+    for (stat, weight) in pool.iter_mut().enumerate() {
+        let reached = i32::from(club.slots[stat]) + i32::from(points[stat]);
+        if i32::from(limit[stat]) > reached {
+            *weight = weights[stat]
+                + bias
+                    .filter(|(favoured, _)| *favoured == stat)
+                    .map_or(0, |(_, extra)| extra);
+        }
+    }
+    let total: u32 = pool.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut ticket = rng.next_u32() % total;
+    let index = pool.iter().position(|weight| {
+        if ticket < *weight {
+            true
+        } else {
+            ticket -= weight;
+            false
+        }
+    })?;
+    CharacterStat::ALL.get(index).copied()
+}
+
+fn workshop_status(
+    now: u32,
+    type_id: u32,
+    club_id: u32,
+    workshop: &ClubSetWorkshop,
+) -> RetailClubWorkshopStatus {
+    RetailClubWorkshopStatus {
+        status_date_unix_time: now,
+        type_id,
+        club_id,
+        stats: workshop
+            .stats
+            .map(|point| u16::try_from(point).unwrap_or(0)),
+        mastery: u32::try_from(workshop.mastery).unwrap_or(0),
+        level: u8::try_from(workshop.level).unwrap_or(0),
+        rank: workshop.rank.cast_unsigned(),
+        recovery: u32::try_from(workshop.recovery).unwrap_or(0),
+    }
+}
+
+/// The level-up a connection drew and has not yet kept or undone. SuperSS-Dev keeps the same
+/// pair on the session (`player_info::cwlul`), so a reconnect forgets it and the point stays.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingWorkshopLevelUp {
+    operation_id: EconomyOperationId,
+    club_id: InventoryItemId,
+}
+
+/// Derives the exactly-once key of one `0x0164` frame on one transport.
+pub(crate) fn workshop_level_up_operation_id(
+    account_id: AccountId,
+    scope: uuid::Uuid,
+    sequence: u64,
+    request: &RetailWorkshopLevelUp,
+) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-club-workshop-level-up");
+    hasher.update(scope.as_bytes());
+    hasher.update(account_id.get().to_le_bytes());
+    hasher.update(sequence.to_le_bytes());
+    hasher.update(request.item_type_id.to_le_bytes());
+    hasher.update(request.quantity.to_le_bytes());
+    hasher.update(request.club_id.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
 
 /// Derives the exactly-once key of one `0x004B` frame on one transport.
 pub(crate) fn club_stat_operation_id(
@@ -148,5 +276,311 @@ where
             expected_level: level,
             pang_cost,
         })
+    }
+
+    /// Handles `0x0164`: spends the item or cards, draws a stat and raises it by one workshop
+    /// point, which waits for `0x0165` or `0x0166` (SuperSS-Dev `channel.cpp:10043-10247`).
+    pub(crate) async fn handle_retail_workshop_level_up(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        payload: &[u8],
+        scope: uuid::Uuid,
+        sequence: u64,
+        pending: &mut Option<PendingWorkshopLevelUp>,
+    ) -> Result<(), GameRuntimeError> {
+        let refused = RetailWorkshopLevelDrawn::Refused(workshop_refusal::LEVEL_UP);
+        let Ok(request) = decode_packet_payload::<RetailWorkshopLevelUp>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) else {
+            return self.send(framed, &refused).await;
+        };
+        let operation_id = workshop_level_up_operation_id(account_id, scope, sequence, &request);
+        let Some(level_up) = self
+            .workshop_level_up(account_id, &request, operation_id)
+            .await
+        else {
+            tracing::debug!(club_id = request.club_id, "workshop level-up refused");
+            return self.send(framed, &refused).await;
+        };
+        match self.repository.level_up_club_workshop(level_up).await {
+            Ok(ClubWorkshopLevelUpOutcome::Drawn { consumed, .. }) => {
+                *pending = Some(PendingWorkshopLevelUp {
+                    operation_id,
+                    club_id: level_up.club_id,
+                });
+                self.send(
+                    framed,
+                    &RetailCardItemsUpdate {
+                        unix_time: unix_seconds(self.clock.now()),
+                        items: vec![RetailCardItemChange {
+                            item_type_id: consumed.type_id,
+                            inventory_id: u32::try_from(consumed.inventory_id.get()).unwrap_or(0),
+                            quantity_before: consumed.before,
+                            quantity_after: consumed.after,
+                        }],
+                    },
+                )
+                .await?;
+                let stat = u32::try_from(level_up.stat.index()).unwrap_or(0);
+                self.send(framed, &RetailWorkshopLevelDrawn::Drawn { stat })
+                    .await
+            }
+            Ok(ClubWorkshopLevelUpOutcome::Refused) => self.send(framed, &refused).await,
+            Err(error) => {
+                tracing::warn!(?error, "workshop level-up could not be saved");
+                self.send(framed, &refused).await
+            }
+        }
+    }
+
+    /// Validates a level-up against the catalog and draws its stat.
+    async fn workshop_level_up(
+        &self,
+        account_id: AccountId,
+        request: &RetailWorkshopLevelUp,
+        operation_id: EconomyOperationId,
+    ) -> Option<ClubWorkshopLevelUp> {
+        let club_id = InventoryItemId::new(i64::from(request.club_id)).ok()?;
+        if request.quantity == 0 {
+            return None;
+        }
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let item = snapshot.inventory.iter().find(|item| item.id == club_id)?;
+        let club = self.catalog.club_set(item.item_type_id)?;
+        let workshop_type = u32::try_from(club.workshop_type).ok()?;
+        let points = self
+            .repository
+            .load_club_sets(account_id)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|progress| progress.inventory_id == club_id.get())
+            .unwrap_or_default()
+            .workshop
+            .stats;
+        let rank = workshop_rank(club.slots, points)?;
+        let limit = self
+            .catalog
+            .club_workshop_level_limit(workshop_type, rank)?;
+        let weights = self.catalog.club_workshop_level_weights(workshop_type)?;
+        let consumed = ItemTypeId::new(request.item_type_id);
+        let bias = self
+            .catalog
+            .card(consumed)
+            .map(|_| card_bias(request.quantity));
+        let stat = draw_workshop_stat(&club, points, limit, weights, bias, &mut OsRng)?;
+        Some(ClubWorkshopLevelUp {
+            account_id,
+            operation_id,
+            club_id,
+            consumed_type_id: request.item_type_id,
+            quantity: request.quantity,
+            stat,
+            expected_stats: points,
+        })
+    }
+
+    /// Handles `0x0165` (`keep`) and `0x0166`: keeps the drawn point, or gives it back for one of
+    /// the set's recovery points (SuperSS-Dev `channel.cpp:10249-10443`).
+    pub(crate) async fn handle_retail_workshop_settle(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        keep: bool,
+        pending: &mut Option<PendingWorkshopLevelUp>,
+    ) -> Result<(), GameRuntimeError> {
+        let outcome = match *pending {
+            Some(level_up) => self.settle_workshop(account_id, level_up, keep).await,
+            None => None,
+        };
+        let Some((club_id, type_id, stat, workshop, first)) = outcome else {
+            return if keep {
+                self.send(
+                    framed,
+                    &RetailWorkshopLevelKept::Refused(workshop_refusal::CONFIRM),
+                )
+                .await
+            } else {
+                self.send(
+                    framed,
+                    &RetailWorkshopLevelUndone::Refused(workshop_refusal::CANCEL),
+                )
+                .await
+            };
+        };
+        *pending = None;
+        let wire_club = u32::try_from(club_id.get()).unwrap_or(0);
+        self.send(
+            framed,
+            &workshop_status(
+                unix_seconds(self.clock.now()),
+                type_id,
+                wire_club,
+                &workshop,
+            ),
+        )
+        .await?;
+        if keep {
+            let stat = u32::try_from(stat.index()).unwrap_or(0);
+            self.send(
+                framed,
+                &RetailWorkshopLevelKept::Kept {
+                    stat,
+                    club_id: wire_club,
+                },
+            )
+            .await?;
+            if first {
+                self.advance_achievements(
+                    framed,
+                    account_id,
+                    BTreeMap::from([(WORKSHOP_LEVEL_UP_COUNTER, 1)]),
+                )
+                .await?;
+            }
+            Ok(())
+        } else {
+            self.send(
+                framed,
+                &RetailWorkshopLevelUndone::Undone { club_id: wire_club },
+            )
+            .await
+        }
+    }
+
+    async fn settle_workshop(
+        &self,
+        account_id: AccountId,
+        pending: PendingWorkshopLevelUp,
+        keep: bool,
+    ) -> Option<(InventoryItemId, u32, CharacterStat, ClubSetWorkshop, bool)> {
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let type_id = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.id == pending.club_id)?
+            .item_type_id;
+        let recovery_limit = self.catalog.club_set(type_id)?.recovery_points;
+        match self
+            .repository
+            .settle_club_workshop(ClubWorkshopSettle {
+                account_id,
+                level_up: pending.operation_id,
+                keep,
+                recovery_limit,
+            })
+            .await
+        {
+            Ok(ClubWorkshopSettleOutcome::Settled {
+                club_id,
+                stat,
+                workshop,
+                first,
+            }) => Some((club_id, type_id.get(), stat, workshop, first)),
+            Ok(ClubWorkshopSettleOutcome::Refused) => None,
+            Err(error) => {
+                tracing::warn!(?error, "workshop level-up could not be settled");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(u32);
+
+    impl RngCore for Fixed {
+        fn next_u32(&mut self) -> u32 {
+            self.0
+        }
+        fn next_u64(&mut self) -> u64 {
+            u64::from(self.0)
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(0);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+            dest.fill(0);
+            Ok(())
+        }
+    }
+
+    fn club(slots: [u16; CHARACTER_STAT_COUNT]) -> ClubSetDefinition {
+        ClubSetDefinition {
+            type_id: ItemTypeId::new(0x1000_0001),
+            base: [0; CHARACTER_STAT_COUNT],
+            slots,
+            workshop_type: 0,
+            recovery_points: 3,
+            mastery_rate: 1.0,
+        }
+    }
+
+    #[test]
+    fn rank_counts_five_points_a_step_from_thirty_to_sixty() {
+        assert_eq!(workshop_rank([6, 6, 6, 6, 5], [0; 5]), None);
+        assert_eq!(workshop_rank([6, 6, 6, 6, 6], [0; 5]), Some(0));
+        assert_eq!(workshop_rank([6, 6, 6, 6, 6], [5, 0, 0, 0, 0]), Some(1));
+        assert_eq!(workshop_rank([12, 12, 12, 12, 11], [0; 5]), Some(5));
+        assert_eq!(workshop_rank([12, 12, 12, 12, 12], [0; 5]), None);
+    }
+
+    #[test]
+    fn cards_favour_a_stat_by_their_count() {
+        assert_eq!(card_bias(1), (2, 200));
+        assert_eq!(card_bias(2), (4, 400));
+        assert_eq!(card_bias(3), (0, 600));
+        assert_eq!(card_bias(4), (3, 800));
+        assert_eq!(card_bias(5), (1, 1000));
+    }
+
+    #[test]
+    fn draw_skips_stats_at_their_ceiling() {
+        let club = club([8, 9, 8, 3, 3]);
+        // Power is at its ceiling of 8; the only weight left is control's.
+        let drawn = draw_workshop_stat(
+            &club,
+            [0; 5],
+            [8, 12, 8, 3, 3],
+            [500, 200, 800, 500, 600],
+            None,
+            &mut Fixed(0),
+        );
+        assert_eq!(drawn, Some(CharacterStat::ALL[1]));
+    }
+
+    #[test]
+    fn draw_adds_the_card_bias_and_refuses_a_full_set() {
+        let club = club([8, 9, 8, 3, 3]);
+        let limit = [14, 12, 12, 5, 5];
+        let weights = [500, 200, 800, 500, 600];
+        // Three cards favour power: its 500 plus 600 covers tickets 0..1100.
+        let drawn = draw_workshop_stat(
+            &club,
+            [0; 5],
+            limit,
+            weights,
+            Some(card_bias(3)),
+            &mut Fixed(1_099),
+        );
+        assert_eq!(drawn, Some(CharacterStat::ALL[0]));
+        assert_eq!(
+            draw_workshop_stat(&club, [6, 3, 4, 2, 2], limit, weights, None, &mut Fixed(0)),
+            None
+        );
     }
 }

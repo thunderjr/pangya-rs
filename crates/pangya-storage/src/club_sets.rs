@@ -7,8 +7,93 @@
 
 use super::*;
 use pangya_domain::{
-    CHARACTER_STAT_COUNT, ClubSetProgress, ClubSetWorkshop, ClubStatChange, ClubStatOutcome,
+    CHARACTER_STAT_COUNT, CharacterStat, ClubSetProgress, ClubSetWorkshop, ClubStatChange,
+    ClubStatOutcome, ClubWorkshopLevelUp, ClubWorkshopLevelUpOutcome, ClubWorkshopSettle,
+    ClubWorkshopSettleOutcome, InventoryItemId, InventoryQuantityChange,
 };
+
+const PROGRESS_COLUMNS: &str = "p.inventory_item_id, p.stats, p.workshop_flag, p.workshop_stats, \
+     p.workshop_mastery, p.workshop_recovery, p.workshop_level, p.workshop_rank";
+
+fn to_u32(value: i64) -> Result<u32, RepositoryError> {
+    u32::try_from(value).map_err(|_| RepositoryError::CorruptData)
+}
+
+/// Locks a club set's progress row, creating it at zero first.
+async fn lock_progress(
+    transaction: &mut Transaction<'_, Postgres>,
+    account: i64,
+    club: i64,
+) -> Result<ClubSetProgress, RepositoryError> {
+    sqlx::query(
+        "INSERT INTO club_set_progress (inventory_item_id, account_id) VALUES ($2, $1) \
+         ON CONFLICT (inventory_item_id) DO NOTHING",
+    )
+    .bind(account)
+    .bind(club)
+    .execute(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?;
+    let row: ProgressRow = sqlx::query_as(&format!(
+        "SELECT {PROGRESS_COLUMNS} FROM club_set_progress p \
+         WHERE p.account_id = $1 AND p.inventory_item_id = $2 FOR UPDATE"
+    ))
+    .bind(account)
+    .bind(club)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?;
+    progress(row)
+}
+
+async fn owns_club_set(
+    transaction: &mut Transaction<'_, Postgres>,
+    account: i64,
+    club: i64,
+) -> Result<bool, RepositoryError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM inventory_items WHERE account_id = $1 AND id = $2 \
+         AND inventory_class IN ('club_set', 'legacy'))",
+    )
+    .bind(account)
+    .bind(club)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(repository_db_error)
+}
+
+/// Writes one workshop point (`delta` of +1 or -1) and the recovery points spent.
+async fn write_workshop_point(
+    transaction: &mut Transaction<'_, Postgres>,
+    account: i64,
+    club: i64,
+    stat: CharacterStat,
+    delta: i16,
+    recovery_delta: i32,
+) -> Result<ClubSetWorkshop, RepositoryError> {
+    let row: ProgressRow = sqlx::query_as(&format!(
+        "UPDATE club_set_progress p SET workshop_stats[$3] = p.workshop_stats[$3] + $4, \
+             workshop_recovery = p.workshop_recovery + $5, updated_at = now() \
+         WHERE p.account_id = $1 AND p.inventory_item_id = $2 RETURNING {PROGRESS_COLUMNS}"
+    ))
+    .bind(account)
+    .bind(club)
+    // SQL arrays are one-based.
+    .bind(i32::try_from(stat.index() + 1).map_err(|_| RepositoryError::CorruptData)?)
+    .bind(delta)
+    .bind(recovery_delta)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(repository_db_error)?;
+    Ok(progress(row)?.workshop)
+}
+
+fn stat_at(index: i16) -> Result<CharacterStat, RepositoryError> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| CharacterStat::ALL.get(index).copied())
+        .ok_or(RepositoryError::CorruptData)
+}
 
 type ProgressRow = (i64, Vec<i16>, i16, Vec<i16>, i32, i32, i32, i32);
 
@@ -190,6 +275,181 @@ impl PgRepository {
             level_after: u8::try_from(after).map_err(|_| RepositoryError::CorruptData)?,
             pang_cost: u64::try_from(cost).map_err(|_| RepositoryError::CorruptData)?,
             pang_balance: u64::try_from(balance).map_err(|_| RepositoryError::CorruptData)?,
+        })
+    }
+
+    pub(crate) async fn level_up_club_workshop_inner(
+        &self,
+        level_up: ClubWorkshopLevelUp,
+    ) -> Result<ClubWorkshopLevelUpOutcome, RepositoryError> {
+        let account = level_up.account_id.get();
+        let club = level_up.club_id.get();
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, level_up.account_id).await?;
+        let stored: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT account_id, club_item_id, consumed_item_id, consumed_type_id, \
+                    quantity_before, quantity_after \
+             FROM club_workshop_level_ups WHERE operation_id = $1",
+        )
+        .bind(level_up.operation_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        if let Some((owner, stored_club, item, type_id, before, after)) = stored {
+            if owner != account {
+                return Ok(ClubWorkshopLevelUpOutcome::Refused);
+            }
+            let workshop = lock_progress(&mut transaction, account, stored_club)
+                .await?
+                .workshop;
+            transaction.commit().await.map_err(repository_db_error)?;
+            return Ok(ClubWorkshopLevelUpOutcome::Drawn {
+                consumed: InventoryQuantityChange {
+                    inventory_id: InventoryItemId::new(item)
+                        .map_err(|_| RepositoryError::CorruptData)?,
+                    type_id: to_u32(type_id)?,
+                    before: to_u32(before)?,
+                    after: to_u32(after)?,
+                },
+                workshop,
+            });
+        }
+        if level_up.quantity == 0 || !owns_club_set(&mut transaction, account, club).await? {
+            return Ok(ClubWorkshopLevelUpOutcome::Refused);
+        }
+        let current = lock_progress(&mut transaction, account, club).await?;
+        if current.workshop.stats != level_up.expected_stats {
+            return Ok(ClubWorkshopLevelUpOutcome::Refused);
+        }
+        // The fullest stack of that item or card pays (SuperSS-Dev finds one warehouse row by
+        // type id, `channel.cpp:10086` and `:10113`).
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT id, quantity FROM inventory_items \
+             WHERE account_id = $1 AND item_type_id = $2 \
+               AND inventory_class IN ('consumable', 'card', 'legacy') \
+             ORDER BY quantity DESC, id LIMIT 1 FOR UPDATE",
+        )
+        .bind(account)
+        .bind(i64::from(level_up.consumed_type_id))
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let wanted = i64::from(level_up.quantity);
+        let Some((item, before)) = row.filter(|(_, quantity)| *quantity >= wanted) else {
+            return Ok(ClubWorkshopLevelUpOutcome::Refused);
+        };
+        let after = before - wanted;
+        if after == 0 {
+            sqlx::query("DELETE FROM inventory_items WHERE account_id = $1 AND id = $2")
+                .bind(account)
+                .bind(item)
+                .execute(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+        } else {
+            sqlx::query(
+                "UPDATE inventory_items SET quantity = $3, updated_at = now() \
+                 WHERE account_id = $1 AND id = $2",
+            )
+            .bind(account)
+            .bind(item)
+            .bind(after)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?;
+        }
+        let workshop =
+            write_workshop_point(&mut transaction, account, club, level_up.stat, 1, 0).await?;
+        sqlx::query(
+            "INSERT INTO club_workshop_level_ups \
+             (operation_id, account_id, club_item_id, stat, consumed_item_id, consumed_type_id, \
+              quantity_before, quantity_after) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(level_up.operation_id.get())
+        .bind(account)
+        .bind(club)
+        .bind(i16::try_from(level_up.stat.index()).map_err(|_| RepositoryError::CorruptData)?)
+        .bind(item)
+        .bind(i64::from(level_up.consumed_type_id))
+        .bind(before)
+        .bind(after)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)?;
+        Ok(ClubWorkshopLevelUpOutcome::Drawn {
+            consumed: InventoryQuantityChange {
+                inventory_id: InventoryItemId::new(item)
+                    .map_err(|_| RepositoryError::CorruptData)?,
+                type_id: level_up.consumed_type_id,
+                before: to_u32(before)?,
+                after: to_u32(after)?,
+            },
+            workshop,
+        })
+    }
+
+    pub(crate) async fn settle_club_workshop_inner(
+        &self,
+        settle: ClubWorkshopSettle,
+    ) -> Result<ClubWorkshopSettleOutcome, RepositoryError> {
+        let account = settle.account_id.get();
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, settle.account_id).await?;
+        let stored: Option<(i64, i64, i16, String)> = sqlx::query_as(
+            "SELECT account_id, club_item_id, stat, state FROM club_workshop_level_ups \
+             WHERE operation_id = $1 FOR UPDATE",
+        )
+        .bind(settle.level_up.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let Some((owner, club, stat, state)) = stored else {
+            return Ok(ClubWorkshopSettleOutcome::Refused);
+        };
+        let wanted = if settle.keep { "kept" } else { "undone" };
+        if owner != account || (state != "drawn" && state != wanted) {
+            return Ok(ClubWorkshopSettleOutcome::Refused);
+        }
+        let stat = stat_at(stat)?;
+        let club_id = InventoryItemId::new(club).map_err(|_| RepositoryError::CorruptData)?;
+        if !owns_club_set(&mut transaction, account, club).await? {
+            return Ok(ClubWorkshopSettleOutcome::Refused);
+        }
+        let current = lock_progress(&mut transaction, account, club).await?;
+        if state == wanted {
+            transaction.commit().await.map_err(repository_db_error)?;
+            return Ok(ClubWorkshopSettleOutcome::Settled {
+                club_id,
+                stat,
+                workshop: current.workshop,
+                first: false,
+            });
+        }
+        let workshop = if settle.keep {
+            current.workshop
+        } else {
+            let recovery = u32::try_from(current.workshop.recovery).unwrap_or(u32::MAX);
+            if recovery >= settle.recovery_limit || current.workshop.stats[stat.index()] < 1 {
+                return Ok(ClubWorkshopSettleOutcome::Refused);
+            }
+            write_workshop_point(&mut transaction, account, club, stat, -1, 1).await?
+        };
+        sqlx::query(
+            "UPDATE club_workshop_level_ups SET state = $2, settled_at = now() \
+             WHERE operation_id = $1",
+        )
+        .bind(settle.level_up.get())
+        .bind(wanted)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)?;
+        Ok(ClubWorkshopSettleOutcome::Settled {
+            club_id,
+            stat,
+            workshop,
+            first: true,
         })
     }
 }
