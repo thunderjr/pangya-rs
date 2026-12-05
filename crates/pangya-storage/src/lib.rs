@@ -3030,6 +3030,29 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.submit_daily_quests_inner(account_id, quest_ids, rewards)))
     }
 
+    fn ensure_achievements(
+        &self,
+        account_id: AccountId,
+        achievements: Vec<(u32, Vec<pangya_domain::QuestObjective>)>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.ensure_achievements_inner(account_id, achievements)))
+    }
+
+    fn load_quest_progress(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::PlayerQuest>, RepositoryError>> {
+        Box::pin(self.observed(self.load_quest_progress_inner(account_id)))
+    }
+
+    fn apply_quest_progress(
+        &self,
+        account_id: AccountId,
+        progress: Vec<pangya_domain::QuestCounterProgress>,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.apply_quest_progress_inner(account_id, progress)))
+    }
+
     fn claim_login_bonus(
         &self,
         account_id: AccountId,
