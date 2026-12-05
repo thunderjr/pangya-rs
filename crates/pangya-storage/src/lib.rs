@@ -53,6 +53,7 @@ mod admin;
 mod boxes;
 mod caddies;
 mod cards;
+mod club_sets;
 mod economy;
 mod magic_box;
 mod mail;
@@ -3060,6 +3061,20 @@ impl PlayerRepository for PgRepository {
         purchase: pangya_domain::ShopBundlePurchase,
     ) -> RepositoryFuture<'_, Result<pangya_domain::ShopBundleOutcome, RepositoryError>> {
         Box::pin(self.observed(self.purchase_shop_bundle_inner(purchase)))
+    }
+
+    fn load_club_sets(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::ClubSetProgress>, RepositoryError>> {
+        Box::pin(self.observed(self.load_club_sets_inner(account_id)))
+    }
+
+    fn change_club_stat(
+        &self,
+        change: pangya_domain::ClubStatChange,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::ClubStatOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.change_club_stat_inner(change)))
     }
 
     fn refresh_daily_quests(
