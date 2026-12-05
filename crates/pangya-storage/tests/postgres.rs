@@ -303,6 +303,7 @@ async fn retail_equipment_update_is_owned_and_transactional(pool: PgPool) {
                 type_ids: part_types,
                 inventory_ids: part_ids,
                 hair_color: 0,
+                aux_type_ids: [0; 5],
             },
         )
         .await
@@ -7651,5 +7652,71 @@ async fn legacy_tiki_trades_apply_once_and_refuse_short_points(pool: PgPool) {
             .await
             .expect("points"),
         0
+    );
+}
+
+/// Issue #25: a character's aux slots report only rings the account still owns. The block
+/// names rings by type id alone, so a sold ring's slot reads empty rather than being deleted
+/// with the inventory row; and the slot table refuses a sixth slot.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn aux_slots_report_only_rings_still_owned(pool: PgPool) {
+    const RING: i64 = 0x7000_0000;
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("RingSlots", Some("RingSlots")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let character_id = created.character.id;
+    let ring: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'test.ring', 1, 'aux_part') RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(RING)
+    .fetch_one(&pool)
+    .await
+    .expect("ring");
+    sqlx::query(
+        "INSERT INTO character_aux_part_slots (account_id, character_id, slot_index, item_type_id) \
+         VALUES ($1, $2, 4, $3)",
+    )
+    .bind(account_id.get())
+    .bind(character_id.get())
+    .bind(RING)
+    .execute(&pool)
+    .await
+    .expect("slot");
+    assert_eq!(
+        repository
+            .load_character_aux_parts(account_id, character_id)
+            .await
+            .expect("aux parts"),
+        [0, 0, 0, 0, 0x7000_0000]
+    );
+    sqlx::query("DELETE FROM inventory_items WHERE id = $1")
+        .bind(ring)
+        .execute(&pool)
+        .await
+        .expect("sell");
+    assert_eq!(
+        repository
+            .load_character_aux_parts(account_id, character_id)
+            .await
+            .expect("aux parts"),
+        [0; 5]
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO character_aux_part_slots (account_id, character_id, slot_index, item_type_id) \
+             VALUES ($1, $2, 5, $3)",
+        )
+        .bind(account_id.get())
+        .bind(character_id.get())
+        .bind(RING)
+        .execute(&pool)
+        .await
+        .is_err(),
+        "five slots only"
     );
 }

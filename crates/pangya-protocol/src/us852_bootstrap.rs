@@ -757,6 +757,7 @@ mod tests {
                 hair_color: 0,
                 part_iff_ids: [0; CHARACTER_PARTS],
                 part_uids: [0; CHARACTER_PARTS],
+                aux_parts: [0; crate::CHARACTER_AUX_PARTS],
                 stats: [0; CHARACTER_STATS],
                 mastery: 0,
                 cards: [0; crate::CHARACTER_CARDS],
@@ -1199,6 +1200,9 @@ pub struct RetailCharacter {
     pub part_iff_ids: [u32; CHARACTER_PARTS],
     /// Inventory ids of fitted parts.
     pub part_uids: [u32; CHARACTER_PARTS],
+    /// Catalog ids of the rings in the five aux slots (`AuxPart.iff`), zero for an empty slot.
+    /// The block carries no owned-row id for these (SuperSS-Dev `Projeto IOCP/TYPE/pangya_st.h:409`).
+    pub aux_parts: [u32; CHARACTER_AUX_PARTS],
     /// Stat points: power, control, accuracy, spin, curve.
     pub stats: [u8; CHARACTER_STATS],
     /// Accumulated character mastery.
@@ -1240,8 +1244,8 @@ impl RetailCharacter {
             writer.u32_le(id);
         }
         writer.bytes(&[0; 216]);
-        for _ in 0..CHARACTER_AUX_PARTS {
-            writer.u32_le(0);
+        for id in self.aux_parts {
+            writer.u32_le(id);
         }
         writer.u32_le(0); // cut-in catalog id
         writer.bytes(&[0; 12]);

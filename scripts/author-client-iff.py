@@ -136,8 +136,12 @@ SERVER_TABLE_KINDS = {
     "CharacterMastery.iff": "character_mastery",
     # Legacy Tiki shop offers (client 0x0129, issue #20): what Tiki points buy. Its type ids are
     # the offered items', so the server keeps it by position.
-    # Twenty-six tables, under the server's 48-file manifest bound.
     "PointShop.iff": "point_shop",
+    # Rings (issue #25): worn in a character's five aux slots, and what the ring effect
+    # activations (client 0x015D, 0x0181) are checked against. A shop table like the eight above:
+    # every U.S. row ships priced at the "not sold" sentinel until an operator lists one.
+    # Twenty-seven tables, under the server's 48-file manifest bound.
+    "AuxPart.iff": "aux_part",
 }
 
 

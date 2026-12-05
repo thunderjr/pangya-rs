@@ -810,6 +810,7 @@ impl EncodePacket for UserCharacterInfoResponse {
             hair_color: 0,
             part_iff_ids: [0; crate::CHARACTER_PARTS],
             part_uids: [0; crate::CHARACTER_PARTS],
+            aux_parts: [0; crate::CHARACTER_AUX_PARTS],
             stats: self.stats,
             mastery: self.mastery,
             cards: [0; crate::CHARACTER_CARDS],

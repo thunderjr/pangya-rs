@@ -83,17 +83,18 @@ use pangya_login::{
     RegistryError, RegistryGuard, generate_handover, parse_handover,
 };
 use pangya_protocol::{
-    BalanceUpdate, CHARACTER_PARTS, CHARACTER_ROSTER_CHUNK_ENTRIES, ChannelJoined,
-    CharacterBootstrap, CharacterInfo, CodecLimits, CompatibilityProfile, ConsumeOneRequest,
-    DecodePacket, EQUIPPED_ITEM_SLOTS, EconomyCommand, EconomyCommandResult, EconomyItemKind,
-    EconomyOutcome, EncodePacket, EquipRequest, EquipmentChanged, EquipmentInfo, FinishHole,
-    FrameCodec, GAME_INVENTORY_SEGMENT_ITEMS, GameAuth, GameChat, GameChatResponse, GmRequest,
-    GmSubcommand, HandoverControl, HandoverReply, HoleResult, IFF_CONTAINER_CHUNK_ENTRIES,
-    IffContainerChunk, IffContainerKind, InventoryBootstrap, InventoryChanged, InventorySegment,
-    Lie, LoadingComplete, LoungeAction, LoungeActionResponse, LoungeEnterRequest,
-    LoungeEnterResponse, MacroUpdate, MatchAbortReason as ProtocolMatchAbortReason, MatchAborted,
-    MatchPhase, MatchStarted, MessageServerList, MessageServerListRequest, NoteSend, OutboundFrame,
-    PacketEncodeError, PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
+    BalanceUpdate, CHARACTER_AUX_PARTS, CHARACTER_PARTS, CHARACTER_ROSTER_CHUNK_ENTRIES,
+    ChannelJoined, CharacterBootstrap, CharacterInfo, CodecLimits, CompatibilityProfile,
+    ConsumeOneRequest, DecodePacket, EQUIPPED_ITEM_SLOTS, EconomyCommand, EconomyCommandResult,
+    EconomyItemKind, EconomyOutcome, EncodePacket, EquipRequest, EquipmentChanged, EquipmentInfo,
+    FinishHole, FrameCodec, GAME_INVENTORY_SEGMENT_ITEMS, GameAuth, GameChat, GameChatResponse,
+    GmRequest, GmSubcommand, HandoverControl, HandoverReply, HoleResult,
+    IFF_CONTAINER_CHUNK_ENTRIES, IffContainerChunk, IffContainerKind, InventoryBootstrap,
+    InventoryChanged, InventorySegment, Lie, LoadingComplete, LoungeAction, LoungeActionResponse,
+    LoungeEnterRequest, LoungeEnterResponse, MacroUpdate,
+    MatchAbortReason as ProtocolMatchAbortReason, MatchAborted, MatchPhase, MatchStarted,
+    MessageServerList, MessageServerListRequest, NoteSend, OutboundFrame, PacketEncodeError,
+    PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
@@ -191,8 +192,9 @@ use pangya_protocol::{RETAIL_MASTERY_EXPAND_FAILED, RetailClubItemEntry, RetailC
 use pangya_protocol::{
     RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE, RETAIL_RING_SET_ACTIVATE, RetailCutInActivate,
     RetailCutInActivated, RetailEarcuffActivate, RetailEarcuffActivated, RetailGloveActivate,
-    RetailGloveActivated, RetailPawsActivated, RetailRingRefused, RetailRingSetRefused,
-    RetailWingActivate, RetailWingActivated, effect_refusal,
+    RetailGloveActivated, RetailPawsActivated, RetailRingActivate, RetailRingActivated,
+    RetailRingSetActivate, RetailRingSetActivated, RetailWingActivate, RetailWingActivated,
+    effect_refusal,
 };
 use pangya_protocol::{
     RetailAcceptedQuest, RetailAchievementStatusRequest, RetailQuestAccept, RetailQuestAccepted,
@@ -3752,6 +3754,7 @@ where
                     ItemKind::Skin => InventoryClass::Skin,
                     ItemKind::HairStyle => InventoryClass::HairStyle,
                     ItemKind::SetItem => InventoryClass::SetItem,
+                    ItemKind::AuxPart => InventoryClass::AuxPart,
                     ItemKind::Character => {
                         tracing::warn!(
                             item_type_id,
@@ -6344,6 +6347,38 @@ where
                             RetailEquipmentEffect::Paws { uid } => {
                                 self.send(framed, &RetailPawsActivated { uid }).await?;
                             }
+                            RetailEquipmentEffect::Ring {
+                                uid,
+                                type_id,
+                                effect,
+                            } => {
+                                self.send(
+                                    framed,
+                                    &RetailRingActivated::Activated {
+                                        uid,
+                                        type_id,
+                                        effect,
+                                    },
+                                )
+                                .await?;
+                            }
+                            RetailEquipmentEffect::RingSet {
+                                uid,
+                                effect,
+                                rings,
+                                option,
+                            } => {
+                                self.send(
+                                    framed,
+                                    &RetailRingSetActivated::Activated {
+                                        effect,
+                                        rings,
+                                        option,
+                                        uid,
+                                    },
+                                )
+                                .await?;
+                            }
                             RetailEquipmentEffect::Glove { uid, type_id } => {
                                 self.send(
                                     framed,
@@ -8383,8 +8418,8 @@ where
     /// refusal to the sender alone (SuperSS-Dev `VersusBase::requestActive*`,
     /// `Game Server/GAME/versus_base.cpp:2323-2975`). A wing, glove or earcuff part must be owned
     /// and worn by the selected character; the dragon mascot's earcuff effect needs it owned and
-    /// equipped; paws carry no item (`:2787-2808`). Rings are aux parts, which this server
-    /// neither sells nor lets a character wear, so a ring or ring set is always refused.
+    /// equipped; paws carry no item (`:2787-2808`). A ring must be owned and worn in one of the
+    /// selected character's five aux slots, and a terrain effect's items by their family.
     async fn retail_equipment_effect(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -8412,12 +8447,46 @@ where
                 Ok(cut_in.map(|type_id| RetailEquipmentEffect::CutIn { type_id }))
             }
             RETAIL_RING_ACTIVATE => {
-                self.send(framed, &RetailRingRefused).await?;
-                Ok(None)
+                // Owned and in one of the selected character's five aux slots
+                // (`versus_base.cpp:2346-2364`).
+                let request = decode::<RetailRingActivate>(payload);
+                match request {
+                    Some(request) if self.wears_aux_part(account_id, request.type_id).await => {
+                        Ok(Some(RetailEquipmentEffect::Ring {
+                            uid,
+                            type_id: request.type_id,
+                            effect: request.effect,
+                        }))
+                    }
+                    _ => {
+                        self.send(framed, &RetailRingActivated::Refused(effect_refusal::RING))
+                            .await?;
+                        Ok(None)
+                    }
+                }
             }
             RETAIL_RING_SET_ACTIVATE => {
-                self.send(framed, &RetailRingSetRefused).await?;
-                Ok(None)
+                let request = decode::<RetailRingSetActivate>(payload);
+                let valid = match request {
+                    Some(request) => self.ring_set_is_worn(account_id, request.rings).await,
+                    None => false,
+                };
+                match request {
+                    Some(request) if valid => Ok(Some(RetailEquipmentEffect::RingSet {
+                        uid,
+                        effect: request.effect,
+                        rings: request.rings,
+                        option: request.option,
+                    })),
+                    _ => {
+                        self.send(
+                            framed,
+                            &RetailRingSetActivated::Refused(effect_refusal::RING_SET),
+                        )
+                        .await?;
+                        Ok(None)
+                    }
+                }
             }
             RetailWingActivate::OPCODE => {
                 // A wing refusal has no reply (`versus_base.cpp:2778-2784`).
@@ -8435,7 +8504,11 @@ where
             RetailGloveActivate::OPCODE => {
                 let request = decode::<RetailGloveActivate>(payload);
                 match request {
-                    Some(request) if self.wears_part(account_id, request.type_id).await => {
+                    // A glove part, or a ring worn in an aux slot (`versus_base.cpp:2833-2846`).
+                    Some(request)
+                        if self.wears_part(account_id, request.type_id).await
+                            || self.wears_aux_part(account_id, request.type_id).await =>
+                    {
                         Ok(Some(RetailEquipmentEffect::Glove {
                             uid,
                             type_id: request.type_id,
@@ -8551,6 +8624,52 @@ where
             .character_parts
             .is_some_and(|(_, types, _)| types.contains(&type_id));
         worn && self.owns_type(account_id, type_id).await
+    }
+
+    /// Whether the selected character wears ring `type_id` in an aux slot and the player owns it
+    /// (`versus_base.cpp:2346-2364`). The durable slots already report only owned rings; the
+    /// ownership check is repeated so a slot can never outlive the item by a race.
+    async fn wears_aux_part(&self, account_id: AccountId, type_id: u32) -> bool {
+        if type_id == 0 {
+            return false;
+        }
+        let Ok(equipment) = self.repository.load_retail_equipment(account_id).await else {
+            return false;
+        };
+        equipment.character_aux_parts.contains(&type_id)
+            && self.owns_type(account_id, type_id).await
+    }
+
+    /// Whether the two items a `0x0181` terrain effect names are the player's, by the first
+    /// one's family (`versus_base.cpp:2441-2522`): two rings worn in aux slots, two parts worn,
+    /// or an owned mascot with a worn part. Equal ids mean one item fired it alone.
+    ///
+    /// SuperSS lets any other family through unchecked; this refuses it, since nothing outside
+    /// those three carries a terrain effect.
+    async fn ring_set_is_worn(&self, account_id: AccountId, rings: [u32; 2]) -> bool {
+        const PART_GROUP: u32 = 0x02;
+        const MASCOT_GROUP: u32 = 0x10;
+        const AUX_PART_GROUP: u32 = 0x1C;
+        let [first, second] = rings;
+        if first == 0 || second == 0 {
+            return false;
+        }
+        let first_valid = match first >> 26 {
+            AUX_PART_GROUP => self.wears_aux_part(account_id, first).await,
+            PART_GROUP => self.wears_part(account_id, first).await,
+            MASCOT_GROUP => self.owns_type(account_id, first).await,
+            _ => return false,
+        };
+        if !first_valid {
+            return false;
+        }
+        if first == second {
+            return true;
+        }
+        match first >> 26 {
+            AUX_PART_GROUP => self.wears_aux_part(account_id, second).await,
+            _ => self.wears_part(account_id, second).await,
+        }
     }
 
     /// Whether the player's equipped mascot is `type_id`.
@@ -9499,6 +9618,7 @@ where
                             type_ids: parts.part_type_ids,
                             inventory_ids: parts.part_uids,
                             hair_color: parts.hair_color,
+                            aux_type_ids: parts.aux_part_type_ids,
                         },
                     )
                     .await
@@ -9508,12 +9628,20 @@ where
                     .character_parts
                     .filter(|(id, _, _)| *id == character_id)
                     .ok_or(GameRuntimeError::EconomyPersistence)?;
+                // The block may dress a character other than the selected one, so the rings are
+                // read back for that character rather than taken from the selected-only state.
+                let durable_aux_parts = self
+                    .repository
+                    .load_character_aux_parts(account_id, character_id)
+                    .await
+                    .map_err(|_| GameRuntimeError::EconomyPersistence)?;
                 Some(RetailEquipmentUpdated::CharacterFull(RetailCharacter {
                     iff_id: character.item_type_id.get(),
                     uid: u32::try_from(durable_id.get()).unwrap_or(0),
                     hair_color: u32::from(state.character_hair_color),
                     part_iff_ids: durable_types,
                     part_uids: durable_uids,
+                    aux_parts: durable_aux_parts,
                     stats: character.progress.stats,
                     mastery: character.progress.mastery,
                     cards: character.progress.cards,
@@ -13229,6 +13357,11 @@ where
                         .filter(|(id, _, _)| *id == character.id)
                         .map(|(_, _, ids)| ids)
                         .unwrap_or([0; CHARACTER_PARTS]),
+                    aux_parts: self
+                        .repository
+                        .load_character_aux_parts(snapshot.account.id, character.id)
+                        .await
+                        .map_err(|_| GameRuntimeError::Snapshot)?,
                     stats: character.progress.stats,
                     mastery: character.progress.mastery,
                     cards: character.progress.cards,
@@ -13282,6 +13415,11 @@ where
                     },
                     part_iff_ids,
                     part_uids,
+                    aux_parts: self
+                        .repository
+                        .load_character_aux_parts(snapshot.account.id, value.id)
+                        .await
+                        .map_err(|_| GameRuntimeError::Snapshot)?,
                     stats: value.progress.stats,
                     mastery: value.progress.mastery,
                     cards: value.progress.cards,
@@ -13340,7 +13478,8 @@ where
                     | ItemKind::Furniture
                     | ItemKind::Skin
                     | ItemKind::HairStyle
-                    | ItemKind::SetItem,
+                    | ItemKind::SetItem
+                    | ItemKind::AuxPart,
                 ) => RetailInventoryClass::Miscellaneous,
                 Some(ItemKind::Character) | None => return Err(GameRuntimeError::Catalog),
             };
@@ -13660,6 +13799,7 @@ fn protocol_shop_offer(
         | ItemKind::Skin
         | ItemKind::HairStyle
         | ItemKind::SetItem
+        | ItemKind::AuxPart
         | ItemKind::Character => return Err(GameRuntimeError::Catalog),
     };
     let price = definition.pang_price().ok_or(GameRuntimeError::Catalog)?;
@@ -13987,6 +14127,8 @@ fn retail_character_from_snapshot(
         hair_color: u32::from(state.character_hair_color),
         part_iff_ids,
         part_uids,
+        // `character_aux_parts` is the selected character's, which is the one found above.
+        aux_parts: state.character_aux_parts,
         stats: character.progress.stats,
         mastery: character.progress.mastery,
         cards: character.progress.cards,
@@ -14026,6 +14168,7 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 hair_color: 0,
                 part_iff_ids: [0; CHARACTER_PARTS],
                 part_uids: [0; CHARACTER_PARTS],
+                aux_parts: [0; CHARACTER_AUX_PARTS],
                 stats: card.character_progress.stats,
                 mastery: card.character_progress.mastery,
                 cards: card.character_progress.cards,
@@ -14072,6 +14215,7 @@ fn retail_room_player(slot: usize, member: &MemberSnapshot) -> RetailRoomPlayer 
             hair_color: 0,
             part_iff_ids: [0; CHARACTER_PARTS],
             part_uids: [0; CHARACTER_PARTS],
+            aux_parts: [0; CHARACTER_AUX_PARTS],
             stats: member.card().character_progress.stats,
             mastery: member.card().character_progress.mastery,
             cards: member.card().character_progress.cards,

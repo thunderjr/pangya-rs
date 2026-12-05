@@ -188,8 +188,8 @@ pub use us852_effects::{
     RETAIL_JP_RING_ACTIVATIONS, RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE,
     RETAIL_RING_SET_ACTIVATE, RetailCutInActivate, RetailCutInActivated, RetailEarcuffActivate,
     RetailEarcuffActivated, RetailGloveActivate, RetailGloveActivated, RetailPawsActivated,
-    RetailRingRefused, RetailRingSetRefused, RetailWingActivate, RetailWingActivated,
-    effect_refusal,
+    RetailRingActivate, RetailRingActivated, RetailRingSetActivate, RetailRingSetActivated,
+    RetailWingActivate, RetailWingActivated, effect_refusal,
 };
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,

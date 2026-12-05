@@ -46,6 +46,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("CutinInfomation.iff", "cut_in_information"),
     ("CharacterMastery.iff", "character_mastery"),
     ("PointShop.iff", "point_shop"),
+    ("AuxPart.iff", "aux_part"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -304,6 +305,14 @@ fn the_shipped_client_tables_load() {
             .unwrap_or_else(|| panic!("{type_id:#x} is on sale"));
         assert_eq!(offer.kind, kind);
     }
+    // Rings (issue #25): Power Ring is an aux part, and like every U.S. ring it ships at the
+    // "not sold" sentinel until an operator lists it.
+    let power_ring = catalog
+        .item_definition(pangya_domain::ItemTypeId::new(0x7000_0000))
+        .expect("Power Ring is cataloged");
+    assert_eq!(power_ring.kind, pangya_domain::ItemKind::AuxPart);
+    assert_eq!(power_ring.stacking, pangya_domain::ItemStacking::Unique);
+    assert_eq!(power_ring.sale, pangya_domain::ItemSale::NotSold);
     assert_eq!(
         catalog.hair_dye(pangya_domain::ItemTypeId::new(0x3e00_001c)),
         Some(pangya_domain::HairDye {

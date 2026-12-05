@@ -111,6 +111,7 @@ fn grant_class(kind: ItemKind) -> Option<&'static str> {
         ItemKind::Card => "card",
         ItemKind::Furniture => "furniture",
         ItemKind::Skin => "skin",
+        ItemKind::AuxPart => "aux_part",
         ItemKind::HairStyle | ItemKind::SetItem | ItemKind::Character => return None,
     })
 }

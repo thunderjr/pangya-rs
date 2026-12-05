@@ -1215,6 +1215,7 @@ fn inventory_class_text(kind: ItemKind) -> Result<&'static str, EconomyError> {
         ItemKind::Skin => Ok("skin"),
         ItemKind::HairStyle => Ok("hair_style"),
         ItemKind::SetItem => Ok("set_item"),
+        ItemKind::AuxPart => Ok("aux_part"),
         // A character is not an inventory row — owned characters live in `characters`, with
         // their own hair colour and mastery. Selling one needs a destination this path does not
         // have, so it stays refused. See docs/SPEC_SHOP_COVERAGE.md.

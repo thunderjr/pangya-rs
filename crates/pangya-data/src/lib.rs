@@ -583,6 +583,8 @@ pub enum CatalogKind {
     /// Legacy Tiki shop offers (`PointShop.iff`): what Tiki points buy. Its type ids are the
     /// offered items' own, so it is kept by position.
     PointShop,
+    /// Rings and other aux parts (`AuxPart.iff`), worn in a character's five aux slots.
+    AuxPart,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1916,6 +1918,7 @@ fn client_definition(
         CatalogKind::Skin => ItemKind::Skin,
         CatalogKind::HairStyle => ItemKind::HairStyle,
         CatalogKind::SetItem => ItemKind::SetItem,
+        CatalogKind::AuxPart => ItemKind::AuxPart,
     };
     // A table narrower than the priced header carries no price to read. That is not a
     // structural fault — identity still parses and the rest of the catalog stays usable — so
@@ -2061,6 +2064,7 @@ impl CatalogKind {
             Self::Skin => Some("Skin.iff"),
             Self::HairStyle => Some("HairStyle.iff"),
             Self::SetItem => Some("SetItem.iff"),
+            Self::AuxPart => Some("AuxPart.iff"),
         }
     }
 }
@@ -2087,6 +2091,7 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         CatalogKind::Caddie => &[0x1c],
         CatalogKind::CaddieItem => &[0x20, 0x22, 0x23],
         CatalogKind::SetItem => &[0x24, 0x25],
+        CatalogKind::AuxPart => &[0x70],
         // `iff::ENCHANT` (`0x0d`) shifted into the top six bits, as SuperSS-Dev builds the key
         // (`Game Server/GAME/channel.cpp:7343`); every row of the U.S. 851 table carries it.
         CatalogKind::Enchant => &[0x34],
@@ -2262,7 +2267,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
         | CatalogKind::CharacterMastery
-        | CatalogKind::PointShop => return Err(CatalogError::Manifest),
+        | CatalogKind::PointShop
+        | CatalogKind::AuxPart => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2336,7 +2342,8 @@ fn parse_v2_definition(
         | CatalogKind::ClubWorkshopRankExp
         | CatalogKind::CutInInformation
         | CatalogKind::CharacterMastery
-        | CatalogKind::PointShop => return Err(CatalogError::Manifest),
+        | CatalogKind::PointShop
+        | CatalogKind::AuxPart => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -2462,6 +2469,7 @@ const fn inventory_class(kind: ItemKind) -> InventoryClass {
         ItemKind::Skin => InventoryClass::Skin,
         ItemKind::HairStyle => InventoryClass::HairStyle,
         ItemKind::SetItem => InventoryClass::SetItem,
+        ItemKind::AuxPart => InventoryClass::AuxPart,
     }
 }
 
@@ -2559,6 +2567,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::CutInInformation => 24,
         CatalogKind::CharacterMastery => 25,
         CatalogKind::PointShop => 26,
+        CatalogKind::AuxPart => 27,
     }
 }
 
@@ -2659,6 +2668,7 @@ mod tests {
             (Skin, Some("Skin.iff")),
             (HairStyle, Some("HairStyle.iff")),
             (SetItem, Some("SetItem.iff")),
+            (AuxPart, Some("AuxPart.iff")),
             // An owned character is a `characters` row, not inventory (SHOP-001), and a course
             // is not an item at all. Authoring either would produce rows nothing can sell.
             (Character, None),

@@ -730,6 +730,8 @@ pub enum InventoryClass {
     HairStyle,
     /// Bundled clothing set row.
     SetItem,
+    /// Ring or other aux part row.
+    AuxPart,
 }
 
 /// Current durability for an inventory row.
@@ -792,6 +794,8 @@ pub enum ItemKind {
     HairStyle,
     /// Bundled clothing set.
     SetItem,
+    /// Ring or other aux part, worn in a character's five aux slots (`AuxPart.iff`).
+    AuxPart,
 }
 
 /// Closed shop sale policy.
@@ -4850,6 +4854,9 @@ pub enum RetailEquipmentChange {
         inventory_ids: [u32; 24],
         /// Hair colour stored on the character row.
         hair_color: u8,
+        /// Ring catalog ids in the five aux slots, zero means empty. Each must be an owned
+        /// `AuxPart.iff` item; the block carries no owned-row id for them.
+        aux_type_ids: [u32; 5],
     },
 }
 
@@ -4872,6 +4879,9 @@ pub struct RetailEquipmentState {
     pub decoration_slots: [u32; 6],
     /// Worn character part catalog ids and owned row ids.
     pub character_parts: Option<(CharacterId, [u32; 24], [u32; 24])>,
+    /// Ring catalog ids in the selected character's five aux slots, zero for empty. Only rings
+    /// the account still owns are reported.
+    pub character_aux_parts: [u32; 5],
 }
 
 /// Opaque furniture row persisted for a player's My Room.
@@ -6402,6 +6412,16 @@ pub trait PlayerRepository: Send + Sync {
         _character_id: CharacterId,
     ) -> RepositoryFuture<'_, Result<CharacterPartSlots, RepositoryError>> {
         Box::pin(async { Ok(([0; 24], [0; 24])) })
+    }
+
+    /// Loads the ring catalog ids in one owned character's five aux slots, zero for empty and
+    /// for a ring the account no longer owns. Legacy/test repositories report none.
+    fn load_character_aux_parts(
+        &self,
+        _account_id: AccountId,
+        _character_id: CharacterId,
+    ) -> RepositoryFuture<'_, Result<[u32; 5], RepositoryError>> {
+        Box::pin(async { Ok([0; 5]) })
     }
 
     /// Validates ownership and atomically persists or replays one retail equipment update against

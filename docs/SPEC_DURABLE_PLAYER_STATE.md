@@ -53,7 +53,7 @@ Wire surface versus durable surface, as of 2026-08-09.
 | Character stats | `RetailCharacter.stats` (power, control, accuracy, spin, curve) | 5 | `characters.stat_*` (migration 0034) — projected at every character block; changed by `0x0188`/`0x0189` (issue #17) | ⬜ |
 | Caddie | `RetailEquipment.caddie_uid`, `RetailCaddie` block, roster `0x0071` | 1 | — | ⬜ |
 | Character parts | `RetailCharacter.part_iff_ids` + `.part_uids` | 24 | `character_part_slots` (migration 0011) | 🟡 wire decoded, table exists, storage not wired |
-| Aux parts | character block, `CHARACTER_AUX_PARTS` | 5 | — | ⬜ |
+| Aux parts | character block, `CHARACTER_AUX_PARTS` | 5 | `character_aux_part_slots` (migration 0065), type ids only — decoded from `0x0020`, projected in every character block (issue #25) | ✅ |
 | Cut-in | character block, and `RetailEquipmentUpdated::Decoration` slot 5 | 1 | — | ⬜ |
 | Cards | character block, `CHARACTER_CARDS`, container `0x0138` | 12 | — | ⬜ |
 | Consumable slots | `RetailEquipment.item_iff_ids` | 10 | — | ⬜ |
@@ -231,7 +231,6 @@ Written up in `docs/evidence/`, and recorded in [`PROGRESS.md`](PROGRESS.md).
 
 | Item | Why |
 |---|---|
-| Rings `0x015d` | Two 852 sources agree the opcode exists; none documents the body. Needs client observation before it can be scoped. |
 | Achievements | Gap analysis trap 5.8 is unresolved. Until it is, the correct implementation is the well-formed empty pair already served for daily quests. |
 | Guilds, personal shop, club workshop, rentals, MyRoom furniture and UCC | Deferred on evidence, not effort — [`SPEC.md`](SPEC.md) §22.6 defers guilds explicitly, and the rest have conflicting or single-source documentation. |
 | Wide per-slot columns as used by the reference schemas | Rejected in favour of `DPS-010`. Recorded so the decision is not silently revisited. |
