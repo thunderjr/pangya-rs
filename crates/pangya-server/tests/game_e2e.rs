@@ -15247,3 +15247,191 @@ async fn game_retail_mastery_slots_unlock_from_the_catalog(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// Issue #20 over the encrypted wire: the legacy Tiki shop. It opens (`0x01E7`) and reports a
+/// zero balance (`0x01E8`); a purchase without points is refused (`0x01EA {1}`); a hat with a Tiki
+/// block is handed in for its three points (`0x0216` then `0x01E9 {0, 3}`); and those points buy
+/// one `PointShop.iff` lot of five consumables (`0x0216` then `0x01EA {0, 0}`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_legacy_tiki_shop_trades_both_ways(pool: PgPool) {
+    const HAT: u32 = 0x0800_0800;
+    const POTION: u32 = 0x1800_002c;
+    let base = std::env::temp_dir().join(format!("pangya-e2e-tiki-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let priced = |type_id: u32, size: usize| {
+        let mut row = record(type_id, size);
+        row[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        row[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        row
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    manifest += &stat_client_table(
+        &base,
+        "character.bin",
+        "character",
+        16,
+        &[record(0x0400_0000, 16)],
+    );
+    manifest += &stat_client_table(
+        &base,
+        "club_set.bin",
+        "club_set",
+        pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        &[record(
+            0x1000_0000,
+            pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        )],
+    );
+    manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
+    manifest += &stat_client_table(
+        &base,
+        "item.bin",
+        "consumable",
+        208,
+        &[priced(0x1a00_0001, 208), priced(POTION, 208)],
+    );
+    // A hat whose Tiki block gives three points a lot: kind 1, mileage 5, Tiki pang 200.
+    let mut hat = priced(HAT, pangya_data::CLIENT_PAK_PART_RECORD_BYTES);
+    let tiki = pangya_data::CLIENT_TIKI_OFFSET;
+    hat[tiki + 4..tiki + 8].copy_from_slice(&3_u32.to_le_bytes());
+    hat[tiki + 8..tiki + 10].copy_from_slice(&5_u16.to_le_bytes());
+    hat[tiki + 16..tiki + 20].copy_from_slice(&1_u32.to_le_bytes());
+    hat[tiki + 20..tiki + 24].copy_from_slice(&200_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "part.bin",
+        "character_part",
+        pangya_data::CLIENT_PAK_PART_RECORD_BYTES,
+        &[hat],
+    );
+    let mut offer = vec![0_u8; pangya_data::CLIENT_POINT_SHOP_RECORD_BYTES];
+    for (at, value) in [(0, 1_u32), (4, POTION), (8, 3), (12, 5)] {
+        offer[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "point_shop.bin",
+        "point_shop",
+        pangya_data::CLIENT_POINT_SHOP_RECORD_BYTES,
+        &[offer],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("tiki catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let golfer = create_account(&pool, "RTiki", 1, 0x1000_0000).await;
+    let account_id = golfer.account.id;
+    let hat_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'tiki.hat', 1, 'character_part') RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(HAT))
+    .fetch_one(&pool)
+    .await
+    .expect("hat");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog,
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("tiki service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) = retail_login_frames(&pool, address, account_id, "RTiki").await;
+    let words = |values: &[u32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    };
+    let mut buy = vec![1];
+    buy.extend_from_slice(&words(&[POTION, 1, 3]));
+
+    send_packet(&mut stream, key, 3, 0x0126, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01e7, words(&[0]))
+    );
+    send_packet(&mut stream, key, 4, 0x0127, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01e8, words(&[0, 0]))
+    );
+    send_packet(&mut stream, key, 5, 0x0129, &buy).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01ea, words(&[1]))
+    );
+
+    let mut hand_in = vec![1];
+    hand_in.extend_from_slice(&words(&[HAT, u32::try_from(hat_id).expect("id"), 1, 999]));
+    send_packet(&mut stream, key, 6, 0x0128, &hand_in).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, le_u32_at(&update, 4), le_u32_at(&update, 9)),
+        (0x0216, 1, HAT)
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01e9, words(&[0, 3]))
+    );
+
+    send_packet(&mut stream, key, 7, 0x0129, &buy).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (
+            opcode,
+            le_u32_at(&update, 9),
+            le_u32_at(&update, 21),
+            le_u32_at(&update, 25)
+        ),
+        (0x0216, POTION, 0, 5),
+        "five potions granted"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01ea, words(&[0, 0]))
+    );
+    drop(stream);
+    let (points, hats, potions): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT legacy_tiki_points FROM profiles WHERE account_id = $1), \
+                (SELECT count(*) FROM inventory_items WHERE account_id = $1 AND item_type_id = $2), \
+                (SELECT COALESCE(sum(quantity), 0)::BIGINT FROM inventory_items \
+                 WHERE account_id = $1 AND item_type_id = $3)",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(HAT))
+    .bind(i64::from(POTION))
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((points, hats, potions), (0, 0, 5));
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

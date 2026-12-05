@@ -45,6 +45,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("ClubSetWorkShopRankUpExp.iff", "club_workshop_rank_exp"),
     ("CutinInfomation.iff", "cut_in_information"),
     ("CharacterMastery.iff", "character_mastery"),
+    ("PointShop.iff", "point_shop"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -225,6 +226,28 @@ fn the_shipped_client_tables_load() {
         .find(|recipe| recipe.random_box != 0)
         .expect("a random recipe");
     assert!(!catalog.magic_box_draws(random.random_box).is_empty());
+    // The legacy Tiki shop: five of 0x1800002C for three points; a Cowboy Hat hands in one for
+    // one point; a priced shop item with no Tiki block is worth nothing.
+    assert_eq!(
+        catalog.point_shop_offer(0x1800_002c),
+        Some(pangya_data::PointShopOffer {
+            type_id: 0x1800_002c,
+            points: 3,
+            quantity: 5
+        })
+    );
+    assert_eq!(
+        catalog.tiki_exchange(pangya_domain::ItemTypeId::new(0x0800_0800)),
+        Some(pangya_data::TikiExchange {
+            items_per_lot: 1,
+            points_per_lot: 1
+        })
+    );
+    assert_eq!(
+        catalog.tiki_exchange(pangya_domain::ItemTypeId::new(0x1c00_001b)),
+        None,
+        "caddies carry no Tiki block"
+    );
     // Nuri's mastery: ten steps, the first needing two of item 0x1A0002A6, the second one more
     // a QuestStuff objective, the third level 11.
     let mastery = catalog.character_mastery(0x0400_0000);
