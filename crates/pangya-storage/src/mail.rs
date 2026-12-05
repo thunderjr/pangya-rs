@@ -389,7 +389,7 @@ impl PgRepository {
                 account_id,
                 definition,
                 attachment.quantity,
-                attachment_id,
+                &format!("mail.{attachment_id}"),
             )
             .await?;
             sqlx::query(
@@ -408,18 +408,17 @@ impl PgRepository {
     }
 }
 
-/// Files one claimed attachment exactly as a purchase would: a new row for a unique item, or a
-/// stack for a consumable.
-async fn grant_claimed_item(
+/// Files one granted item exactly as a purchase would: a new row for a unique item, or a stack
+/// for a consumable. `acquisition` is the unique row key a new row is filed under.
+pub(crate) async fn grant_claimed_item(
     transaction: &mut Transaction<'_, Postgres>,
     account_id: AccountId,
     definition: ItemDefinition,
     quantity: u32,
-    attachment_id: i64,
+    acquisition: &str,
 ) -> Result<MailClaimedItem, RepositoryError> {
     let class = claim_inventory_class(definition.kind)?;
     let type_id = i64::from(definition.type_id.get());
-    let acquisition = format!("mail.{attachment_id}");
     let quantity_i64 = i64::from(quantity);
     let (inventory_id, before, after) = match definition.stacking {
         ItemStacking::Unique => {
@@ -438,7 +437,7 @@ async fn grant_claimed_item(
             )
             .bind(account_id.get())
             .bind(type_id)
-            .bind(&acquisition)
+            .bind(acquisition)
             .bind(durability)
             .bind(class)
             .fetch_one(&mut **transaction)
@@ -487,7 +486,7 @@ async fn grant_claimed_item(
                 )
                 .bind(account_id.get())
                 .bind(type_id)
-                .bind(&acquisition)
+                .bind(acquisition)
                 .bind(quantity_i64)
                 .fetch_one(&mut **transaction)
                 .await

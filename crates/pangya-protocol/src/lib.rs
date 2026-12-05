@@ -28,6 +28,7 @@ mod us852_mail;
 mod us852_match;
 mod us852_match_relay;
 mod us852_match_statistics;
+mod us852_papel;
 mod us852_quest;
 mod us852_room;
 mod writer;
@@ -194,6 +195,10 @@ pub use us852_match_relay::{
     RetailShotPowerAnnounce, RetailShotPowerRequest,
 };
 pub use us852_match_statistics::RetailMatchStatisticsReport;
+pub use us852_papel::{
+    RetailBigPapelPlay, RetailBigPapelPlayed, RetailPapelBall, RetailPapelDraw, RetailPapelPlay,
+    RetailPapelPlayed, RetailPapelUnlimited,
+};
 pub use us852_quest::{
     MAX_RETAIL_QUEST_IDS, RetailAcceptedQuest, RetailQuestAccept, RetailQuestAccepted,
     RetailQuestAction, RetailQuestDismiss, RetailQuestIds, RetailQuestIdsResult,
