@@ -190,6 +190,9 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "achievement" => Ok(CatalogKind::Achievement),
         "caddie_magic_box" => Ok(CatalogKind::CaddieMagicBox),
         "caddie_magic_box_random" => Ok(CatalogKind::CaddieMagicBoxRandom),
+        "club_workshop_level_limit" => Ok(CatalogKind::ClubWorkshopLevelLimit),
+        "club_workshop_level_prob" => Ok(CatalogKind::ClubWorkshopLevelProb),
+        "club_workshop_rank_exp" => Ok(CatalogKind::ClubWorkshopRankExp),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -216,6 +219,9 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::Achievement => "achievement",
         CatalogKind::CaddieMagicBox => "caddie_magic_box",
         CatalogKind::CaddieMagicBoxRandom => "caddie_magic_box_random",
+        CatalogKind::ClubWorkshopLevelLimit => "club_workshop_level_limit",
+        CatalogKind::ClubWorkshopLevelProb => "club_workshop_level_prob",
+        CatalogKind::ClubWorkshopRankExp => "club_workshop_rank_exp",
     }
 }
 
@@ -257,6 +263,10 @@ mod tests {
             // Cadie's Magic Box recipes and draws (#19).
             "caddie_magic_box",
             "caddie_magic_box_random",
+            // Club workshop tables (#18).
+            "club_workshop_level_limit",
+            "club_workshop_level_prob",
+            "club_workshop_rank_exp",
         ] {
             let kind = parse_kind(name).expect("known kind");
             assert_eq!(kind_text(kind), name);

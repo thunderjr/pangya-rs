@@ -173,7 +173,11 @@ pub use us852_character::{
     RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
     RetailCharacterStatusUpdate, downgrade_status, upgrade_status,
 };
-pub use us852_club::{RetailClubStatRequest, RetailClubStatResult};
+pub use us852_club::{
+    RetailClubStatRequest, RetailClubStatResult, RetailClubWorkshopStatus,
+    RetailWorkshopLevelDrawn, RetailWorkshopLevelKept, RetailWorkshopLevelUndone,
+    RetailWorkshopLevelUp, workshop_refusal,
+};
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
