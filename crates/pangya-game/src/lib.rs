@@ -22,6 +22,8 @@ mod scratchy;
 mod statistics;
 pub mod stroke_state;
 mod tiki;
+pub mod tourney;
+mod tourney_play;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
 pub use boxes::{BoxDefinition, BoxPrize, BoxTableError, BoxTables};
@@ -154,11 +156,11 @@ use pangya_protocol::{
     RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused, RetailSelectChannel,
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
-    RetailShotCommitRelay, RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest,
-    RetailShotSync, RetailSlotAssignItem, RetailStanding, RetailSubServerConnect,
-    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd,
-    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
-    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
+    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailStanding,
+    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
+    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
+    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
     RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
     RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
     RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
@@ -907,6 +909,8 @@ struct ConnectionMatchContext {
     /// statistics (`0x0045`) but records nothing, as SuperSS's Practice saves no lifetime
     /// statistics (`Game Server/GAME/practice.cpp:408-466`).
     practice_report_due: bool,
+    /// This connection's card in a running tournament (issue #24).
+    tourney: Option<tourney_play::TourneyCard>,
 }
 
 /// A Grand Prix match in play: its event and the AI field drawn for it.
@@ -2210,6 +2214,21 @@ where
                                     )
                                     .await
                                     .map(|()| RoomEventEffect::Remain)
+                                }
+                                RoomEvent::Tourney(tourney::TourneyEvent::Started(setup)) => {
+                                    // Each tournament player begins its own durable card, so
+                                    // the begin is persisted here, under this connection's own
+                                    // deadlines, like the master's practice start.
+                                    let established =
+                                        identity.as_ref().ok_or(GameRuntimeError::Protocol)?;
+                                    self.begin_tourney_card(
+                                        established,
+                                        setup,
+                                        &mut match_context,
+                                        &shutdown,
+                                        idle_deadline,
+                                    )
+                                    .await
                                 }
                                 RoomEvent::StrokeSettlementRequested(commit) => {
                                     terminal_outbound.begin_persistence_delivery();
@@ -3568,7 +3587,9 @@ where
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode == RETAIL_C2S_ROOM_LEAVE
-                                && matches!(state, GameState::InStrokeLoading | GameState::InStrokeMatch)
+                                && (matches!(state, GameState::InStrokeLoading | GameState::InStrokeMatch)
+                                    || (match_context.tourney.is_some()
+                                        && matches!(state, GameState::InMatchLoading | GameState::InMatch)))
                             {
                                 // Leaving a match in progress is a quit, not a protocol error.
                                 // pangbox removes the player and answers with the room-leave
@@ -4589,9 +4610,11 @@ where
                             .await
                         {
                             Ok(LobbyRouteResult::Snapshot(snapshot)) => Ok(snapshot),
-                            Ok(LobbyRouteResult::ChatAccepted | LobbyRouteResult::SaleShop(_)) => {
-                                Err(RoomError::Closed)
-                            }
+                            Ok(
+                                LobbyRouteResult::ChatAccepted
+                                | LobbyRouteResult::SaleShop(_)
+                                | LobbyRouteResult::Tourney(_),
+                            ) => Err(RoomError::Closed),
                             Err(error) => Err(error),
                         };
                         match initial {
@@ -4725,7 +4748,11 @@ where
                         self.send_result(framed, RoomCommand::Chat, Ok(())).await?;
                         self.observer.chat(GameChatObservation::Accepted);
                     }
-                    Ok(LobbyRouteResult::Snapshot(_) | LobbyRouteResult::SaleShop(_)) => {
+                    Ok(
+                        LobbyRouteResult::Snapshot(_)
+                        | LobbyRouteResult::SaleShop(_)
+                        | LobbyRouteResult::Tourney(_),
+                    ) => {
                         return Err(GameRuntimeError::Protocol);
                     }
                     Err(error) => {
@@ -4762,7 +4789,11 @@ where
                             .await?;
                         self.observer.room(GameRoomObservation::StateSent);
                     }
-                    Ok(LobbyRouteResult::ChatAccepted | LobbyRouteResult::SaleShop(_)) => {
+                    Ok(
+                        LobbyRouteResult::ChatAccepted
+                        | LobbyRouteResult::SaleShop(_)
+                        | LobbyRouteResult::Tourney(_),
+                    ) => {
                         return Err(GameRuntimeError::Protocol);
                     }
                     Err(error) => {
@@ -5728,7 +5759,11 @@ where
                     .await?;
                 self.observer.room(observation);
             }
-            Ok(LobbyRouteResult::ChatAccepted | LobbyRouteResult::SaleShop(_)) => {
+            Ok(
+                LobbyRouteResult::ChatAccepted
+                | LobbyRouteResult::SaleShop(_)
+                | LobbyRouteResult::Tourney(_),
+            ) => {
                 return Err(GameRuntimeError::Protocol);
             }
             Err(error) => self.send_result(framed, command, Err(error)).await?,
@@ -6230,6 +6265,11 @@ where
                     self.send_sale_shop_notice(framed, notice).await?;
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::Tourney(event) => {
+                    return self
+                        .send_tourney_event(framed, connection_id, match_context, event.clone())
+                        .await;
+                }
                 RoomEvent::StrokeContinueOffer => {
                     self.send(framed, &RetailContinueAloneOffer).await?;
                     return Ok(RoomEventEffect::Remain);
@@ -6681,9 +6721,9 @@ where
         match event {
             // Retail-only notices; the synthetic stroke protocol has no frame for them, and the
             // in-game persistence request is consumed by the connection loop.
-            RoomEvent::MatchParticipantLeft { .. } | RoomEvent::StrokeInGameRequested(_) => {
-                Ok(RoomEventEffect::Remain)
-            }
+            RoomEvent::MatchParticipantLeft { .. }
+            | RoomEvent::StrokeInGameRequested(_)
+            | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
                 self.observer.room(GameRoomObservation::StateSent);
@@ -8172,6 +8212,24 @@ where
             }
             return Ok(state);
         }
+        if state == GameState::InRoom
+            && opcode == RETAIL_C2S_START_MATCH
+            && let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+                .lobby
+                .route(identity.connection_id, LobbyRoomCommand::GetState)
+                .await
+            && snapshot.summary().profile().mode == tourney::TOURNEY_MODE
+        {
+            // Tournament rooms play every card at once rather than taking turns.
+            return self
+                .start_retail_tourney(identity, snapshot.summary().profile())
+                .await;
+        }
+        if opcode == RetailShotEndLocation::OPCODE {
+            self.handle_retail_shot_end_location(identity.connection_id, match_context, payload)
+                .await?;
+            return Ok(state);
+        }
         if let Some(next) = self
             .handle_retail_stroke_command(
                 framed,
@@ -8378,18 +8436,19 @@ where
                 }
                 self.record_retail_stroke(identity.connection_id, strokes, false)
                     .await?;
-                self.send(
-                    framed,
-                    &RetailPracticeShotSync {
-                        connection_id: sync.connection_id,
-                        hole: match_context.solo_hole,
-                        x: sync.x,
-                        z: sync.z,
-                        shot_state: sync.shot_state,
-                        shot_time: sync.shot_time,
-                    },
-                )
-                .await?;
+                let announce = RetailPracticeShotSync {
+                    connection_id: sync.connection_id,
+                    hole: match_context.solo_hole,
+                    x: sync.x,
+                    z: sync.z,
+                    shot_state: sync.shot_state,
+                    shot_time: sync.shot_time,
+                };
+                self.send(framed, &announce).await?;
+                if match_context.tourney.is_some() {
+                    self.relay_tourney_shot_sync(identity.connection_id, announce)
+                        .await;
+                }
                 Ok(state)
             }
             // This U.S. 852 flow uses the versus-shaped hole intro, so the end-shot barrier must
@@ -8451,6 +8510,23 @@ where
                         idle_deadline,
                     )
                     .await?;
+                if let Some(card) = match_context.tourney.as_mut() {
+                    // A tournament card waits for the rest of the field: the results, balance
+                    // and achievements follow the room's ranking (`send_tourney_results`).
+                    card.settled = Some((
+                        committed.pang_balance(),
+                        PendingAchievements {
+                            account_id: identity.account_id,
+                            tally: std::mem::take(&mut match_context.tally),
+                            outcome: achievements::MatchOutcome {
+                                completed: true,
+                                pang: committed.pang_reward(),
+                                score: i64::from(committed.score()),
+                            },
+                        },
+                    ));
+                    return Ok(state);
+                }
                 self.send(
                     framed,
                     &RetailMatchFinish {
@@ -16144,6 +16220,7 @@ fn is_retail_match_opcode(opcode: u16) -> bool {
             | RETAIL_C2S_HOLE_FINISH
             | RETAIL_C2S_FIRST_SHOT_READY
             | RETAIL_C2S_LOAD_PROGRESS
+            | RetailShotEndLocation::OPCODE
     ) || is_retail_accepted_match_opcode(opcode)
 }
 

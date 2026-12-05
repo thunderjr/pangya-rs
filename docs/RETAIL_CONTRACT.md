@@ -296,7 +296,7 @@ one would hide a gap instead of surfacing it. This allowlist is what makes the s
 | `RetailRoomCensus::Add` / `Remove` / `Update` | `us852_room.rs:1110` | lobby broadcasts are dropped in retail mode (`lib.rs:3425`), so a room does not update live |
 | `RetailRoomSettingChange::Artifact` | `us852_room.rs:118` | parsed but refused without mutating the room: PacketDoc carries the id, while the checked references provide no authoritative gameplay/reward effect |
 | `HandoverRejection` (all eight codes) | `us852_bootstrap.rs:36` | a failed handover closes the connection instead of naming a client-visible reason |
-| `RetailRoomType::Chat` / `Tournament` / `Battle` | `us852_room.rs:41` | decoded from the create request, then discarded; every room runs the versus lifecycle |
+| `RetailRoomType::Chat` / `Battle` | `us852_room.rs:41` | decoded from the create request, then discarded; every such room runs the versus lifecycle. `Tournament` rooms run their own lifecycle (issue #24, [`protocol/US852_TOURNAMENT_MODE.md`](protocol/US852_TOURNAMENT_MODE.md) "Implementation status") |
 | `RetailRoomSettingChange::RepeatHole` / `FixedRepeatHole` | `us852_room.rs:112-117` | decoded for compatibility but deterministically refused without a disconnect; the checked references define no semantics for types 11/12, so the room remains unchanged |
 
 ### 2.7 Retail coverage in CI
