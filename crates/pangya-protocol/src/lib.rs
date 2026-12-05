@@ -224,8 +224,9 @@ pub use us852_match::{
 };
 pub use us852_match_relay::{
     RETAIL_MAX_CLUB_INDEX, RetailAimRotateRequest, RetailClubChangeAnnounce,
-    RetailClubChangeRequest, RetailItemUseAnnounce, RetailItemUseRequest, RetailPauseAnnounce,
-    RetailPauseRequest, RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailShotMeterInput,
+    RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
+    RetailItemUseAnnounce, RetailItemUseRequest, RetailPauseAnnounce, RetailPauseRequest,
+    RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailShotArrowSequence, RetailShotMeterInput,
     RetailShotPowerAnnounce, RetailShotPowerRequest,
 };
 pub use us852_match_statistics::RetailMatchStatisticsReport;
