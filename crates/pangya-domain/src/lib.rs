@@ -5447,6 +5447,30 @@ pub struct MailClaimedItem {
     pub quantity_after: u32,
 }
 
+/// One player's finished Grand Prix match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrandPrixFinish {
+    /// The player.
+    pub account_id: AccountId,
+    /// The match, which makes the finish idempotent.
+    pub match_id: MatchId,
+    /// The event's link type id.
+    pub event_link: u32,
+    /// Finishing position among the field, 1 for first.
+    pub position: u32,
+    /// Rewards to pay: definition and quantity.
+    pub rewards: Vec<(ItemDefinition, u32)>,
+}
+
+/// What recording a Grand Prix finish changed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GrandPrixFinishRecorded {
+    /// Whether the player's clear of the event improved.
+    pub clear_improved: bool,
+    /// The rewards paid, empty on a replay.
+    pub granted: Vec<MailClaimedItem>,
+}
+
 /// An active account a retail gift may be addressed to.
 ///
 /// Resolved from the login name the client types into the gift dialog, as K4T does
@@ -6230,6 +6254,17 @@ pub trait PlayerRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<(u32, u32)>, RepositoryError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Records one finished Grand Prix match for a player, at most once per match: pays the
+    /// `rewards` (a unique item the player already owns is skipped, as SuperSS adds only what
+    /// stacks or is new, `grand_prix.cpp:1777-1795`) and keeps the better of `position` and
+    /// any earlier clear of `event_link`. A replayed finish pays nothing.
+    fn record_grand_prix_finish(
+        &self,
+        _finish: GrandPrixFinish,
+    ) -> RepositoryFuture<'_, Result<GrandPrixFinishRecorded, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(GrandPrixFinishRecorded::default())))
     }
 
     /// Records a Grand Prix finish, keeping the better of it and any earlier clear. Returns

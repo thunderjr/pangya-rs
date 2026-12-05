@@ -7767,6 +7767,79 @@ async fn grand_prix_clears_keep_the_best_finish(pool: PgPool) {
     );
 }
 
+/// Issue #16: a Grand Prix finish pays its rewards once per match. A stackable reward adds to
+/// the stack, a unique one the player already owns is skipped, and replaying the same match pays
+/// nothing and leaves the clear alone.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_grand_prix_finish_pays_once_per_match(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("GpFinish", Some("GpFinish")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let definition = |type_id: u32, kind: ItemKind, stacking: ItemStacking| ItemDefinition {
+        type_id: ItemTypeId::new(type_id),
+        kind,
+        sale: ItemSale::NotSold,
+        stacking,
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    };
+    let ticket = definition(
+        0x1a00_0264,
+        ItemKind::Consumable,
+        ItemStacking::Stackable { max_stack: 9999 },
+    );
+    let ball = definition(0x1400_00a2, ItemKind::Ball, ItemStacking::Unique);
+    let finish = |match_id: MatchId, position: u32| pangya_domain::GrandPrixFinish {
+        account_id,
+        match_id,
+        event_link: 0x100,
+        position,
+        rewards: vec![(ticket, 3), (ball, 1)],
+    };
+    let first = MatchId::new(uuid::Uuid::new_v4());
+    let paid = repository
+        .record_grand_prix_finish(finish(first, 4))
+        .await
+        .expect("first finish");
+    assert!(paid.clear_improved);
+    assert_eq!(
+        paid.granted
+            .iter()
+            .map(|item| (item.item_type_id.get(), item.quantity_after))
+            .collect::<Vec<_>>(),
+        [(0x1a00_0264, 3), (0x1400_00a2, 1)]
+    );
+    let replay = repository
+        .record_grand_prix_finish(finish(first, 1))
+        .await
+        .expect("replay");
+    assert_eq!(replay, pangya_domain::GrandPrixFinishRecorded::default());
+    let second = repository
+        .record_grand_prix_finish(finish(MatchId::new(uuid::Uuid::new_v4()), 2))
+        .await
+        .expect("second finish");
+    assert!(second.clear_improved);
+    assert_eq!(
+        second
+            .granted
+            .iter()
+            .map(|item| (item.item_type_id.get(), item.quantity_after))
+            .collect::<Vec<_>>(),
+        [(0x1a00_0264, 6)],
+        "the owned ball is not given twice"
+    );
+    assert_eq!(
+        repository
+            .load_grand_prix_clears(account_id)
+            .await
+            .expect("clears"),
+        vec![(0x100, 2)]
+    );
+}
+
 /// Shop platform: a Cookie row is paid from the Cookie balance. The purchase debits `points`,
 /// leaves Pang alone, writes a `cookie_ledger` row instead of a Pang one, replays exactly, and is
 /// refused when the Cookies run short; a Cookie bundle does the same.
