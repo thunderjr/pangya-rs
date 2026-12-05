@@ -14871,7 +14871,10 @@ async fn game_retail_cut_ins_play_what_is_owned_or_worn(pool: PgPool) {
         "club_set.bin",
         "club_set",
         pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
-        &[record(0x1000_0000, pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES)],
+        &[record(
+            0x1000_0000,
+            pangya_data::CLIENT_PAK_CLUB_SET_RECORD_BYTES,
+        )],
     );
     manifest += &stat_client_table(&base, "ball.bin", "ball", 16, &[record(0x1400_0000, 16)]);
     let mut consumable = record(0x1a00_0001, 208);
