@@ -730,6 +730,10 @@ pub const RETAIL_ACCEPTED_SESSION_OPCODES: &[u16] = &[
     0x00fb, // web-key authentication; no safe response layout
     0x00fe, // documented by US852_SOCIAL as client-safe no-reply refusal
     0x0047, // rank-server address request; rank service is intentionally absent
+    // Club Workshop Event: `luismk--Pangya-Server-Community` names these client opcodes
+    // (`Server/GameServer/PangyaEnums/PacketGame.cs:816-818`) and registers no handler; no
+    // reference defines a body or reply. Accepted so a client that sends one stays connected.
+    0x0173, 0x0174, 0x0175,
 ];
 
 /// U.S. 852 GameService request for the MessageService endpoint, client opcode `0x008b`.
