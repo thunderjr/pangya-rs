@@ -814,6 +814,17 @@ struct ConnectionMatchContext {
     settled: Option<SettledStatistics>,
     /// This player's holes and strokes in the current match, for the achievement hooks.
     tally: achievements::MatchTally,
+    /// A settled match whose achievement counters wait for the same `0x0006` as
+    /// [`Self::settled`], so the client-reported counters join the server's in one batch.
+    pending_achievements: Option<PendingAchievements>,
+}
+
+/// A settled match's achievement inputs, held until the client's `0x0006`.
+#[derive(Clone, Copy, Debug)]
+struct PendingAchievements {
+    account_id: AccountId,
+    tally: achievements::MatchTally,
+    outcome: achievements::MatchOutcome,
 }
 
 /// What a connection keeps of its own settled stroke match for the statistics record.
@@ -2103,6 +2114,7 @@ where
                             state = GameState::InRoom;
                             match_context = ConnectionMatchContext {
                                 settled: match_context.settled.take(),
+                                pending_achievements: match_context.pending_achievements.take(),
                                 ..ConnectionMatchContext::default()
                             };
                         }
@@ -5580,6 +5592,9 @@ where
                     return Ok(RoomEventEffect::Remain);
                 }
                 RoomEvent::SoloStarted(plan) => {
+                    // The previous match's report never came; settle it before this one.
+                    self.settle_pending_achievements(framed, match_context)
+                        .await?;
                     let begin = plan.begin();
                     // A solo hole has no turn arbitration, so the client's own timers are the
                     // only ones, and it is told the same defaults it shows for practice.
@@ -5673,6 +5688,9 @@ where
                 // handler sends, so the synthetic result/balance pair is redundant.
                 RoomEvent::SoloCommitted(_) => return Ok(RoomEventEffect::EnterRoom),
                 RoomEvent::StrokeStarted(plan) => {
+                    // The previous match's report never came; settle it before this one.
+                    self.settle_pending_achievements(framed, match_context)
+                        .await?;
                     let begin = plan.begin();
                     // The timers the client counts down with are the ones the room actor will
                     // actually enforce, so a shot that runs out on screen is the shot the
@@ -5943,12 +5961,14 @@ where
                             .find(|player| player.participant().account_id() == account_id)
                             .map(|player| (account_id, *player))
                     });
+                    // A match whose report never came is settled before this one replaces it.
+                    self.settle_pending_achievements(framed, match_context)
+                        .await?;
                     if let Some((account_id, player)) = own {
-                        self.settle_match_achievements(
-                            framed,
+                        let pending = PendingAchievements {
                             account_id,
-                            &tally,
-                            achievements::MatchOutcome {
+                            tally,
+                            outcome: achievements::MatchOutcome {
                                 completed: matches!(
                                     player.completion(),
                                     DomainStrokeCompletion::Holed
@@ -5957,8 +5977,19 @@ where
                                 pang: player.pang_reward(),
                                 score: player.score().map_or(0, i64::from),
                             },
-                        )
-                        .await?;
+                        };
+                        if match_context.settled.is_some() {
+                            match_context.pending_achievements = Some(pending);
+                        } else {
+                            self.settle_match_achievements(
+                                framed,
+                                pending.account_id,
+                                &pending.tally,
+                                pending.outcome,
+                                None,
+                            )
+                            .await?;
+                        }
                     }
                     return Ok(RoomEventEffect::EnterRoom);
                 }
@@ -6705,7 +6736,7 @@ where
         identity: &RoomIdentity,
         settled: SettledStatistics,
         payload: &[u8],
-    ) -> Result<(), GameRuntimeError> {
+    ) -> Result<pangya_domain::MatchStatisticsDelta, GameRuntimeError> {
         let report = decode_packet_payload::<RetailMatchStatisticsReport>(
             payload,
             &CompatibilityProfile::US_852,
@@ -6722,7 +6753,7 @@ where
             Ok(recorded) => recorded,
             Err(error) => {
                 tracing::warn!(?error, "match statistics not recorded");
-                return Ok(());
+                return Ok(delta);
             }
         };
         let snapshot = self
@@ -6739,6 +6770,26 @@ where
                     snapshot.profile.pang,
                 ),
             },
+        )
+        .await?;
+        Ok(delta)
+    }
+
+    /// Settles a match whose `0x0006` never came with the server's counters alone.
+    async fn settle_pending_achievements(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(pending) = match_context.pending_achievements.take() else {
+            return Ok(());
+        };
+        self.settle_match_achievements(
+            framed,
+            pending.account_id,
+            &pending.tally,
+            pending.outcome,
+            None,
         )
         .await
     }
@@ -7179,8 +7230,19 @@ where
         if opcode == RetailMatchStatisticsReport::OPCODE
             && let Some(settled) = match_context.settled.take()
         {
-            self.settle_retail_statistics(framed, identity, settled, payload)
+            let statistics = self
+                .settle_retail_statistics(framed, identity, settled, payload)
                 .await?;
+            if let Some(pending) = match_context.pending_achievements.take() {
+                self.settle_match_achievements(
+                    framed,
+                    pending.account_id,
+                    &pending.tally,
+                    pending.outcome,
+                    Some(&statistics),
+                )
+                .await?;
+            }
             return Ok(state);
         }
         if let Some(next) = self
@@ -7462,6 +7524,7 @@ where
                         pang: committed.pang_reward(),
                         score: i64::from(committed.score()),
                     },
+                    None,
                 )
                 .await?;
                 Ok(GameState::InRoom)

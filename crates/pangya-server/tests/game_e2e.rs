@@ -11667,6 +11667,32 @@ fn caddie_catalog() -> Catalog {
         pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES,
         &[recipe],
     );
+    // One achievement whose single objective is one Magic Box exchange (counter 0x6C400082),
+    // at the PAK's real QuestStuff and Achievement widths.
+    let mut objective = record(
+        0x7480_0001,
+        pangya_data::CLIENT_PAK_QUEST_STUFF_RECORD_BYTES,
+    );
+    let at = pangya_data::CLIENT_PAK_QUEST_STUFF_ENTRIES_OFFSET;
+    objective[at..at + 4].copy_from_slice(&0x6c40_0082_u32.to_le_bytes());
+    objective[at + 20..at + 24].copy_from_slice(&1_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "quest_stuff.bin",
+        "quest_stuff",
+        pangya_data::CLIENT_PAK_QUEST_STUFF_RECORD_BYTES,
+        &[objective],
+    );
+    let mut achievement = record(0x4c00_0001, pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES);
+    let at = pangya_data::CLIENT_ACHIEVEMENT_OBJECTIVES_OFFSET;
+    achievement[at..at + 4].copy_from_slice(&0x7480_0001_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "achievement.bin",
+        "achievement",
+        pangya_data::CLIENT_ACHIEVEMENT_RECORD_BYTES,
+        &[achievement],
+    );
     let mut pippin = record(0x1c00_0010, pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES);
     let at = pangya_data::CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET;
     pippin[at..at + 4].copy_from_slice(&30_000_u32.to_le_bytes());
@@ -11877,6 +11903,35 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
         ),
         (0x1a00_0002, 1, 1)
     );
+    // The exchange counts toward the Magic Box achievement, which clears: its counter, the
+    // cleared objective, then the achievement now concluded (status 4).
+    let (opcode, counters) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(
+        (
+            le_u32_at(&counters, 4),
+            le_u32_at(&counters, 9),
+            le_u32_at(&counters, 25)
+        ),
+        (1, 0x6c40_0082, 1)
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (
+            0x022e,
+            [1_u32, 0x4c00_0001, 0x7480_0001]
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        )
+    );
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0220);
+    assert_eq!(
+        (le_u32_at(&update, 4), le_u32_at(&update, 9)),
+        (1, 0x4c00_0001)
+    );
+    assert_eq!(le_u32_at(&update, 17), 4, "concluded");
     // One left: the next exchange is short and changes nothing.
     send_packet(&mut stream, key, 11, 0x0158, &magic(0)).await;
     assert_eq!(receive_packet(&mut stream, key).await, (0x022f, failed));

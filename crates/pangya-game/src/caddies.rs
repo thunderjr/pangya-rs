@@ -281,6 +281,13 @@ where
                 quantity_after: granted.after,
             },
         )
+        .await?;
+        // One exchange counts once, however many times the recipe ran (`channel.cpp:7228-7231`).
+        self.advance_achievements(
+            framed,
+            account_id,
+            BTreeMap::from([(achievements::counter::MAGIC_BOX_EXCHANGE, 1)]),
+        )
         .await
     }
 }
