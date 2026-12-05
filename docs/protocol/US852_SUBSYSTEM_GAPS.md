@@ -541,19 +541,22 @@ never sends `0x00d7`**. If a keep-alive challenge is ever added, the accept must
 become a real handler. If the PacketDoc reading is wrong and it is genuinely a
 tutorial message, the silent accept is hiding a subsystem.
 
-### 5.4 Rank-up request is refusal-only
+### 5.4 Club workshop rank-up — resolved (issue #18)
 
-`0x0167` is the one club-workshop rank opcode shared by the conflicting 852
-numbering tables, but the surrounding operation meanings disagree (see below).
-It is therefore admitted as an explicit no-mutation refusal: no rank, inventory,
-or Pang state changes and no unknown-opcode strike.
+`0x0167` is handled: a rank-up spends the set's mastery on its next rank
+(`crates/pangya-game/src/club_sets.rs`). It is no longer an explicit refusal.
 
-### 5.5 Club workshop opcode numbering disagrees between the two 852 sources
+### 5.5 Club workshop opcode numbering — resolved (issue #18)
 
-`alter-pangya:93-95` uses `0x0167`/`0x0168`/`0x0169` for rank-up / decline /
-accept. `Py_Source_US:672-675` uses `0x0164` upgrade, `0x0165` accept, `0x0166`
-cancel, `0x0167` rank-up. Both claim 852. At most one is right;
-**neither should be implemented without client confirmation.**
+The two tables never actually conflicted. SuperSS-Dev registers working handlers for the
+whole range (`Game Server/game_server.cpp:459-464`; `PACKET/packet_func_sv.h:215-220`):
+
+- `0x0164` level-up, `0x0165` accept, `0x0166` cancel, which agrees with `Py_Source_US:672-674`
+- `0x0167` rank-up, which all three sources agree on
+- `0x0168` transform confirm and `0x0169` transform cancel
+
+`alter-pangya:94-95` names `0x0168` decline and `0x0169` accept, but both handlers are empty,
+so SuperSS-Dev's working code decides.
 
 ### 5.4 PacketDoc constants that are explicitly Thai
 

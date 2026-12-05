@@ -729,8 +729,11 @@ pub const RETAIL_ACCEPTED_SESSION_OPCODES: &[u16] = &[
     0x00eb, // lounge enter request
     0x00fb, // web-key authentication; no safe response layout
     0x00fe, // documented by US852_SOCIAL as client-safe no-reply refusal
-    0x0167, // rank-up conflict; explicit safe refusal
     0x0047, // rank-server address request; rank service is intentionally absent
+    // Club Workshop Event: `luismk--Pangya-Server-Community` names these client opcodes
+    // (`Server/GameServer/PangyaEnums/PacketGame.cs:816-818`) and registers no handler; no
+    // reference defines a body or reply. Accepted so a client that sends one stays connected.
+    0x0173, 0x0174, 0x0175,
 ];
 
 /// U.S. 852 GameService request for the MessageService endpoint, client opcode `0x008b`.
@@ -807,7 +810,6 @@ pub const RETAIL_EXPLICIT_SOCIAL_REFUSALS: &[u16] = &[
     0x00c1, // conflicting web-cookie/my-room request
     0x00fb, // web-key authentication; no safe response layout
     0x00fe, // unclassified / documented safe refusal
-    0x0167, // club rank-up numbering conflicts; safe refusal until US852 capture
     0x0047, // rank service is out of scope; refuse without inventing an address
 ];
 

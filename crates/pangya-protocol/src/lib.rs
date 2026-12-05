@@ -175,9 +175,12 @@ pub use us852_character::{
     RetailCharacterStatusUpdate, downgrade_status, upgrade_status,
 };
 pub use us852_club::{
-    RetailClubStatRequest, RetailClubStatResult, RetailClubWorkshopStatus,
-    RetailWorkshopLevelDrawn, RetailWorkshopLevelKept, RetailWorkshopLevelUndone,
-    RetailWorkshopLevelUp, workshop_refusal,
+    RetailClubItemEntry, RetailClubItemsUpdate, RetailClubSetResetResult, RetailClubStatRequest,
+    RetailClubStatResult, RetailClubWorkshopStatus, RetailMasteryTransferResult,
+    RetailRecoveryResult, RetailWorkshopItemUse, RetailWorkshopLevelDrawn, RetailWorkshopLevelKept,
+    RetailWorkshopLevelUndone, RetailWorkshopLevelUp, RetailWorkshopRankUp, RetailWorkshopRanked,
+    RetailWorkshopTransfer, RetailWorkshopTransformDeclined, RetailWorkshopTransformOffer,
+    RetailWorkshopTransformed, rank_refusal, tool_refusal, workshop_refusal,
 };
 pub use us852_effects::{
     RETAIL_CUT_IN_ACTIVATE, RETAIL_JP_RING_ACTIVATIONS, RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE,

@@ -7196,3 +7196,313 @@ async fn club_workshop_level_ups_spend_once_and_settle_one_way(pool: PgPool) {
         ([0, 0, 0, 1, 0], 1)
     );
 }
+
+/// Issue #18: mastery is granted once per match; a rank-up spends it and its cards exactly once
+/// and refuses short mastery; a transform offer is answered one way only, and accepting it
+/// replaces the ranked set, equipped slot included.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn club_rank_ups_spend_mastery_once_and_transform_one_way(pool: PgPool) {
+    use pangya_domain::{
+        CharacterStat, ClubMasteryGrant, ClubSetTransformAnswer, ClubSetTransformOutcome,
+        ClubSetWorkshop, ClubWorkshopRankUp, ClubWorkshopRankUpOutcome,
+    };
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("RankSmith", Some("RankSmith")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let insert = |type_id: i64, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account_id.get())
+            .bind(type_id)
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let club = insert(0x1000_0001, "rank.club", 1, "club_set").await;
+    let card = insert(0x7c80_0001, "rank.card", 1, "card").await;
+    sqlx::query("UPDATE equipment_sets SET club_item_id = $2 WHERE account_id = $1")
+        .bind(account_id.get())
+        .bind(club)
+        .execute(&pool)
+        .await
+        .expect("equip");
+    let club_id = InventoryItemId::new(club).expect("id");
+    let grant = ClubMasteryGrant {
+        account_id,
+        match_id: MatchId::new(Uuid::new_v4()),
+        club_id,
+        points: 1_500,
+    };
+    let workshop = repository
+        .grant_club_mastery(grant)
+        .await
+        .expect("grant")
+        .expect("granted");
+    assert_eq!(workshop.mastery, 1_500);
+    assert_eq!(
+        repository.grant_club_mastery(grant).await.expect("again"),
+        None,
+        "one grant per match"
+    );
+
+    let rank_up = |cards, expected: ClubSetWorkshop, transform| ClubWorkshopRankUp {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        club_id,
+        cards,
+        stat: CharacterStat::Power,
+        bonus_stat: None,
+        rank: 1,
+        level: 0,
+        mastery_cost: 1_200,
+        expected,
+        transform_type_id: transform,
+    };
+    let first = rank_up(Some((0x7c80_0001, 1)), workshop, Some(0x1000_005d));
+    let ranked = repository.rank_up_club_workshop(first).await.expect("rank");
+    let ClubWorkshopRankUpOutcome::Ranked { consumed, workshop } = ranked else {
+        panic!("refused: {ranked:?}");
+    };
+    assert_eq!(
+        consumed.map(|spent| (spent.inventory_id.get(), spent.after)),
+        Some((card, 0))
+    );
+    assert_eq!(
+        (workshop.stats, workshop.mastery, workshop.rank),
+        ([1, 0, 0, 0, 0], 300, 1)
+    );
+    assert_eq!(
+        repository
+            .rank_up_club_workshop(first)
+            .await
+            .expect("replay"),
+        ranked
+    );
+    assert_eq!(
+        repository
+            .rank_up_club_workshop(rank_up(None, workshop, None))
+            .await
+            .expect("short"),
+        ClubWorkshopRankUpOutcome::Refused,
+        "300 mastery cannot pay 1,200"
+    );
+
+    let answer = |accept| ClubSetTransformAnswer {
+        account_id,
+        rank_up: first.operation_id,
+        accept,
+    };
+    let transformed = repository
+        .answer_club_transform(answer(true))
+        .await
+        .expect("accept");
+    let ClubSetTransformOutcome::Transformed {
+        removed,
+        club_id: new,
+        type_id,
+        first: true,
+        ..
+    } = transformed
+    else {
+        panic!("not transformed: {transformed:?}");
+    };
+    assert_eq!((removed, type_id), (club_id, 0x1000_005d));
+    assert_eq!(
+        repository
+            .answer_club_transform(answer(false))
+            .await
+            .expect("decline"),
+        ClubSetTransformOutcome::Refused,
+        "answered the other way already"
+    );
+    assert!(matches!(
+        repository
+            .answer_club_transform(answer(true))
+            .await
+            .expect("repeat"),
+        ClubSetTransformOutcome::Transformed { first: false, .. }
+    ));
+    let (equipped, old_rows): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT (SELECT club_item_id FROM equipment_sets WHERE account_id = $1), \
+                (SELECT count(*) FROM inventory_items WHERE id = $2)",
+    )
+    .bind(account_id.get())
+    .bind(club)
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((equipped, old_rows), (Some(new.get()), 0));
+}
+
+/// Issue #18: the workshop tools. A recovery clears spent recovery points; chips move up to 300
+/// mastery each to another set; a hard reset clears a set and refunds what it was told to; each
+/// spends its item once, a replay returns the stored use, and a stale state refuses.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn club_workshop_tools_spend_once_and_apply(pool: PgPool) {
+    use pangya_domain::{
+        ClubSetProgress, ClubSetWorkshop, ClubWorkshopTool, ClubWorkshopToolOutcome,
+        ClubWorkshopToolUse,
+    };
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("ToolSmith", Some("ToolSmith")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let insert = |type_id: i64, key: &'static str, quantity: i64, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            )
+            .bind(account_id.get())
+            .bind(type_id)
+            .bind(key)
+            .bind(quantity)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row")
+        }
+    };
+    let from = insert(0x1000_0001, "tool.from", 1, "club_set").await;
+    let to = insert(0x1000_0002, "tool.to", 1, "club_set").await;
+    insert(0x1a00_0210, "tool.spray", 1, "consumable").await;
+    insert(0x1a00_0211, "tool.chips", 3, "consumable").await;
+    insert(0x1a00_024b, "tool.powder", 1, "consumable").await;
+    sqlx::query(
+        "INSERT INTO club_set_progress \
+         (inventory_item_id, account_id, stats, workshop_stats, workshop_mastery, \
+          workshop_recovery, workshop_rank) \
+         VALUES ($1, $2, '{2,0,0,0,0}', '{1,1,0,0,0}', 450, 2, 1)",
+    )
+    .bind(from)
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("progress");
+    let progress = |stats: [u8; 5], points: [i16; 5], mastery: i32, recovery: i32, rank: i32| {
+        ClubSetProgress {
+            inventory_id: from,
+            stats,
+            workshop: ClubSetWorkshop {
+                flag: 0,
+                stats: points,
+                mastery,
+                recovery,
+                level: 0,
+                rank,
+            },
+        }
+    };
+    let start = progress([2, 0, 0, 0, 0], [1, 1, 0, 0, 0], 450, 2, 1);
+    let club_id = InventoryItemId::new(from).expect("id");
+    let tool = |item_type_id: u32, tool, expected| ClubWorkshopToolUse {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        club_id,
+        item_type_id,
+        tool,
+        expected,
+    };
+
+    let recover = tool(0x1a00_0210, ClubWorkshopTool::Recover, start);
+    let used = repository
+        .use_club_workshop_tool(recover)
+        .await
+        .expect("recover");
+    let ClubWorkshopToolOutcome::Used { consumed, club, .. } = used else {
+        panic!("recovery refused: {used:?}");
+    };
+    assert_eq!((consumed.after, club.workshop.recovery), (0, 0));
+    assert_eq!(
+        repository
+            .use_club_workshop_tool(recover)
+            .await
+            .expect("replay"),
+        used
+    );
+    let recovered = progress([2, 0, 0, 0, 0], [1, 1, 0, 0, 0], 450, 0, 1);
+
+    // Three chips could move 900, but the set only has 450.
+    let transfer = tool(
+        0x1a00_0211,
+        ClubWorkshopTool::TransferMastery {
+            to: InventoryItemId::new(to).expect("id"),
+            chips: 3,
+        },
+        recovered,
+    );
+    assert_eq!(
+        repository
+            .use_club_workshop_tool(tool(0x1a00_0211, transfer.tool, start))
+            .await
+            .expect("stale"),
+        ClubWorkshopToolOutcome::Refused,
+        "priced against a state the set no longer has"
+    );
+    let ClubWorkshopToolOutcome::Used { club, receiver, .. } = repository
+        .use_club_workshop_tool(transfer)
+        .await
+        .expect("transfer")
+    else {
+        panic!("transfer refused");
+    };
+    assert_eq!(
+        (
+            club.workshop.mastery,
+            receiver.map(|set| set.workshop.mastery)
+        ),
+        (0, Some(450))
+    );
+
+    let reset = tool(
+        0x1a00_024b,
+        ClubWorkshopTool::Reset {
+            mastery_refund: 600,
+            pang_refund: 1_000,
+        },
+        progress([2, 0, 0, 0, 0], [1, 1, 0, 0, 0], 0, 0, 1),
+    );
+    let pang: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("pang");
+    let ClubWorkshopToolOutcome::Used {
+        club, pang_balance, ..
+    } = repository
+        .use_club_workshop_tool(reset)
+        .await
+        .expect("reset")
+    else {
+        panic!("reset refused");
+    };
+    assert_eq!(
+        (
+            club.stats,
+            club.workshop.stats,
+            club.workshop.rank,
+            club.workshop.mastery
+        ),
+        ([0; 5], [0; 5], 0, 600)
+    );
+    assert_eq!(
+        pang_balance,
+        Some(u64::try_from(pang).expect("pang") + 1_000)
+    );
+}
