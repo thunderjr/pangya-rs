@@ -147,6 +147,18 @@ fn the_shipped_client_tables_load() {
         1532
     );
     assert!(!catalog.daily_quests().is_empty());
+    // ClubSet.iff at the PAK's 236-byte width: Air Knight's stats, ceilings and workshop.
+    let air_knight = catalog
+        .club_set(pangya_domain::ItemTypeId::new(0x1000_0000))
+        .expect("Air Knight");
+    assert_eq!(air_knight.base, [6, 6, 4, 3, 3]);
+    assert_eq!(air_knight.slots, [8, 9, 8, 3, 3]);
+    assert_eq!(air_knight.workshop_type, -1);
+    assert_eq!(air_knight.mastery_rate, 1.5);
+    let second = catalog
+        .club_set(pangya_domain::ItemTypeId::new(0x1000_0001))
+        .expect("Air Knight 2");
+    assert_eq!(second.workshop_type, 0);
     // The owner's first session bought Max and the Winter Coat Set: both must be sold, and
     // every content of the set must be a catalog item.
     let max = catalog

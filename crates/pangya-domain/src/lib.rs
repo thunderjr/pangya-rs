@@ -5266,6 +5266,69 @@ pub enum ShopBundleOutcome {
     Refused(ShopBundleRefusal),
 }
 
+/// A club set's workshop state (SuperSS-Dev `WarehouseItem::ClubsetWorkshop`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClubSetWorkshop {
+    /// Workshop flag.
+    pub flag: i16,
+    /// Stat points the workshop added.
+    pub stats: [i16; CHARACTER_STAT_COUNT],
+    /// Mastery points.
+    pub mastery: i32,
+    /// Recovery points.
+    pub recovery: i32,
+    /// Workshop level.
+    pub level: i32,
+    /// Workshop rank.
+    pub rank: i32,
+}
+
+/// One owned club set's progression.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClubSetProgress {
+    /// Inventory row.
+    pub inventory_id: i64,
+    /// Stat upgrades bought, in wire stat order.
+    pub stats: [u8; CHARACTER_STAT_COUNT],
+    /// Workshop state.
+    pub workshop: ClubSetWorkshop,
+}
+
+/// One club set stat upgrade or downgrade (client `0x004B`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClubStatChange {
+    /// Owner.
+    pub account_id: AccountId,
+    /// Exactly-once key.
+    pub operation_id: EconomyOperationId,
+    /// The club set's inventory row.
+    pub inventory_id: InventoryItemId,
+    /// Stat.
+    pub stat: CharacterStat,
+    /// Up (`true`) or down.
+    pub upgrade: bool,
+    /// The level the change was priced against; anything else is refused.
+    pub expected_level: u8,
+    /// Pang the upgrade costs; zero for a downgrade.
+    pub pang_cost: u64,
+}
+
+/// Result of a club set stat change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClubStatOutcome {
+    /// Applied, or the stored result of the same operation.
+    Changed {
+        /// The stat's level afterwards.
+        level_after: u8,
+        /// Pang charged.
+        pang_cost: u64,
+        /// Pang balance afterwards.
+        pang_balance: u64,
+    },
+    /// Not the player's club set, the level moved, nothing to remove, or not enough pang.
+    Refused,
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -5358,6 +5421,23 @@ pub trait PlayerRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(ShopBundleOutcome::Refused(
             ShopBundleRefusal::Invalid,
         ))))
+    }
+
+    /// Every owned club set's progression, zero for a set never changed.
+    fn load_club_sets(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<ClubSetProgress>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Applies one club set stat change exactly once (SuperSS-Dev
+    /// `channel::requestClubSetStatsUpdate`, `Game Server/GAME/channel.cpp:8406-8505`).
+    fn change_club_stat(
+        &self,
+        _change: ClubStatChange,
+    ) -> RepositoryFuture<'_, Result<ClubStatOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(ClubStatOutcome::Refused)))
     }
 
     /// Records one encounter, retaining at most [`MAX_RECENT_PLAYERS`] newest distinct accounts.

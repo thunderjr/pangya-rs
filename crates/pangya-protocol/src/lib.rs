@@ -23,6 +23,7 @@ mod us852_bootstrap;
 mod us852_caddie;
 mod us852_card;
 mod us852_character;
+mod us852_club;
 mod us852_inventory;
 mod us852_mail;
 mod us852_match;
@@ -140,7 +141,7 @@ pub use us852_bootstrap::{
     HISTORY_COURSES, HISTORY_SEASONS, HandoverControl, HandoverRejection, HandoverReply,
     IFF_CONTAINER_CHUNK_ENTRIES, IffContainerChunk, IffContainerKind, MAX_BOOTSTRAP_STRING_BYTES,
     MAX_SERVER_CHANNELS, PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES,
-    RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter,
+    RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter, RetailClubSetState,
     RetailCourseStatistics, RetailEquipment, RetailGameAuth, RetailInventoryClass,
     RetailInventoryItem, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
     RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
@@ -166,6 +167,7 @@ pub use us852_character::{
     RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
     RetailCharacterStatusUpdate, downgrade_status, upgrade_status,
 };
+pub use us852_club::{RetailClubStatRequest, RetailClubStatResult};
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,

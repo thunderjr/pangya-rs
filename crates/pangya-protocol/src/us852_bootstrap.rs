@@ -477,6 +477,29 @@ pub struct RetailInventoryItem {
     pub quantity: u32,
     /// Client presentation class.
     pub class: RetailInventoryClass,
+    /// A club set's stats and workshop state; `None` for every other item.
+    pub club: Option<RetailClubSetState>,
+}
+
+/// A club set's progression as the inventory entry carries it: the bought stat levels in
+/// `c[5]`, where other items keep their quantity, and the `ClubsetWorkshop` block at the end of
+/// the entry (SuperSS-Dev `struct WarehouseItem`, `Game Server/TYPE/pangya_game_st.h`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailClubSetState {
+    /// Bought stat levels, power through curve.
+    pub stats: [u16; 5],
+    /// Workshop flag.
+    pub workshop_flag: i16,
+    /// Workshop stat points.
+    pub workshop_stats: [i16; 5],
+    /// Mastery points.
+    pub mastery: i32,
+    /// Recovery points.
+    pub recovery: i32,
+    /// Workshop level.
+    pub level: i32,
+    /// Workshop rank.
+    pub rank: i32,
 }
 
 impl RetailInventoryItem {
@@ -486,15 +509,31 @@ impl RetailInventoryItem {
         writer.u32_le(self.item_id);
         writer.u32_le(self.item_type_id);
         writer.u32_le(0);
-        writer.u32_le(self.quantity);
-        writer.bytes(&[0; 7]);
+        if let Some(club) = self.club {
+            for stat in club.stats {
+                writer.u16_le(stat);
+            }
+            writer.u8(0);
+        } else {
+            writer.u32_le(self.quantity);
+            writer.bytes(&[0; 7]);
+        }
         writer.u8(self.class as u8);
         writer.u32_le(0); // rental start
         writer.u32_le(0);
         writer.u32_le(0); // rental end
         writer.u32_le(0);
         writer.u8(2);
-        writer.bytes(&[0; 155]);
+        // UCC (79 bytes) and card slots (48), then the club set workshop block (28).
+        writer.bytes(&[0; 127]);
+        let club = self.club.unwrap_or_default();
+        writer.u16_le(u16::from_le_bytes(club.workshop_flag.to_le_bytes()));
+        for stat in club.workshop_stats {
+            writer.u16_le(u16::from_le_bytes(stat.to_le_bytes()));
+        }
+        for value in [club.mastery, club.recovery, club.level, club.rank] {
+            writer.u32_le(u32::from_le_bytes(value.to_le_bytes()));
+        }
         debug_assert_eq!(
             writer.as_slice().len() - start,
             RETAIL_INVENTORY_ENTRY_BYTES
@@ -628,6 +667,7 @@ mod tests {
             item_type_id: 0x1400_00c9,
             quantity: 1,
             class: RetailInventoryClass::Equipment,
+            club: None,
         };
         let mut writer = PacketWriter::default();
         item.encode_body(&mut writer);
@@ -639,6 +679,39 @@ mod tests {
         assert_eq!(bytes[23], RetailInventoryClass::Equipment as u8);
         assert_eq!(bytes[40], 2);
         assert!(bytes[41..].iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn club_set_row_carries_stats_in_c_and_the_workshop_block_last() {
+        let item = RetailInventoryItem {
+            item_id: 7,
+            item_type_id: 0x1000_0001,
+            quantity: 1,
+            class: RetailInventoryClass::Equipment,
+            club: Some(RetailClubSetState {
+                stats: [1, 2, 0, 0, 3],
+                workshop_flag: 1,
+                workshop_stats: [0, 1, 0, 0, 0],
+                mastery: 900,
+                recovery: 3,
+                level: 2,
+                rank: 1,
+            }),
+        };
+        let mut writer = PacketWriter::default();
+        item.encode_body(&mut writer);
+        let bytes = writer.into_inner();
+        assert_eq!(bytes.len(), RETAIL_INVENTORY_ENTRY_BYTES);
+        assert_eq!(&bytes[12..22], &[1, 0, 2, 0, 0, 0, 0, 0, 3, 0]);
+        assert_eq!(bytes[23], RetailInventoryClass::Equipment as u8);
+        let workshop = RETAIL_INVENTORY_ENTRY_BYTES - 28;
+        assert_eq!(&bytes[workshop..workshop + 2], &[1, 0]);
+        assert_eq!(
+            &bytes[workshop + 2..workshop + 12],
+            &[0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&bytes[workshop + 12..workshop + 16], &900_u32.to_le_bytes());
+        assert_eq!(&bytes[workshop + 24..], &1_u32.to_le_bytes());
     }
 
     #[test]
