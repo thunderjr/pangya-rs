@@ -96,6 +96,44 @@ pub enum RetailMatchRelay {
     /// Pause (`true`) or resume (`false`) (`0x0030` → `0x008b`). The actor freezes the match
     /// clocks and only relays a transition it accepted.
     Pause(bool),
+    /// A validated equipment effect activation (issue #25), named by the player's account uid.
+    Effect(RetailEquipmentEffect),
+}
+
+/// One equipment effect activation, announced to every participant (SuperSS-Dev
+/// `VersusBase::requestActive*`, `Game Server/GAME/versus_base.cpp:2742-2975`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailEquipmentEffect {
+    /// A worn wing part (`0x0138` → `0x0203`).
+    Wing {
+        /// Account uid.
+        uid: u32,
+        /// Part catalog id.
+        type_id: u32,
+    },
+    /// Paws (`0x015C` → `0x0236`).
+    Paws {
+        /// Account uid.
+        uid: u32,
+    },
+    /// A worn glove part (`0x0180` → `0x0265`).
+    Glove {
+        /// Account uid.
+        uid: u32,
+        /// Part catalog id.
+        type_id: u32,
+    },
+    /// A worn earcuff or the equipped dragon mascot turned the wind (`0x0171` → `0x024C`).
+    Earcuff {
+        /// Account uid.
+        uid: u32,
+        /// Part or mascot catalog id.
+        type_id: u32,
+        /// Which way.
+        angle: u8,
+        /// The new wind angle, as `f32` bits.
+        x_point_angle: u32,
+    },
 }
 
 impl RetailMatchRelay {
@@ -108,7 +146,8 @@ impl RetailMatchRelay {
             | Self::Power(_)
             | Self::Club(_)
             | Self::ItemUse { .. }
-            | Self::Pause(_) => &[],
+            | Self::Pause(_)
+            | Self::Effect(_) => &[],
         }
     }
 

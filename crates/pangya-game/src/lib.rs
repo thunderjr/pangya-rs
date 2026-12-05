@@ -31,8 +31,8 @@ pub use match_state::{
     SoloMatchState, SoloStartPlan, deterministic_conditions, deterministic_conditions_for_gameplay,
 };
 pub use room::{
-    MAX_RETAIL_RELAY_BYTES, RetailMatchRelay, RoomActorLimits, RoomDisconnect, RoomEvent,
-    RoomHandle, RoomIdentity, spawn_room,
+    MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
+    RoomDisconnect, RoomEvent, RoomHandle, RoomIdentity, spawn_room,
 };
 pub use stroke_state::{
     MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome,
@@ -176,6 +176,12 @@ use pangya_protocol::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
     RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
     RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
+};
+use pangya_protocol::{
+    RETAIL_PAWS_ACTIVATE, RETAIL_RING_ACTIVATE, RETAIL_RING_SET_ACTIVATE, RetailEarcuffActivate,
+    RetailEarcuffActivated, RetailGloveActivate, RetailGloveActivated, RetailPawsActivated,
+    RetailRingRefused, RetailRingSetRefused, RetailWingActivate, RetailWingActivated,
+    effect_refusal,
 };
 use pangya_protocol::{
     RetailAcceptedQuest, RetailAchievementStatusRequest, RetailQuestAccept, RetailQuestAccepted,
@@ -6071,6 +6077,39 @@ where
                             )
                             .await?;
                         }
+                        RetailMatchRelay::Effect(effect) => match *effect {
+                            RetailEquipmentEffect::Wing { uid, type_id } => {
+                                self.send(framed, &RetailWingActivated { uid, type_id })
+                                    .await?;
+                            }
+                            RetailEquipmentEffect::Paws { uid } => {
+                                self.send(framed, &RetailPawsActivated { uid }).await?;
+                            }
+                            RetailEquipmentEffect::Glove { uid, type_id } => {
+                                self.send(
+                                    framed,
+                                    &RetailGloveActivated::Activated { type_id, uid },
+                                )
+                                .await?;
+                            }
+                            RetailEquipmentEffect::Earcuff {
+                                uid,
+                                type_id,
+                                angle,
+                                x_point_angle,
+                            } => {
+                                self.send(
+                                    framed,
+                                    &RetailEarcuffActivated::Activated {
+                                        type_id,
+                                        uid,
+                                        angle,
+                                        x_point_angle: f32::from_bits(x_point_angle),
+                                    },
+                                )
+                                .await?;
+                            }
+                        },
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
@@ -7367,7 +7406,7 @@ where
     ) -> Result<GameState, GameRuntimeError> {
         if state == GameState::InStrokeMatch
             && self
-                .handle_retail_match_action(identity, shots, match_context, opcode, payload)
+                .handle_retail_match_action(framed, identity, shots, match_context, opcode, payload)
                 .await?
         {
             return Ok(state);
@@ -7925,6 +7964,7 @@ where
     /// references drop a refused request.
     async fn handle_retail_match_action(
         &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
         identity: &RoomIdentity,
         shots: &mut LocalRateWindow,
         match_context: &mut ConnectionMatchContext,
@@ -7998,11 +8038,154 @@ where
                 };
                 RetailMatchRelay::Pause(request.pause)
             }
+            RetailWingActivate::OPCODE
+            | RETAIL_PAWS_ACTIVATE
+            | RetailGloveActivate::OPCODE
+            | RetailEarcuffActivate::OPCODE
+            | RETAIL_RING_ACTIVATE
+            | RETAIL_RING_SET_ACTIVATE => {
+                let Some(effect) = self
+                    .retail_equipment_effect(framed, identity.account_id, opcode, payload)
+                    .await?
+                else {
+                    return Ok(true);
+                };
+                RetailMatchRelay::Effect(effect)
+            }
             _ => return Ok(false),
         };
         self.relay_retail_match_frame(identity.connection_id, relay)
             .await;
         Ok(true)
+    }
+
+    /// Validates one equipment effect activation against what the player wears, answering a
+    /// refusal to the sender alone (SuperSS-Dev `VersusBase::requestActive*`,
+    /// `Game Server/GAME/versus_base.cpp:2323-2975`). A wing, glove or earcuff part must be owned
+    /// and worn by the selected character; the dragon mascot's earcuff effect needs it owned and
+    /// equipped; paws carry no item (`:2787-2808`). Rings are aux parts, which this server
+    /// neither sells nor lets a character wear, so a ring or ring set is always refused.
+    async fn retail_equipment_effect(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        opcode: u16,
+        payload: &[u8],
+    ) -> Result<Option<RetailEquipmentEffect>, GameRuntimeError> {
+        fn decode<T: DecodePacket>(payload: &[u8]) -> Option<T> {
+            decode_packet_payload::<T>(payload, &CompatibilityProfile::US_852, ServiceKind::Game)
+                .ok()
+        }
+        let uid = u32::try_from(account_id.get()).unwrap_or(0);
+        match opcode {
+            RETAIL_PAWS_ACTIVATE => Ok(Some(RetailEquipmentEffect::Paws { uid })),
+            RETAIL_RING_ACTIVATE => {
+                self.send(framed, &RetailRingRefused).await?;
+                Ok(None)
+            }
+            RETAIL_RING_SET_ACTIVATE => {
+                self.send(framed, &RetailRingSetRefused).await?;
+                Ok(None)
+            }
+            RetailWingActivate::OPCODE => {
+                // A wing refusal has no reply (`versus_base.cpp:2778-2784`).
+                let Some(request) = decode::<RetailWingActivate>(payload) else {
+                    return Ok(None);
+                };
+                Ok(self
+                    .wears_part(account_id, request.type_id)
+                    .await
+                    .then_some(RetailEquipmentEffect::Wing {
+                        uid,
+                        type_id: request.type_id,
+                    }))
+            }
+            RetailGloveActivate::OPCODE => {
+                let request = decode::<RetailGloveActivate>(payload);
+                match request {
+                    Some(request) if self.wears_part(account_id, request.type_id).await => {
+                        Ok(Some(RetailEquipmentEffect::Glove {
+                            uid,
+                            type_id: request.type_id,
+                        }))
+                    }
+                    _ => {
+                        self.send(
+                            framed,
+                            &RetailGloveActivated::Refused(effect_refusal::GLOVE),
+                        )
+                        .await?;
+                        Ok(None)
+                    }
+                }
+            }
+            _ => {
+                let request = decode::<RetailEarcuffActivate>(payload);
+                let valid = match request {
+                    Some(request) => {
+                        self.wears_part(account_id, request.type_id).await
+                            || self.equips_mascot(account_id, request.type_id).await
+                    }
+                    None => false,
+                };
+                match request {
+                    Some(request) if valid => Ok(Some(RetailEquipmentEffect::Earcuff {
+                        uid,
+                        type_id: request.type_id,
+                        angle: request.angle,
+                        x_point_angle: request.x_point_angle.to_bits(),
+                    })),
+                    _ => {
+                        self.send(
+                            framed,
+                            &RetailEarcuffActivated::Refused(effect_refusal::EARCUFF),
+                        )
+                        .await?;
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the selected character wears `type_id` as a part the player owns.
+    async fn wears_part(&self, account_id: AccountId, type_id: u32) -> bool {
+        if type_id == 0 {
+            return false;
+        }
+        let Ok(equipment) = self.repository.load_retail_equipment(account_id).await else {
+            return false;
+        };
+        let worn = equipment
+            .character_parts
+            .is_some_and(|(_, types, _)| types.contains(&type_id));
+        worn && self.owns_type(account_id, type_id).await
+    }
+
+    /// Whether the player's equipped mascot is `type_id`.
+    async fn equips_mascot(&self, account_id: AccountId, type_id: u32) -> bool {
+        type_id != 0
+            && self
+                .repository
+                .load_retail_equipment(account_id)
+                .await
+                .is_ok_and(|equipment| {
+                    equipment
+                        .mascot
+                        .is_some_and(|(_, mascot_type)| mascot_type == type_id)
+                })
+    }
+
+    async fn owns_type(&self, account_id: AccountId, type_id: u32) -> bool {
+        self.repository
+            .load_player_snapshot(account_id)
+            .await
+            .is_ok_and(|snapshot| {
+                snapshot
+                    .inventory
+                    .iter()
+                    .any(|item| item.item_type_id.get() == type_id && item.quantity > 0)
+            })
     }
 
     /// Validates and debits one in-match consumable use, returning the announcement seed.
