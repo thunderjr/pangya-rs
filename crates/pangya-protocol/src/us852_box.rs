@@ -191,6 +191,8 @@ mod tests {
                 item_type_id: 0x1a00_015c,
                 inventory_slot: 9,
                 quantity_after: 30,
+                rental_days: 0,
+                time_flag: 0,
             }],
             ..assign
         };

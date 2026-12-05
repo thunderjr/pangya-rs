@@ -4423,11 +4423,9 @@ impl ShopOverlay {
                 ItemSale::Pang(price) => Some(price),
                 ItemSale::NotSold => None,
             })?;
-        if price == 0 {
-            // A zero price is how the client's tables spell "unavailable"; honouring it as
-            // "free" would let an overlay hand out unlimited items by accident.
-            return None;
-        }
+        // A zero price here is a row the client's shop lists for free: the catalog already
+        // turned unlisted and sentinel-priced rows into `NotSold`, and an override cannot store
+        // zero (`ck_shop_override_pang`).
         Some(ItemDefinition {
             sale: ItemSale::Pang(price),
             ..definition
@@ -5346,10 +5344,24 @@ pub struct ShopBundleGrant {
     pub definition: ItemDefinition,
     /// How many; one for anything unique.
     pub quantity: u32,
+    /// For a hair style, the character it recolours and the colour; `None` otherwise.
+    pub hair_dye: Option<HairDye>,
+}
+
+/// What a `HairStyle.iff` row does when bought: it recolours the buyer's character of that type
+/// (SuperSS-Dev `item_manager::addItem`, `Game Server/GAME/item_manager.cpp:3373-3398`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HairDye {
+    /// Character catalog id.
+    pub character_type_id: ItemTypeId,
+    /// Hair colour index.
+    pub colour: u8,
 }
 
 /// A shop purchase that does not fit the single-row inventory purchase: a character (a
-/// `characters` row) or a set item (its contents). Exactly once per operation id.
+/// `characters` row), a set item (its contents), a hair dye, a free row, or any kind the
+/// single-row path does not grant (caddies, mascots, cards, furniture, skins, caddie items).
+/// Exactly once per operation id.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShopBundlePurchase {
     /// Buyer.
@@ -5369,7 +5381,7 @@ pub struct ShopBundlePurchase {
 pub struct ShopBundleGranted {
     /// Catalog id.
     pub type_id: u32,
-    /// Character id or inventory id.
+    /// Character id (for a character or a hair dye) or inventory id.
     pub id: i64,
     /// Quantity of that row afterwards.
     pub quantity_after: u32,
@@ -5378,8 +5390,10 @@ pub struct ShopBundleGranted {
 /// Why a bundle purchase changed nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShopBundleRefusal {
-    /// The character, or every content of the set, is already owned.
+    /// The character, the unique item, or every content of the set, is already owned.
     AlreadyOwned,
+    /// A hair dye for a character the buyer does not own.
+    CharacterMissing,
     /// The price exceeds the pang balance.
     InsufficientPang,
     /// A stack would pass its limit.
