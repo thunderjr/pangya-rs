@@ -2383,6 +2383,10 @@ pub struct RetailRoomPlayer {
     pub user_id: u32,
     /// Equipped character, which closes the record and which the client renders in the slot.
     pub character: RetailCharacter,
+    /// Name of the player's open sale shop, shown over them in the lounge: SuperSS writes
+    /// `{u32 1, char name[64]}` here for an open shop (`TYPE/pangya_game_st.h:2259-2264`,
+    /// `GAME/personal_shop_manager.cpp:247-272`).
+    pub sale_shop: Option<Vec<u8>>,
 }
 
 /// Exact wire width of the identity half of a room census record, without the character block.
@@ -2427,8 +2431,16 @@ impl RetailRoomPlayer {
         writer.f32_le(0.0);
         writer.f32_le(0.0);
         // Lounge shop.
-        writer.u32_le(0);
-        writer.fixed_nul(&[], 64)?;
+        match &self.sale_shop {
+            Some(name) => {
+                writer.u32_le(1);
+                writer.fixed_nul(name, 64)?;
+            }
+            None => {
+                writer.u32_le(0);
+                writer.fixed_nul(&[], 64)?;
+            }
+        }
         writer.u32_le(0); // mascot
         writer.u16_le(0); // item boost
         writer.u32_le(0);
@@ -3168,7 +3180,31 @@ mod tests {
                 mastery: 0,
                 cards: [0; crate::CHARACTER_CARDS],
             },
+            sale_shop: None,
         }
+    }
+
+    #[test]
+    fn an_open_sale_shop_signs_the_census_record() {
+        let encode = |sale_shop: Option<Vec<u8>>| {
+            encode_packet_payload(
+                &RetailRoomCensus::Add(Box::new(RetailRoomPlayer {
+                    sale_shop,
+                    ..sample_player()
+                })),
+                &profile(),
+            )
+            .expect("encode")
+        };
+        let plain = encode(None);
+        let signed = encode(Some(b"Deals".to_vec()));
+        assert_eq!(plain.len(), signed.len(), "the record keeps its width");
+        // Four header bytes, then the shop block 127 bytes into the record.
+        let shop = 4 + 127;
+        assert_eq!(&plain[shop..shop + 4], &[0; 4]);
+        assert_eq!(&signed[shop..shop + 4], &1_u32.to_le_bytes());
+        assert_eq!(&signed[shop + 4..shop + 9], b"Deals");
+        assert_eq!(signed[shop + 9], 0);
     }
 
     #[test]
