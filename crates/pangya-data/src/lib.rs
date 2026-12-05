@@ -75,6 +75,16 @@ pub const CLIENT_PRICE_OFFSET: usize = 0x5c;
 /// set of shop flags on its own; it does **not** carry a currency nibble, and reading one out of
 /// it is the mistake that once made two thirds of the shop invisible.
 pub const CLIENT_SHOP_FLAG_OFFSET: usize = 0x68;
+/// Bit of a client record's shop flag (`0x68`) marking a cash row, priced in Cookies
+/// (SuperSS-Dev `IFF::ShopDados::FlagShop::is_cash`, `Projeto IOCP/TYPE/data_iff.h:65`).
+///
+/// Measured on the pristine U.S. 851 tables: among listed rows, those with this bit carry the
+/// cash shop's prices (`Caddie.iff` median 6,600 against 80,000 without it; `Mascot.iff`
+/// carries it on every listed row), so it is the currency, not `0x69`.
+pub const CLIENT_SHOP_CASH_BIT: u8 = 0x01;
+/// Offset of a client record's banner byte: bit 0 New, bit 1 Hot (SuperSS-Dev
+/// `IFF::ShopDados::FlagShop::stIconShop`). The pristine U.S. tables hold only 0, 1 and 2 here.
+pub const CLIENT_SHOP_BANNER_OFFSET: usize = 0x69;
 /// The shop-flag bit that decides whether the client's shop UI lists a row.
 ///
 /// Measured across the pristine U.S. 851 tables: a row with this bit set is never priced at
@@ -1937,6 +1947,9 @@ fn client_definition(
     // would only make the purchase fail with nothing on screen explaining why.
     let sale = if !listed || price == u64::from(CLIENT_UNAVAILABLE_PRICE) {
         ItemSale::NotSold
+    } else if shop_flag & CLIENT_SHOP_CASH_BIT != 0 {
+        // A cash row: the client draws and charges it in Cookies.
+        ItemSale::Cookie(price)
     } else {
         ItemSale::Pang(price)
     };
@@ -2691,13 +2704,26 @@ mod tests {
             .copy_from_slice(&0x1000_0001_u32.to_le_bytes());
         record[CLIENT_PRICE_OFFSET..CLIENT_PRICE_OFFSET + 4]
             .copy_from_slice(&6000_u32.to_le_bytes());
-        record[CLIENT_SHOP_FLAG_OFFSET] = 33;
+        record[CLIENT_SHOP_FLAG_OFFSET] = 0x20;
         let definition =
             client_definition(CatalogKind::ClubSet, ItemTypeId::new(0x1000_0001), &record)
                 .expect("parses")
                 .expect("club sets are items");
         assert_eq!(definition.sale, ItemSale::Pang(6000));
         assert_eq!(definition.kind, ItemKind::ClubSet);
+
+        // The cash bit makes the same row a Cookie row: a real client drew a `0x21` Ball row as
+        // Points and the same row authored to `0x20` as Pang
+        // (`docs/evidence/REAL_CLIENT_SHOP_2026-08-09.md:40-42`).
+        let mut cash = record.clone();
+        cash[CLIENT_SHOP_FLAG_OFFSET] = 0x21;
+        assert_eq!(
+            client_definition(CatalogKind::ClubSet, ItemTypeId::new(1), &cash)
+                .expect("parses")
+                .expect("definition")
+                .sale,
+            ItemSale::Cookie(6000)
+        );
 
         // A zero shop flag means the client does not offer it, whatever the price says.
         let mut unsold = record.clone();

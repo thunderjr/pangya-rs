@@ -75,6 +75,96 @@ class AuthorClientIffTests(unittest.TestCase):
             archive.writestr("Untouched.iff", b"opaque")
         return source
 
+    def test_writes_currency_banners_listing_and_sale_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "base.iff"
+            rows = bytearray(struct.pack("<HHI", 2, 13, 1))
+            for type_id, banner in ((0x10000001, 0x02), (0x10000002, 0x00)):
+                row = bytearray(0xA8)
+                struct.pack_into("<I", row, 0, 1)
+                struct.pack_into("<I", row, author.TYPE_ID_OFFSET, type_id)
+                struct.pack_into("<I", row, author.PRICE_OFFSET, 100)
+                row[author.SHOP_FLAG_OFFSET] = 0x20
+                row[author.BANNER_OFFSET] = banner
+                rows.extend(row)
+            with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("ClubSet.iff", bytes(rows))
+            catalog = root / "catalog.json"
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "managed_tables": ["ClubSet.iff"],
+                        "offers": [
+                            {
+                                "table": "ClubSet.iff",
+                                "type_id": "0x10000001",
+                                "price": 300,
+                                "currency": "cookie",
+                                "is_new": True,
+                                "sale_start": "2026-12-06T00:00:00Z",
+                                "sale_end": "2027-01-01T12:30:00Z",
+                            },
+                            {
+                                "table": "ClubSet.iff",
+                                "type_id": "0x10000002",
+                                "pang": 50,
+                                "listed": False,
+                                "is_hot": True,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            managed, offers, _ = author.load_catalog(catalog)
+            destination = root / "custom.iff"
+            author.author_archive(source, destination, managed, offers)
+            with zipfile.ZipFile(destination) as archive:
+                authored = archive.read("ClubSet.iff")
+            first = author.HEADER_BYTES
+            second = first + 0xA8
+            self.assertEqual(authored[first + author.SHOP_FLAG_OFFSET], 0x21, "listed, Cookie")
+            self.assertEqual(authored[first + author.BANNER_OFFSET], 0x03, "New added, Hot kept")
+            self.assertEqual(struct.unpack_from("<I", authored, first + author.PRICE_OFFSET)[0], 300)
+            self.assertEqual(struct.unpack_from("<I", authored, first + author.DATE_ACTIVE_OFFSET)[0], 1)
+            # 2026-12-06 is a Sunday; 2027-01-01 a Friday.
+            self.assertEqual(
+                struct.unpack_from("<8H", authored, first + author.DATE_START_OFFSET),
+                (2026, 12, 0, 6, 0, 0, 0, 0),
+            )
+            self.assertEqual(
+                struct.unpack_from("<8H", authored, first + author.DATE_END_OFFSET),
+                (2027, 1, 5, 1, 12, 30, 0, 0),
+            )
+            self.assertEqual(authored[second + author.SHOP_FLAG_OFFSET], 0x00, "unlisted, Pang")
+            self.assertEqual(authored[second + author.BANNER_OFFSET], 0x02, "Hot")
+            self.assertEqual(struct.unpack_from("<I", authored, second + author.PRICE_OFFSET)[0], 50)
+            self.assertEqual(struct.unpack_from("<I", authored, second + author.DATE_ACTIVE_OFFSET)[0], 0)
+
+    def test_refuses_a_bad_currency_or_half_a_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            catalog = pathlib.Path(temporary) / "catalog.json"
+            for offer in (
+                {"table": "ClubSet.iff", "type_id": 1, "price": 5, "currency": "points"},
+                {"table": "ClubSet.iff", "type_id": 1, "price": 5, "sale_start": "2026-12-06T00:00:00Z"},
+                {
+                    "table": "ClubSet.iff",
+                    "type_id": 1,
+                    "price": 5,
+                    "sale_start": "2027-01-01T00:00:00Z",
+                    "sale_end": "2026-01-01T00:00:00Z",
+                },
+                {"table": "ClubSet.iff", "type_id": 1, "price": 5, "is_new": "yes"},
+            ):
+                catalog.write_text(
+                    json.dumps({"version": 1, "managed_tables": ["ClubSet.iff"], "offers": [offer]}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(author.AuthorError, msg=str(offer)):
+                    author.load_catalog(catalog)
+
     def test_authors_only_declared_offers_and_builds_readable_basic_pak(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -112,13 +202,13 @@ class AuthorClientIffTests(unittest.TestCase):
             )
             self.assertEqual(
                 authored[second + author.SHOP_FLAG_OFFSET],
-                0x21,
-                "an already-listed row keeps every bit it had",
+                0x20,
+                "a Pang offer clears the retail cash bit and keeps every other bit",
             )
             self.assertEqual(
-                authored[second + author.MONEY_FLAG_OFFSET],
-                author.MONEY_FLAG_PANG,
-                "the price is written in Pang, so the currency byte must say Pang",
+                authored[second + author.BANNER_OFFSET],
+                0,
+                "no banner was asked for, so the row keeps its own",
             )
             self.assertEqual(struct.unpack_from("<I", authored, second + author.PRICE_OFFSET)[0], 1234)
 

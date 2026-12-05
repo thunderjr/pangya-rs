@@ -805,6 +805,40 @@ pub enum ItemSale {
     NotSold,
     /// Authoritative Pang unit price.
     Pang(u64),
+    /// Authoritative Cookie unit price: a row the client's shop draws as a cash item
+    /// (`0x68` bit 0, SuperSS-Dev `IFF::ShopDados::is_cash`). The server does not take Cookie
+    /// payments yet, so it refuses these.
+    Cookie(u64),
+}
+
+/// The currency a shop row is priced in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShopCurrency {
+    /// Pang, earned in play.
+    Pang,
+    /// Cookies, the cash currency.
+    Cookie,
+}
+
+impl ShopCurrency {
+    /// The overlay's text for this currency.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pang => "pang",
+            Self::Cookie => "cookie",
+        }
+    }
+
+    /// Parses the overlay's text.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pang" => Some(Self::Pang),
+            "cookie" => Some(Self::Cookie),
+            _ => None,
+        }
+    }
 }
 
 /// Closed quantity semantics.
@@ -864,8 +898,18 @@ impl ItemDefinition {
     #[must_use]
     pub const fn pang_price(self) -> Option<u64> {
         match self.sale {
-            ItemSale::NotSold => None,
+            ItemSale::NotSold | ItemSale::Cookie(_) => None,
             ItemSale::Pang(price) => Some(price),
+        }
+    }
+
+    /// Returns the price and its currency when this is sold at all.
+    #[must_use]
+    pub const fn price(self) -> Option<(ShopCurrency, u64)> {
+        match self.sale {
+            ItemSale::NotSold => None,
+            ItemSale::Pang(price) => Some((ShopCurrency::Pang, price)),
+            ItemSale::Cookie(price) => Some((ShopCurrency::Cookie, price)),
         }
     }
 }
@@ -4374,15 +4418,62 @@ impl StorageFaulted for AdminMutationError {
     }
 }
 
+/// A shop row as it will be authored into the client's tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthoredOffer {
+    /// Price, in `currency`.
+    pub price: u64,
+    /// The currency the client draws and charges.
+    pub currency: ShopCurrency,
+    /// Whether the client's shop lists the row.
+    pub listed: bool,
+    /// The New banner, `None` keeping the row's own.
+    pub is_new: Option<bool>,
+    /// The Hot banner, `None` keeping the row's own.
+    pub is_hot: Option<bool>,
+    /// The sale window, `None` keeping the row's own.
+    pub sale_window: Option<(SystemTime, SystemTime)>,
+}
+
 /// One operator override layered on top of the immutable catalog.
+///
+/// Every field is optional and `None` inherits the client's own value. Price, currency,
+/// enabled and the sale window decide what the server trades; listed and the New and Hot
+/// banners only decide what the client draws, and reach it when the shop is next authored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShopOverride {
     /// Catalog type this applies to.
     pub item_type_id: ItemTypeId,
     /// Whether the server offers it. `None` inherits the client's own shop flag.
     pub enabled: Option<bool>,
-    /// What the server charges. `None` inherits the client's own price.
+    /// What the server charges, in the row's currency. `None` inherits the client's own price.
     pub pang: Option<u64>,
+    /// The currency the price is in. `None` inherits the client's own.
+    pub currency: Option<ShopCurrency>,
+    /// The client's New banner.
+    pub is_new: Option<bool>,
+    /// The client's Hot banner.
+    pub is_hot: Option<bool>,
+    /// Whether the client's shop draws the row. An enabled, unlisted row is sold by the server
+    /// to anything that asks for it but not shown in the shop.
+    pub listed: Option<bool>,
+    /// When the row is on sale, start inclusive and end exclusive. Outside it the server
+    /// refuses the row; the client is told the same window.
+    pub sale_window: Option<(SystemTime, SystemTime)>,
+}
+
+impl ShopOverride {
+    /// Whether every field inherits, which is what "no override" means.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.pang.is_none()
+            && self.currency.is_none()
+            && self.is_new.is_none()
+            && self.is_hot.is_none()
+            && self.listed.is_none()
+            && self.sale_window.is_none()
+    }
 }
 
 /// A request to re-author the client's shop tables, as the console renders it.
@@ -4526,25 +4617,77 @@ impl ShopOverlay {
     /// unreachable.
     #[must_use]
     pub fn resolve(&self, definition: ItemDefinition) -> Option<ItemDefinition> {
+        self.resolve_at(definition, SystemTime::now())
+    }
+
+    /// What the client's shop row for `definition` should be authored as, or `None` when the
+    /// row is not an offer at all.
+    ///
+    /// Unlike [`Self::resolve`] this ignores the sale window — the window is written into the
+    /// row, so the client and server both apply it — and its currency defaults to Pang rather
+    /// than to the row's own: the console sells in Pang unless an operator names Cookies, so a
+    /// retail cash row republished without an override becomes a Pang row the server can sell.
+    #[must_use]
+    pub fn authored_offer(&self, definition: ItemDefinition) -> Option<AuthoredOffer> {
         let entry = self.get(definition.type_id);
-        let inherited_enabled = matches!(definition.sale, ItemSale::Pang(_));
+        let enabled = entry
+            .and_then(|entry| entry.enabled)
+            .unwrap_or(!matches!(definition.sale, ItemSale::NotSold));
+        if !enabled {
+            return None;
+        }
+        let price = entry
+            .and_then(|entry| entry.pang)
+            .or(definition.price().map(|(_, price)| price))?;
+        Some(AuthoredOffer {
+            price,
+            currency: entry
+                .and_then(|entry| entry.currency)
+                .unwrap_or(ShopCurrency::Pang),
+            listed: entry.and_then(|entry| entry.listed).unwrap_or(true),
+            is_new: entry.and_then(|entry| entry.is_new),
+            is_hot: entry.and_then(|entry| entry.is_hot),
+            sale_window: entry.and_then(|entry| entry.sale_window),
+        })
+    }
+
+    /// [`Self::resolve`] at `now`, so a sale window can be decided against a known time.
+    #[must_use]
+    pub fn resolve_at(
+        &self,
+        definition: ItemDefinition,
+        now: SystemTime,
+    ) -> Option<ItemDefinition> {
+        let entry = self.get(definition.type_id);
+        let inherited_enabled = !matches!(definition.sale, ItemSale::NotSold);
         let enabled = entry
             .and_then(|entry| entry.enabled)
             .unwrap_or(inherited_enabled);
         if !enabled {
             return None;
         }
-        let price = entry
-            .and_then(|entry| entry.pang)
-            .or(match definition.sale {
-                ItemSale::Pang(price) => Some(price),
-                ItemSale::NotSold => None,
-            })?;
+        if let Some((start, end)) = entry.and_then(|entry| entry.sale_window)
+            && !(start <= now && now < end)
+        {
+            return None;
+        }
+        let (inherited_currency, inherited_price) = match definition.price() {
+            Some((currency, price)) => (Some(currency), Some(price)),
+            None => (None, None),
+        };
+        let price = entry.and_then(|entry| entry.pang).or(inherited_price)?;
+        let currency = entry
+            .and_then(|entry| entry.currency)
+            .or(inherited_currency)
+            .unwrap_or(ShopCurrency::Pang);
         // A zero price here is a row the client's shop lists for free: the catalog already
         // turned unlisted and sentinel-priced rows into `NotSold`, and an override cannot store
         // zero (`ck_shop_override_pang`).
         Some(ItemDefinition {
-            sale: ItemSale::Pang(price),
+            sale: match currency {
+                ShopCurrency::Pang => ItemSale::Pang(price),
+                ShopCurrency::Cookie => ItemSale::Cookie(price),
+            },
             ..definition
         })
     }

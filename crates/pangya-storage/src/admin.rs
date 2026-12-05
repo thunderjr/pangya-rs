@@ -17,8 +17,8 @@ use pangya_domain::{
     AdminItemUpdate, AdminLeaderboardEntry, AdminLedgerEntry, AdminLedgerSource, AdminMatchEntry,
     AdminMutationError, AdminPage, AdminRepository, AdminSession, AdminSessionId,
     BalanceAssignment, ClaimedShopPublish, CourseId, NewAdminAuditEvent, NewAdminSession,
-    NewShopPublishRequest, ResolveAdminSession, ShopOverlay, ShopOverride, ShopPublishOutcome,
-    ShopPublishSummary,
+    NewShopPublishRequest, ResolveAdminSession, ShopCurrency, ShopOverlay, ShopOverride,
+    ShopPublishOutcome, ShopPublishSummary,
 };
 
 impl PgRepository {
@@ -971,8 +971,9 @@ impl PgRepository {
             .fetch_one(&mut *transaction)
             .await
             .map_err(repository_db_error)?;
-        let rows = sqlx::query!(
-            "SELECT item_type_id, enabled, pang FROM shop_offer_overrides ORDER BY item_type_id"
+        let rows = sqlx::query(
+            "SELECT item_type_id, enabled, pang, currency, is_new, is_hot, listed, \
+             sale_start, sale_end FROM shop_offer_overrides ORDER BY item_type_id",
         )
         .fetch_all(&mut *transaction)
         .await
@@ -981,11 +982,38 @@ impl PgRepository {
         let entries = rows
             .into_iter()
             .map(|row| {
+                let get = |name: &str| -> Result<Option<bool>, RepositoryError> {
+                    row.try_get(name).map_err(repository_db_error)
+                };
+                let currency: Option<String> =
+                    row.try_get("currency").map_err(repository_db_error)?;
+                let start: Option<chrono::DateTime<chrono::Utc>> =
+                    row.try_get("sale_start").map_err(repository_db_error)?;
+                let end: Option<chrono::DateTime<chrono::Utc>> =
+                    row.try_get("sale_end").map_err(repository_db_error)?;
                 Ok(ShopOverride {
-                    item_type_id: ItemTypeId::try_from(row.item_type_id)
-                        .map_err(|_| RepositoryError::CorruptData)?,
-                    enabled: row.enabled,
-                    pang: row.pang.map(checked_u64).transpose()?,
+                    item_type_id: ItemTypeId::try_from(
+                        row.try_get::<i64, _>("item_type_id")
+                            .map_err(repository_db_error)?,
+                    )
+                    .map_err(|_| RepositoryError::CorruptData)?,
+                    enabled: get("enabled")?,
+                    pang: row
+                        .try_get::<Option<i64>, _>("pang")
+                        .map_err(repository_db_error)?
+                        .map(checked_u64)
+                        .transpose()?,
+                    currency: currency
+                        .map(|text| ShopCurrency::parse(&text).ok_or(RepositoryError::CorruptData))
+                        .transpose()?,
+                    is_new: get("is_new")?,
+                    is_hot: get("is_hot")?,
+                    listed: get("listed")?,
+                    sale_window: match (start, end) {
+                        (Some(start), Some(end)) => Some((start.into(), end.into())),
+                        (None, None) => None,
+                        _ => return Err(RepositoryError::CorruptData),
+                    },
                 })
             })
             .collect::<Result<Vec<_>, RepositoryError>>()?;
@@ -998,8 +1026,8 @@ impl PgRepository {
         entry: ShopOverride,
         note: Option<String>,
     ) -> Result<i64, RepositoryError> {
-        if entry.enabled.is_none() && entry.pang.is_none() {
-            // Inheriting both fields is what "no override" means; the caller wants a delete.
+        if entry.is_empty() {
+            // Inheriting every field is what "no override" means; the caller wants a delete.
             return Err(RepositoryError::CorruptData);
         }
         let pang = entry
@@ -1008,19 +1036,34 @@ impl PgRepository {
             .transpose()
             .map_err(|_| RepositoryError::BalanceOverflow)?;
         let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
-        sqlx::query!(
+        let window = entry.sale_window.map(|(start, end)| {
+            (
+                chrono::DateTime::<chrono::Utc>::from(start),
+                chrono::DateTime::<chrono::Utc>::from(end),
+            )
+        });
+        sqlx::query(
             "INSERT INTO shop_offer_overrides \
-             (item_type_id, enabled, pang, note, updated_by, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, now()) \
+             (item_type_id, enabled, pang, currency, is_new, is_hot, listed, sale_start, sale_end, \
+              note, updated_by, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now()) \
              ON CONFLICT (item_type_id) DO UPDATE SET \
-               enabled = EXCLUDED.enabled, pang = EXCLUDED.pang, note = EXCLUDED.note, \
-               updated_by = EXCLUDED.updated_by, updated_at = now()",
-            i64::from(entry.item_type_id.get()),
-            entry.enabled,
-            pang,
-            note,
-            actor.get()
+               enabled = EXCLUDED.enabled, pang = EXCLUDED.pang, currency = EXCLUDED.currency, \
+               is_new = EXCLUDED.is_new, is_hot = EXCLUDED.is_hot, listed = EXCLUDED.listed, \
+               sale_start = EXCLUDED.sale_start, sale_end = EXCLUDED.sale_end, \
+               note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now()",
         )
+        .bind(i64::from(entry.item_type_id.get()))
+        .bind(entry.enabled)
+        .bind(pang)
+        .bind(entry.currency.map(ShopCurrency::as_str))
+        .bind(entry.is_new)
+        .bind(entry.is_hot)
+        .bind(entry.listed)
+        .bind(window.map(|(start, _)| start))
+        .bind(window.map(|(_, end)| end))
+        .bind(note)
+        .bind(actor.get())
         .execute(&mut *transaction)
         .await
         .map_err(repository_db_error)?;
