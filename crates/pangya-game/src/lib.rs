@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod boxes;
 mod caddies;
 mod cards;
 mod club_sets;
@@ -19,6 +20,7 @@ mod statistics;
 pub mod stroke_state;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
+pub use boxes::{BoxDefinition, BoxPrize, BoxTableError, BoxTables};
 pub use lobby::{
     LobbyHandle, LobbyLimits, LobbyRoomCommand, LobbyRouteResult, LobbyShutdownError,
     LobbyShutdownOutcome, LobbySoloCommand, LobbySoloRouteResult, LobbyStrokeCommand,
@@ -69,6 +71,7 @@ use pangya_domain::{
     SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult,
     StrokeParticipant, StrokeRosterOrder,
 };
+use pangya_domain::{BoxOpen, MailAttachment};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
 use pangya_domain::{ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase};
@@ -91,7 +94,8 @@ use pangya_protocol::{
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
     RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailBigPapelPlay, RetailBigPapelPlayed, RetailCaddie, RetailCard, RetailCardExchange,
+    RetailBigPapelPlay, RetailBigPapelPlayed, RetailBoxBalances, RetailBoxOpen, RetailBoxOpened,
+    RetailBoxSpent, RetailBoxSpentItems, RetailCaddie, RetailCard, RetailCardExchange,
     RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
     RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
     RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
@@ -1414,6 +1418,8 @@ where
     /// republishes a whole snapshot and every connection reads it without touching the
     /// database. Defaults to empty, which resolves to exactly the catalog's own answers.
     shop_overlay: watch::Receiver<ShopOverlay>,
+    /// Box prize tables (`data.box_table`); empty unless the operator supplies one.
+    box_tables: Arc<BoxTables>,
     config: GameRuntimeConfig,
     clock: Arc<dyn GameClock>,
     message_server: pangya_protocol::MessageServerEntry,
@@ -1461,6 +1467,13 @@ where
     #[must_use]
     pub fn with_shop_overlay(mut self, overlay: watch::Receiver<ShopOverlay>) -> Self {
         self.shop_overlay = overlay;
+        self
+    }
+    /// Installs the box prize tables client `0x00EF` draws from. Without them every box is
+    /// refused as unknown.
+    #[must_use]
+    pub fn with_box_tables(mut self, tables: BoxTables) -> Self {
+        self.box_tables = Arc::new(tables);
         self
     }
     /// Injects the wall clock used by login-bonus server-day calculations and timestamps.
@@ -1690,6 +1703,7 @@ where
             // Empty by default; composition swaps in a live receiver when the operator
             // admin surface is enabled.
             shop_overlay: watch::channel(ShopOverlay::default()).1,
+            box_tables: Arc::new(BoxTables::default()),
             connection_ids: AtomicU64::new(1),
             global_connections: Arc::new(Semaphore::new(limits.global_connections)),
             source_connections: KeyedCapacityRegistry::new(
@@ -2778,6 +2792,7 @@ where
                                         | <RetailPapelPlay as DecodePacket>::OPCODE
                                         | <RetailBigPapelPlay as DecodePacket>::OPCODE
                                         | <RetailScratchyPlay as DecodePacket>::OPCODE
+                                        | <RetailBoxOpen as DecodePacket>::OPCODE
                                         | <RetailCardExchange as DecodePacket>::OPCODE
                                 )
                             {
@@ -10402,6 +10417,167 @@ where
         self.send(framed, &RetailScratchyPlayed::Won(prizes)).await
     }
 
+    /// Opens one box for client `0x00EF` (SuperSS `channel::requestOpenBoxMail`,
+    /// `GAME/channel.cpp:11671-12203`): the prize is drawn here (`boxes::draw`), the repository
+    /// spends the box (and the Spinning Cube's key), files what the opening adds and mails the
+    /// prize, once per operation. Then, in SuperSS's order: `0x0216` for an opened box left
+    /// behind, `0x00A7` with what was spent, `0x00AA` with the balances (and the Papel Box's
+    /// keys), `0x019D` naming the prize, and the unread-mail list so the prize shows at once
+    /// (K4T sends its mail popup here, `Functions/BoxItemCoreSystem.cs:172-180`).
+    async fn open_retail_box(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        box_type_id: u32,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(definition) = self.box_tables.find(box_type_id) else {
+            return self
+                .send(framed, &RetailBoxOpened::Failed(BOX_UNKNOWN))
+                .await;
+        };
+        let owned: std::collections::BTreeSet<u32> =
+            match self.repository.load_player_snapshot(account_id).await {
+                Ok(snapshot) => snapshot
+                    .inventory
+                    .iter()
+                    .filter(|item| item.quantity > 0)
+                    .map(|item| item.item_type_id.get())
+                    .collect(),
+                Err(_) => {
+                    return self
+                        .send(framed, &RetailBoxOpened::Failed(BOX_FAILED))
+                        .await;
+                }
+            };
+        let key = (box_type_id == boxes::SPINNING_CUBE).then_some(boxes::SPINNING_CUBE_KEY);
+        let Some(prize) = boxes::draw(
+            &self.catalog,
+            definition,
+            |type_id| owned.contains(&type_id.get()),
+            &mut OsRng,
+        ) else {
+            // SuperSS checks ownership before drawing (`channel.cpp:11690-11697`).
+            let code = if owned.contains(&box_type_id) {
+                BOX_NO_PRIZE
+            } else {
+                BOX_NOT_OWNED
+            };
+            return self.send(framed, &RetailBoxOpened::Failed(code)).await;
+        };
+        let mut grants = Vec::new();
+        if definition.opened_type_id != 0
+            && let Some(opened) = self
+                .catalog
+                .item_definition(ItemTypeId::new(definition.opened_type_id))
+        {
+            grants.push((*opened, 1));
+        }
+        if box_type_id == boxes::PAPEL_BOX
+            && let Some(keys) = self
+                .catalog
+                .item_definition(ItemTypeId::new(boxes::SPINNING_CUBE_KEY))
+        {
+            grants.push((*keys, boxes::PAPEL_BOX_KEYS));
+        }
+        let opened = match self
+            .repository
+            .open_box(BoxOpen {
+                account_id,
+                operation_id,
+                box_type_id: ItemTypeId::new(box_type_id),
+                key_type_id: key.map(ItemTypeId::new),
+                grants,
+                prize: MailAttachment {
+                    item_type_id: prize.type_id,
+                    quantity: prize.quantity,
+                },
+                sender_name: BOX_MAIL_SENDER.to_owned(),
+                message: definition.message.clone().into_bytes(),
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(opened) | EconomyCommit::Replayed(opened)) => opened,
+            Err(error) => {
+                tracing::debug!(?error, box_type_id, "box open refused");
+                let code = match error {
+                    // The repository checks ownership, after any replay; the snapshot only
+                    // tells which of the two items was missing.
+                    EconomyError::NotOwned if key.is_some() && owned.contains(&box_type_id) => {
+                        BOX_NO_KEY
+                    }
+                    EconomyError::NotOwned => BOX_NOT_OWNED,
+                    EconomyError::StackFull => BOX_GRANT_FAILED,
+                    _ => BOX_FAILED,
+                };
+                return self.send(framed, &RetailBoxOpened::Failed(code)).await;
+            }
+        };
+        let wire_id = |id: InventoryItemId| u32::try_from(id.get()).unwrap_or(0);
+        let (keys, left_behind): (Vec<&MailClaimedItem>, Vec<&MailClaimedItem>) = opened
+            .grants
+            .iter()
+            .partition(|grant| grant.item_type_id.get() == boxes::SPINNING_CUBE_KEY);
+        if !left_behind.is_empty() {
+            let unix_time = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            self.send(
+                framed,
+                &RetailCardItemsUpdate {
+                    unix_time: u32::try_from(unix_time).unwrap_or(u32::MAX),
+                    items: left_behind
+                        .iter()
+                        .map(|item| RetailCardItemChange {
+                            item_type_id: item.item_type_id.get(),
+                            inventory_id: wire_id(item.inventory_id),
+                            quantity_before: item.quantity_before,
+                            quantity_after: item.quantity_after,
+                        })
+                        .collect(),
+                },
+            )
+            .await?;
+        }
+        let spent = |item: MailClaimedItem| RetailBoxSpent {
+            item_type_id: item.item_type_id.get(),
+            inventory_id: wire_id(item.inventory_id),
+            quantity_after: u16::try_from(item.quantity_after).unwrap_or(u16::MAX),
+        };
+        let mut spent_items = vec![spent(opened.box_item)];
+        spent_items.extend(opened.key.map(spent));
+        self.send(framed, &RetailBoxSpentItems { items: spent_items })
+            .await?;
+        self.send(
+            framed,
+            &RetailBoxBalances(RetailInventorySlotAssign {
+                items: keys
+                    .iter()
+                    .map(|item| RetailSlotAssignItem {
+                        item_type_id: item.item_type_id.get(),
+                        inventory_slot: wire_id(item.inventory_id),
+                        quantity_after: u16::try_from(item.quantity_after).unwrap_or(u16::MAX),
+                        rental_days: 0,
+                        time_flag: 0,
+                    })
+                    .collect(),
+                pang: opened.pang_balance,
+                cookie: opened.points,
+            }),
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailBoxOpened::Opened {
+                box_type_id,
+                prize_type_id: opened.prize.item_type_id.get(),
+                quantity: opened.prize.quantity,
+            },
+        )
+        .await?;
+        self.push_retail_unread_mail(framed, account_id).await
+    }
+
     async fn send_papel(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -10516,6 +10692,18 @@ where
                 }
                 self.play_retail_scratchy(framed, account_id, operation_id)
                     .await
+            }
+            <RetailBoxOpen as DecodePacket>::OPCODE => {
+                match decode_packet_payload::<RetailBoxOpen>(payload, profile, ServiceKind::Game) {
+                    Ok(request) => {
+                        self.open_retail_box(framed, account_id, operation_id, request.box_type_id)
+                            .await
+                    }
+                    Err(_) => {
+                        self.send(framed, &RetailBoxOpened::Failed(BOX_FAILED))
+                            .await
+                    }
+                }
             }
             <RetailCardExchange as DecodePacket>::OPCODE => {
                 match decode_packet_payload::<RetailCardExchange>(
@@ -12993,6 +13181,17 @@ fn card_slot_operation_id(
 const SCRATCHY_NO_CARD: u32 = 3_000_036;
 /// Scratchy refusal for anything else; K4T's code for a failed grant (`:185`).
 const SCRATCHY_FAILED: u32 = 5;
+/// Box refusals: SuperSS's channel error codes, which go out as their low 16 bits
+/// (`GAME/channel.cpp:11686-11720,11736-11742,11924`, sent at `:12197-12200`).
+const BOX_NOT_OWNED: u32 = 0x0102;
+const BOX_UNKNOWN: u32 = 0x0106;
+const BOX_NO_KEY: u32 = 0x0107;
+const BOX_NO_PRIZE: u32 = 0x0109;
+const BOX_GRANT_FAILED: u32 = 0x0112;
+/// SuperSS's code for any other failure (`channel.cpp:12199`).
+const BOX_FAILED: u32 = 0x0630_0100;
+/// The prize mail's sender, as K4T names it (`Functions/BoxItemCoreSystem.cs:174-177`).
+const BOX_MAIL_SENDER: &str = "@BoxSystem";
 const PAPEL_NO_PANG: u32 = 0x0102;
 /// `0x021B`/`0x026C` fallback refusal (SuperSS `GAME/channel.cpp:15908-15913`).
 const PAPEL_FAILED: u32 = 0x0590_0100;

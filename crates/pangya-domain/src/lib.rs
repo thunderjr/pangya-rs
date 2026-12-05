@@ -1195,6 +1195,47 @@ pub struct PapelPlayed {
     pub points: u64,
 }
 
+/// Open one box: spend it (and its key, when it needs one), file any items the opening itself
+/// gives, and mail the server-drawn prize, once per operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoxOpen {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The box's catalog id.
+    pub box_type_id: ItemTypeId,
+    /// A key spent with the box, when the box needs one.
+    pub key_type_id: Option<ItemTypeId>,
+    /// Items the opening files straight into the inventory, with their quantities.
+    pub grants: Vec<(ItemDefinition, u32)>,
+    /// The prize, delivered by mail.
+    pub prize: MailAttachment,
+    /// Mail sender name.
+    pub sender_name: String,
+    /// Mail body.
+    pub message: Vec<u8>,
+}
+
+/// Durable result of one box opening.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoxOpened {
+    /// The box row, with its quantity afterwards.
+    pub box_item: MailClaimedItem,
+    /// The key row, with its quantity afterwards, when one was spent.
+    pub key: Option<MailClaimedItem>,
+    /// Rows the opening filed, in request order.
+    pub grants: Vec<MailClaimedItem>,
+    /// The mail carrying the prize.
+    pub mail_id: i64,
+    /// The prize mailed.
+    pub prize: MailAttachment,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+    /// Cookie balance afterwards.
+    pub points: u64,
+}
+
 /// Restore one durable club to its catalog maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RepairItem {
@@ -4588,6 +4629,17 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: PapelPlay,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<PapelPlayed>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Opens one box, or exactly replays the committed result. Repositories without durable
+    /// box support reject it.
+    fn open_box(
+        &self,
+        _request: BoxOpen,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<BoxOpened>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))
