@@ -7572,3 +7572,84 @@ async fn mastery_expansions_spend_once_from_the_validated_mastery(pool: PgPool) 
         "one item left of two"
     );
 }
+
+/// Issue #20: a legacy Tiki hand-in credits points and a purchase spends them, each once; a
+/// replay returns the stored trade, and a purchase the points cannot cover is refused.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn legacy_tiki_trades_apply_once_and_refuse_short_points(pool: PgPool) {
+    use pangya_domain::{LegacyTikiOutcome, LegacyTikiTrade, TikiHandIn, TikiPurchase};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("TikiTrader", Some("TikiTrader")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let hat: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 134219776, 'tiki.hat', 1, 'character_part') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("hat");
+    let hand_in = LegacyTikiTrade::HandIn(vec![TikiHandIn {
+        inventory_id: InventoryItemId::new(hat).expect("id"),
+        type_id: 0x0800_0800,
+        quantity: 1,
+        points: 3,
+    }]);
+    let operation = EconomyOperationId::new(Uuid::new_v4());
+    let traded = repository
+        .trade_legacy_tiki(account_id, operation, hand_in.clone())
+        .await
+        .expect("hand in");
+    assert!(matches!(
+        traded,
+        LegacyTikiOutcome::Traded { points: 3, .. }
+    ));
+    assert_eq!(
+        repository
+            .trade_legacy_tiki(account_id, operation, hand_in)
+            .await
+            .expect("replay"),
+        traded
+    );
+    let potion = ItemDefinition {
+        type_id: ItemTypeId::new(0x1800_002c),
+        kind: ItemKind::Consumable,
+        sale: ItemSale::Pang(100),
+        stacking: ItemStacking::Stackable { max_stack: 100 },
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    };
+    let buy = |points| {
+        LegacyTikiTrade::Buy(vec![TikiPurchase {
+            definition: potion,
+            quantity: 5,
+            points,
+        }])
+    };
+    assert_eq!(
+        repository
+            .trade_legacy_tiki(account_id, EconomyOperationId::new(Uuid::new_v4()), buy(4))
+            .await
+            .expect("short"),
+        LegacyTikiOutcome::Refused
+    );
+    let bought = repository
+        .trade_legacy_tiki(account_id, EconomyOperationId::new(Uuid::new_v4()), buy(3))
+        .await
+        .expect("buy");
+    let LegacyTikiOutcome::Traded { changes, points } = bought else {
+        panic!("refused");
+    };
+    assert_eq!((changes[0].after, points), (5, 0));
+    assert_eq!(
+        repository
+            .load_legacy_tiki_points(account_id)
+            .await
+            .expect("points"),
+        0
+    );
+}

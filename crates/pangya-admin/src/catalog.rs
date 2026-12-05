@@ -195,6 +195,7 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "club_workshop_rank_exp" => Ok(CatalogKind::ClubWorkshopRankExp),
         "cut_in_information" => Ok(CatalogKind::CutInInformation),
         "character_mastery" => Ok(CatalogKind::CharacterMastery),
+        "point_shop" => Ok(CatalogKind::PointShop),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -226,6 +227,7 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::ClubWorkshopRankExp => "club_workshop_rank_exp",
         CatalogKind::CutInInformation => "cut_in_information",
         CatalogKind::CharacterMastery => "character_mastery",
+        CatalogKind::PointShop => "point_shop",
     }
 }
 
@@ -275,6 +277,8 @@ mod tests {
             "cut_in_information",
             // Character mastery steps (#17).
             "character_mastery",
+            // Legacy Tiki shop offers (#20).
+            "point_shop",
         ] {
             let kind = parse_kind(name).expect("known kind");
             assert_eq!(kind_text(kind), name);

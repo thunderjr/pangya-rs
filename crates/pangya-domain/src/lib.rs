@@ -5699,6 +5699,54 @@ pub enum CharacterMasteryOutcome {
     Refused,
 }
 
+/// One line handed in at the legacy Tiki shop (client `0x0128`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TikiHandIn {
+    /// The owned row.
+    pub inventory_id: InventoryItemId,
+    /// Its catalog id.
+    pub type_id: u32,
+    /// Units taken.
+    pub quantity: u32,
+    /// Tiki points given for them.
+    pub points: u64,
+}
+
+/// One line bought at the legacy Tiki shop (client `0x0129`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TikiPurchase {
+    /// What is granted.
+    pub definition: ItemDefinition,
+    /// Units granted; one for anything unique.
+    pub quantity: u32,
+    /// Tiki points it costs.
+    pub points: u64,
+}
+
+/// A legacy Tiki shop trade, exactly once per operation id.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LegacyTikiTrade {
+    /// Items for points.
+    HandIn(Vec<TikiHandIn>),
+    /// Points for items.
+    Buy(Vec<TikiPurchase>),
+}
+
+/// Result of a legacy Tiki shop trade.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LegacyTikiOutcome {
+    /// Applied, or the stored result of the same operation.
+    Traded {
+        /// Every row the trade changed.
+        changes: Vec<InventoryQuantityChange>,
+        /// Tiki points afterwards.
+        points: u64,
+    },
+    /// An item is missing, short, equipped or of the wrong kind, the points fall short, or a
+    /// grant does not fit; nothing changed.
+    Refused,
+}
+
 /// How a drawn workshop level-up ends (clients `0x0165` and `0x0166`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClubWorkshopSettle {
@@ -5892,6 +5940,24 @@ pub trait PlayerRepository: Send + Sync {
         _expansion: CharacterMasteryExpansion,
     ) -> RepositoryFuture<'_, Result<CharacterMasteryOutcome, RepositoryError>> {
         Box::pin(std::future::ready(Ok(CharacterMasteryOutcome::Refused)))
+    }
+
+    /// The player's legacy Tiki shop points.
+    fn load_legacy_tiki_points(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<u64, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Applies one legacy Tiki shop trade exactly once (SuperSS-Dev `channel.cpp:14985-15340`).
+    fn trade_legacy_tiki(
+        &self,
+        _account_id: AccountId,
+        _operation_id: EconomyOperationId,
+        _trade: LegacyTikiTrade,
+    ) -> RepositoryFuture<'_, Result<LegacyTikiOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(LegacyTikiOutcome::Refused)))
     }
 
     /// Keeps or undoes a drawn workshop point (SuperSS-Dev `channel.cpp:10249-10443`).

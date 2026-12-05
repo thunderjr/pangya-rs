@@ -149,6 +149,7 @@ class AuthorClientIffTests(unittest.TestCase):
                 "ClubSetWorkShopRankUpExp.iff": 28,
                 "CutinInfomation.iff": 208,
                 "CharacterMastery.iff": 60,
+                "PointShop.iff": 20,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":

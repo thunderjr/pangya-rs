@@ -133,8 +133,11 @@ SERVER_TABLE_KINDS = {
     "CutinInfomation.iff": "cut_in_information",
     # Character mastery steps (client 0x0187, issue #17): what each mastery slot needs. Several
     # rows per character, kept by position.
-    # Twenty-five tables, under the server's 48-file manifest bound.
     "CharacterMastery.iff": "character_mastery",
+    # Legacy Tiki shop offers (client 0x0129, issue #20): what Tiki points buy. Its type ids are
+    # the offered items', so the server keeps it by position.
+    # Twenty-six tables, under the server's 48-file manifest bound.
+    "PointShop.iff": "point_shop",
 }
 
 

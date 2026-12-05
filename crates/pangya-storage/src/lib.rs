@@ -62,6 +62,7 @@ mod papel;
 mod quests;
 mod shop_bundles;
 mod statistics;
+mod tiki;
 
 /// Embedded forward-only PostgreSQL migrations.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -3128,6 +3129,22 @@ impl PlayerRepository for PgRepository {
         expansion: pangya_domain::CharacterMasteryExpansion,
     ) -> RepositoryFuture<'_, Result<pangya_domain::CharacterMasteryOutcome, RepositoryError>> {
         Box::pin(self.observed(self.expand_character_mastery_inner(expansion)))
+    }
+
+    fn load_legacy_tiki_points(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<u64, RepositoryError>> {
+        Box::pin(self.observed(self.load_legacy_tiki_points_inner(account_id)))
+    }
+
+    fn trade_legacy_tiki(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        trade: pangya_domain::LegacyTikiTrade,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::LegacyTikiOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.trade_legacy_tiki_inner(account_id, operation_id, trade)))
     }
 
     fn refresh_daily_quests(
