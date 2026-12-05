@@ -13422,6 +13422,145 @@ async fn game_retail_papel_shuffle_and_big_papel_pay_draw_and_grant_once(pool: P
     assert!(task.await.expect("join").is_ok());
 }
 
+/// A client-schema catalog whose only Scratchy prizes are two consumables, plus the Scratchy
+/// card `0x1A0000A3`.
+fn scratchy_catalog() -> Catalog {
+    let base = std::env::temp_dir().join(format!("pangya-e2e-scratchy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let record = |type_id: u32, size: usize| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &stat_client_table(&base, filename, kind, 16, &[record(type_id, 16)]);
+    }
+    let consumables = [0x1800_000b_u32, 0x1800_0006, 0x1a00_00a3].map(|type_id| {
+        let mut consumable = record(type_id, 208);
+        consumable[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&100_u32.to_le_bytes());
+        consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        consumable
+    });
+    manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("scratchy catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+    catalog
+}
+
+/// Issue #13: the Scratchy menu opens with `0x01EB`; a card reveals one prize, answered with
+/// `0x0216` (card spent, prize added) then `0x00DD`; a replay grants nothing twice; without a
+/// card `0x00DD` carries K4T's 3000036; any serial gets `0x00DE` 2500118. Nothing disconnects.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
+    let owner = create_account(&pool, "ScratchyPlayer", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            scratchy_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("scratchy service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account, "ScratchyPlayer").await;
+    let card_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 436207779, 'e2e.scratchy.card', 2, 'consumable') RETURNING id",
+    )
+    .bind(account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("card");
+    let quantity_of = |pool: PgPool, type_ids: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT COALESCE(sum(quantity), 0)::bigint FROM inventory_items \
+             WHERE account_id = $1 AND item_type_id IN ({type_ids})"
+        ))
+        .bind(account.get())
+        .fetch_one(&pool)
+        .await
+        .expect("quantity")
+    };
+    let word =
+        |body: &[u8], at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("u32"));
+
+    send_packet(&mut stream, key, 3, 0x012a, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x01eb, vec![0; 5]));
+
+    send_packet(&mut stream, key, 4, 0x0070, &[]).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216);
+    assert_eq!(word(&update, 4), 2, "card and prize");
+    assert_eq!(&update[9..13], &0x1a00_00a3_u32.to_le_bytes(), "card first");
+    let (opcode, result) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00dd);
+    assert_eq!(result.len(), 8 + 20);
+    assert_eq!((word(&result, 0), word(&result, 4)), (0, 1));
+    let (prize, prize_id, won) = (word(&result, 12), word(&result, 16), word(&result, 20));
+    assert!([0x1800_000b, 0x1800_0006].contains(&prize));
+    assert!(prize_id > 0 && i64::from(prize_id) != card_id);
+    assert!(won == 1 || (prize == 0x1800_0006 && won == 5));
+    let prizes = "402653195, 402653190";
+    assert_eq!(quantity_of(pool.clone(), prizes).await, i64::from(won));
+    assert_eq!(quantity_of(pool.clone(), "436207779").await, 1);
+
+    // The same frame again: the same prize, nothing spent or granted twice.
+    send_packet(&mut stream, key, 4, 0x0070, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await, (0x00dd, result));
+    assert_eq!(quantity_of(pool.clone(), prizes).await, i64::from(won));
+    assert_eq!(quantity_of(pool.clone(), "436207779").await, 1);
+
+    // The last card, then none: refused with K4T's code.
+    send_packet(&mut stream, key, 5, 0x0070, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00dd);
+    assert_eq!(quantity_of(pool.clone(), "436207779").await, 0);
+    send_packet(&mut stream, key, 6, 0x0070, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x00dd, 3_000_036_u32.to_le_bytes().to_vec())
+    );
+
+    let mut serial = 13_u32.to_le_bytes().to_vec();
+    serial.extend_from_slice(b"ABCDEFGHIJKLM");
+    send_packet(&mut stream, key, 7, 0x0071, &serial).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x00de, 2_500_118_u32.to_le_bytes().to_vec())
+    );
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// The owner's playtest: caddies, mascots and hair dyes failed with "db error". Over the
 /// encrypted wire every kind the shop sells is bought once, each answered like any purchase
 /// (`0x00c8`, `0x0096`, `0x00aa`, `0x0068 {0}`): a monthly caddie arrives with thirty days, a
