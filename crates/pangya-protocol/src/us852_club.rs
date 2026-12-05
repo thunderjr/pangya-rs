@@ -264,17 +264,9 @@ pub struct RetailClubWorkshopStatus {
     pub recovery: u32,
 }
 
-impl EncodePacket for RetailClubWorkshopStatus {
-    const OPCODE: u16 = 0x0216;
-
-    fn encode(
-        &self,
-        writer: &mut PacketWriter,
-        profile: &CompatibilityProfile,
-    ) -> Result<(), PacketEncodeError> {
-        profile.require_us852()?;
-        writer.u32_le(self.status_date_unix_time);
-        writer.u32_le(1);
+impl RetailClubWorkshopStatus {
+    /// The 73 bytes of one entry: subtype `0xCC`, then the 72-byte body.
+    fn encode_entry(&self, writer: &mut PacketWriter) {
         writer.u8(0xCC);
         writer.u32_le(self.type_id);
         writer.u32_le(self.club_id);
@@ -290,6 +282,258 @@ impl EncodePacket for RetailClubWorkshopStatus {
         writer.u8(self.level);
         writer.u32_le(self.rank);
         writer.u32_le(self.recovery);
+    }
+}
+
+impl EncodePacket for RetailClubWorkshopStatus {
+    const OPCODE: u16 = 0x0216;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(self.status_date_unix_time);
+        writer.u32_le(1);
+        self.encode_entry(writer);
+        Ok(())
+    }
+}
+
+/// Client `0x0167`: rank a club set up with its mastery, optionally steering the stat with
+/// cards (`channel.cpp:10452-10462`: `item_typeid:u32, qntd:u16, clubset_id:i32`, the same
+/// layout as `0x0164`). `quantity` is the number of cards, zero for none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailWorkshopRankUp {
+    /// Card catalog id, ignored without cards.
+    pub card_type_id: u32,
+    /// Cards spent; also which stat the rank-up raises.
+    pub quantity: u16,
+    /// Club set inventory id.
+    pub club_id: u32,
+}
+
+impl DecodePacket for RetailWorkshopRankUp {
+    const OPCODE: u16 = 0x0167;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        let card_type_id = reader.u32_le()?;
+        let quantity = reader.u16_le()?;
+        let club_id = reader.u32_le()?;
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("workshop rank-up has trailing bytes"));
+        }
+        Ok(Self {
+            card_type_id,
+            quantity,
+            club_id,
+        })
+    }
+}
+
+/// SuperSS-Dev's default refusal codes for the rank-up and transform answers
+/// (`channel.cpp:10716`, `:10845`, `:10895`).
+pub mod rank_refusal {
+    /// `0x0240`: the rank-up failed.
+    pub const RANK_UP: u32 = 0x0530_0350;
+    /// `0x0242`: the transform failed.
+    pub const TRANSFORM: u32 = 0x0530_0450;
+    /// `0x0243`: the decline failed.
+    pub const DECLINE: u32 = 0x0530_0400;
+}
+
+/// Server `0x0240`: a rank-up raised `stat` on `club_id` (`channel.cpp:10697-10703`), or an
+/// error code alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailWorkshopRanked {
+    /// `0:u32, stat:u32, clubset_id:i32`.
+    Ranked {
+        /// Stat index.
+        stat: u32,
+        /// Club set inventory id.
+        club_id: u32,
+    },
+    /// Error code alone.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailWorkshopRanked {
+    const OPCODE: u16 = 0x0240;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Ranked { stat, club_id } => {
+                writer.u32_le(0);
+                writer.u32_le(*stat);
+                writer.u32_le(*club_id);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
+        Ok(())
+    }
+}
+
+/// Server `0x0241`, empty: the rank-up may transform the set; the client asks the player
+/// (`channel.cpp:10685-10689`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailWorkshopTransformOffer;
+
+impl EncodePacket for RetailWorkshopTransformOffer {
+    const OPCODE: u16 = 0x0241;
+
+    fn encode(
+        &self,
+        _writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        Ok(())
+    }
+}
+
+/// Server `0x0242`: the set became `type_id`, row `club_id` (`channel.cpp:10827-10833`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailWorkshopTransformed {
+    /// `0:u32, typeid:u32, id:i32`.
+    Transformed {
+        /// The special set's catalog id.
+        type_id: u32,
+        /// Its inventory id.
+        club_id: u32,
+    },
+    /// Error code alone.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailWorkshopTransformed {
+    const OPCODE: u16 = 0x0242;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Transformed { type_id, club_id } => {
+                writer.u32_le(0);
+                writer.u32_le(*type_id);
+                writer.u32_le(*club_id);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
+        Ok(())
+    }
+}
+
+/// Server `0x0243`: the transform was declined, the ranked set stays (`channel.cpp:10877-10884`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailWorkshopTransformDeclined {
+    /// `0:u32, stat:u32, clubset_id:u32`.
+    Declined {
+        /// Stat the rank-up raised.
+        stat: u32,
+        /// Club set inventory id.
+        club_id: u32,
+    },
+    /// Error code alone.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailWorkshopTransformDeclined {
+    const OPCODE: u16 = 0x0243;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        match self {
+            Self::Declined { stat, club_id } => {
+                writer.u32_le(0);
+                writer.u32_le(*stat);
+                writer.u32_le(*club_id);
+            }
+            Self::Refused(code) => writer.u32_le(*code),
+        }
+        Ok(())
+    }
+}
+
+/// One entry of [`RetailClubItemsUpdate`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailClubItemEntry {
+    /// A plain item row's quantity change, subtype `0x02` (50 bytes).
+    Item {
+        /// Catalog id.
+        type_id: u32,
+        /// Inventory id.
+        id: u32,
+        /// Units before.
+        before: u32,
+        /// Units after.
+        after: u32,
+    },
+    /// A club set's workshop state, subtype `0xCC` (72 bytes).
+    Workshop(RetailClubWorkshopStatus),
+}
+
+/// Server `0x0216` with several entries, in the order SuperSS-Dev sends them after a rank-up
+/// (the cards, then the set; `channel.cpp:10614-10633`) or a transform (the old set, then the
+/// new one; `:10800-10818`). Each entry's time is ignored: the packet's is used.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailClubItemsUpdate {
+    /// UTC Unix time.
+    pub unix_time: u32,
+    /// Entries.
+    pub entries: Vec<RetailClubItemEntry>,
+}
+
+impl EncodePacket for RetailClubItemsUpdate {
+    const OPCODE: u16 = 0x0216;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(self.unix_time);
+        writer.u32_le(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
+        for entry in &self.entries {
+            match entry {
+                RetailClubItemEntry::Item {
+                    type_id,
+                    id,
+                    before,
+                    after,
+                } => {
+                    writer.u8(0x02);
+                    writer.u32_le(*type_id);
+                    writer.u32_le(*id);
+                    writer.u32_le(0);
+                    writer.u32_le(*before);
+                    writer.u32_le(*after);
+                    let delta = i64::from(*after) - i64::from(*before);
+                    writer.u32_le(i32::try_from(delta).unwrap_or(0).cast_unsigned());
+                    writer.bytes(&[0; 25]);
+                }
+                RetailClubItemEntry::Workshop(status) => status.encode_entry(writer),
+            }
+        }
         Ok(())
     }
 }
@@ -436,5 +680,88 @@ mod tests {
             ),
             words(&[0x0530_0200])
         );
+    }
+
+    #[test]
+    fn rank_up_replies_and_multi_entry_updates_encode() {
+        let profile = CompatibilityProfile::US_852;
+        let words = |values: &[u32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let body = |payload: zeroize::Zeroizing<Vec<u8>>| payload.to_vec();
+        assert_eq!(
+            body(
+                encode_packet_payload(
+                    &RetailWorkshopRanked::Ranked {
+                        stat: 2,
+                        club_id: 9
+                    },
+                    &profile
+                )
+                .expect("encodes")
+            ),
+            words(&[0, 2, 9])
+        );
+        assert!(
+            body(encode_packet_payload(&RetailWorkshopTransformOffer, &profile).expect("encodes"))
+                .is_empty()
+        );
+        assert_eq!(
+            body(
+                encode_packet_payload(
+                    &RetailWorkshopTransformed::Transformed {
+                        type_id: 0x1000_005d,
+                        club_id: 10
+                    },
+                    &profile
+                )
+                .expect("encodes")
+            ),
+            words(&[0, 0x1000_005d, 10])
+        );
+        assert_eq!(
+            body(
+                encode_packet_payload(
+                    &RetailWorkshopTransformDeclined::Refused(rank_refusal::DECLINE),
+                    &profile
+                )
+                .expect("encodes")
+            ),
+            words(&[0x0530_0400])
+        );
+        let status = RetailClubWorkshopStatus {
+            status_date_unix_time: 0,
+            type_id: 0x1000_0001,
+            club_id: 9,
+            stats: [0; 5],
+            mastery: 0,
+            level: 0,
+            rank: 1,
+            recovery: 0,
+        };
+        let update = body(
+            encode_packet_payload(
+                &RetailClubItemsUpdate {
+                    unix_time: 1,
+                    entries: vec![
+                        RetailClubItemEntry::Item {
+                            type_id: 0x7c80_0001,
+                            id: 4,
+                            before: 2,
+                            after: 1,
+                        },
+                        RetailClubItemEntry::Workshop(status),
+                    ],
+                },
+                &profile,
+            )
+            .expect("encodes"),
+        );
+        assert_eq!(update.len(), 8 + 50 + 73);
+        assert_eq!(&update[4..8], &2_u32.to_le_bytes());
+        assert_eq!(update[8 + 50], 0xCC);
     }
 }
