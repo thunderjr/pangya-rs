@@ -4649,6 +4649,67 @@ pub struct GiftRecipient {
     pub nickname: String,
 }
 
+/// Days one monthly fee employs a caddie (SuperSS-Dev `item_manager.cpp:477-478`,
+/// `channel.cpp:5720`).
+pub const CADDIE_EMPLOYMENT_DAYS: u32 = 30;
+
+/// One owned caddie and its employment state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnedCaddie {
+    /// Inventory row.
+    pub id: InventoryItemId,
+    /// `Caddie.iff` catalog id.
+    pub type_id: u32,
+    /// Employed by the month: it goes on holiday when [`Self::employed_until`] passes.
+    pub monthly: bool,
+    /// End of the paid month; `None` for a permanent caddie.
+    pub employed_until: Option<SystemTime>,
+    /// The player wants a notice before the holiday.
+    pub holiday_notice: bool,
+    /// Level.
+    pub level: u8,
+    /// Experience.
+    pub experience: u32,
+}
+
+impl OwnedCaddie {
+    /// Whole days of employment left at `now`: zero once the holiday began, at least one while
+    /// any time remains (SuperSS-Dev `CaddieInfoEx::updateEndDate`,
+    /// `Game Server/TYPE/pangya_game_st.h:1116-1125`).
+    #[must_use]
+    pub fn days_left(&self, now: SystemTime) -> u16 {
+        let Some(until) = self.employed_until else {
+            return 0;
+        };
+        match until.duration_since(now) {
+            Ok(left) if !left.is_zero() => {
+                u16::try_from((left.as_secs() / 86_400).max(1)).unwrap_or(u16::MAX)
+            }
+            _ => 0,
+        }
+    }
+
+    /// On holiday: a monthly caddie whose paid month ended.
+    #[must_use]
+    pub fn on_holiday(&self, now: SystemTime) -> bool {
+        self.monthly && self.employed_until.is_none_or(|until| until <= now)
+    }
+}
+
+/// Result of paying a caddie's monthly fee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaddieFeeOutcome {
+    /// Paid: employed for another month from now.
+    Paid {
+        /// The caddie after payment.
+        caddie: OwnedCaddie,
+        /// Pang balance after the fee.
+        pang_balance: u64,
+    },
+    /// Not the player's monthly caddie, or not enough pang; nothing changed.
+    Refused,
+}
+
 /// Durable player projections and bounded social history.
 pub trait PlayerRepository: Send + Sync {
     /// Loads one coherent active/complete player bootstrap snapshot by authenticated account ID.
@@ -4663,6 +4724,39 @@ pub trait PlayerRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<RecentPlayer>, RepositoryError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Loads the player's caddies, first giving every caddie row without employment state its
+    /// state: monthly (`monthly_fees` names a fee) employed for [`CADDIE_EMPLOYMENT_DAYS`] from
+    /// when it was acquired, permanent otherwise. A monthly caddie on holiday is unequipped, as
+    /// SuperSS-Dev does at login (`Game Server/SESSION/player_manager.cpp:395-425`).
+    fn refresh_caddies(
+        &self,
+        _account_id: AccountId,
+        _monthly_fees: BTreeMap<u32, u32>,
+    ) -> RepositoryFuture<'_, Result<Vec<OwnedCaddie>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Pays a monthly caddie's fee: debits `fee` pang and employs it for
+    /// [`CADDIE_EMPLOYMENT_DAYS`] from now (`Game Server/GAME/channel.cpp:5675-5776`).
+    fn pay_caddie_fee(
+        &self,
+        _account_id: AccountId,
+        _caddie_id: InventoryItemId,
+        _fee: u32,
+    ) -> RepositoryFuture<'_, Result<CaddieFeeOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(CaddieFeeOutcome::Refused)))
+    }
+
+    /// Sets a monthly caddie's holiday notice flag; anything else changes nothing.
+    fn set_caddie_holiday_notice(
+        &self,
+        _account_id: AccountId,
+        _caddie_id: InventoryItemId,
+        _notice: bool,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Records one encounter, retaining at most [`MAX_RECENT_PLAYERS`] newest distinct accounts.

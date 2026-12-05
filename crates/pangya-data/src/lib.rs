@@ -184,6 +184,12 @@ pub const CLIENT_PAK_QUEST_STUFF_ENTRIES_OFFSET: usize = 0xa8;
 /// Entry slots in a `QuestStuff.iff` record.
 pub const CLIENT_QUEST_STUFF_SLOTS: usize = 5;
 
+/// Record width of the PAK `Caddie.iff`: SuperSS-Dev's `IFF::Caddie` after a 168-byte base,
+/// `valor_mensal` first (`Projeto IOCP/TYPE/data_iff.h:620-626`).
+pub const CLIENT_PAK_CADDIE_RECORD_BYTES: usize = 224;
+/// PAK `Caddie.iff`: the monthly fee in pang (`valor_mensal`), zero for a permanent caddie.
+pub const CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET: usize = 0xa8;
+
 /// One daily quest definition read from `QuestItem.iff`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuestDefinition {
@@ -696,6 +702,26 @@ impl Catalog {
         })
     }
 
+    /// Every caddie with a monthly fee, by catalog id (`Caddie.iff` `valor_mensal`).
+    ///
+    /// SuperSS-Dev employs such a caddie by the month (`Game Server/GAME/item_manager.cpp:477-488`).
+    /// Only the PAK record width is known; any other width yields no fees, so its caddies are
+    /// permanent rather than charged a guessed amount.
+    #[must_use]
+    pub fn caddie_monthly_fees(&self) -> BTreeMap<u32, u32> {
+        self.0
+            .records
+            .get(&CatalogKind::Caddie)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|record| record_width(record) == CLIENT_PAK_CADDIE_RECORD_BYTES)
+            .filter_map(|record| {
+                let fee = record_word(record, CLIENT_PAK_CADDIE_MONTHLY_FEE_OFFSET)?;
+                (fee > 0).then_some((record.type_id.get(), fee))
+            })
+            .collect()
+    }
+
     /// Every daily quest the server may offer, in catalog order.
     ///
     /// SuperSS-Dev offers rows whose type id's third byte is below `0x40`
@@ -869,7 +895,15 @@ impl Catalog {
             let is_ball = self.contains(CatalogKind::Ball, item.item_type_id);
             let is_consumable = self.contains(CatalogKind::Consumable, item.item_type_id);
             let is_part = self.contains(CatalogKind::CharacterPart, item.item_type_id);
-            if !is_club && !is_ball && !is_consumable && !is_part {
+            // Any catalog item may be owned: a caddie, mascot, card or other shop row from the
+            // widened families is as legitimate as a club. Only an id the catalog does not know
+            // at all is a binding fault.
+            if !is_club
+                && !is_ball
+                && !is_consumable
+                && !is_part
+                && self.item_definition(item.item_type_id).is_none()
+            {
                 return Err(CatalogError::Binding);
             }
             if snapshot.equipment.club_item_id == Some(item.id) && !is_club {

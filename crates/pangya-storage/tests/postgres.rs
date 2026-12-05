@@ -6079,3 +6079,147 @@ async fn daily_quest_reward_requires_completion_and_is_atomic(pool: PgPool) {
         "a claimed quest is gone, so it cannot pay twice"
     );
 }
+
+/// Issue #19: caddies get employment state on first sight, a monthly caddie whose month ran out
+/// comes off its owner, and paying its fee debits pang once, employs it for thirty days from now
+/// and is ledgered; anything but the owner's monthly caddie with enough pang is refused unchanged.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn caddie_employment_expires_unequips_and_renews(pool: PgPool) {
+    use pangya_domain::{CaddieFeeOutcome, InventoryItemId};
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("CaddieBoss", Some("CaddieBoss")))
+        .await
+        .expect("account");
+    let stranger = repository
+        .create_operator_account(account("CaddieStranger", Some("CaddieStranger")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let insert = |account: i64, type_id: i64, key: &'static str, age_days: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO inventory_items \
+                 (account_id, item_type_id, starter_key, quantity, inventory_class, created_at) \
+                 VALUES ($1, $2, $3, 1, 'caddie', now() - make_interval(days => $4)) RETURNING id",
+            )
+            .bind(account)
+            .bind(type_id)
+            .bind(key)
+            .bind(age_days)
+            .fetch_one(&pool)
+            .await
+            .expect("caddie row")
+        }
+    };
+    // Pippin is monthly and bought 31 days ago; Papel is permanent.
+    let pippin = insert(account_id.get(), 0x1c00_0010, "caddie.pippin", 31).await;
+    let papel = insert(account_id.get(), 0x1c00_0000, "caddie.papel", 40).await;
+    let theirs = insert(stranger.account.id.get(), 0x1c00_0010, "caddie.theirs", 1).await;
+    sqlx::query(
+        "INSERT INTO player_equipment_slots \
+         (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'caddie', 0, $2, $3)",
+    )
+    .bind(account_id.get())
+    .bind(pippin)
+    .bind(0x1c00_0010_i64)
+    .execute(&pool)
+    .await
+    .expect("equip");
+    sqlx::query("UPDATE profiles SET pang = 50000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let fees = std::collections::BTreeMap::from([(0x1c00_0010_u32, 30_000_u32)]);
+
+    let caddies = repository
+        .refresh_caddies(account_id, fees.clone())
+        .await
+        .expect("refresh");
+    assert_eq!(caddies.len(), 2);
+    let now = SystemTime::now();
+    let monthly = caddies
+        .iter()
+        .find(|c| c.id.get() == pippin)
+        .expect("pippin");
+    assert!(monthly.monthly && monthly.on_holiday(now));
+    assert_eq!(monthly.days_left(now), 0);
+    let permanent = caddies.iter().find(|c| c.id.get() == papel).expect("papel");
+    assert!(!permanent.monthly && permanent.employed_until.is_none());
+    let equipped: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_equipment_slots WHERE account_id = $1 AND slot_family = 'caddie'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("slots");
+    assert_eq!(equipped, 0, "a caddie on holiday comes off");
+
+    let id = |value: i64| InventoryItemId::new(value).expect("id");
+    for (caddie, fee) in [
+        (papel, 30_000),
+        (theirs, 30_000),
+        (pippin, 0),
+        (pippin, 60_000),
+    ] {
+        assert_eq!(
+            repository
+                .pay_caddie_fee(account_id, id(caddie), fee)
+                .await
+                .expect("refusal"),
+            CaddieFeeOutcome::Refused
+        );
+    }
+    let CaddieFeeOutcome::Paid {
+        caddie,
+        pang_balance,
+    } = repository
+        .pay_caddie_fee(account_id, id(pippin), 30_000)
+        .await
+        .expect("pay")
+    else {
+        panic!("the fee is paid");
+    };
+    assert_eq!(pang_balance, 20_000);
+    assert_eq!(caddie.days_left(SystemTime::now()), 29);
+    assert!(!caddie.on_holiday(SystemTime::now()));
+    let (payments, pang): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM caddie_fee_payments WHERE account_id = $1), \
+                (SELECT pang FROM profiles WHERE account_id = $1)",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("ledger");
+    assert_eq!((payments, pang), (1, 20_000));
+
+    repository
+        .set_caddie_holiday_notice(account_id, id(pippin), true)
+        .await
+        .expect("notice");
+    repository
+        .set_caddie_holiday_notice(account_id, id(papel), true)
+        .await
+        .expect("permanent notice is ignored");
+    let caddies = repository
+        .refresh_caddies(account_id, fees)
+        .await
+        .expect("reload");
+    assert!(
+        caddies
+            .iter()
+            .find(|c| c.id.get() == pippin)
+            .expect("pippin")
+            .holiday_notice
+    );
+    assert!(
+        !caddies
+            .iter()
+            .find(|c| c.id.get() == papel)
+            .expect("papel")
+            .holiday_notice
+    );
+}
