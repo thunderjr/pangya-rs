@@ -151,7 +151,7 @@ pub use us852_bootstrap::{
     MAX_SERVER_CHANNELS, PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES,
     RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter, RetailClubSetState,
     RetailCourseStatistics, RetailEquipment, RetailGameAuth, RetailInventoryClass,
-    RetailInventoryItem, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
+    RetailInventoryItem, RetailLevelUp, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
     RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };

@@ -19,6 +19,10 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod player_level;
+
+pub use player_level::{MAX_PLAYER_LEVEL, PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
+
 /// Failure converting a database or external identifier into a domain ID.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum IdError {
@@ -548,8 +552,16 @@ pub struct Profile {
     pub pang: u64,
     /// Nonnegative point balance.
     pub points: u64,
-    /// Nonnegative experience.
+    /// Nonnegative lifetime experience total.
     pub experience: u64,
+}
+
+impl Profile {
+    /// The level this profile's experience reaches.
+    #[must_use]
+    pub fn level(&self) -> PlayerLevel {
+        PlayerLevel::from_total_experience(self.experience)
+    }
 }
 
 /// Authentication projection loaded by normalized username.
@@ -4126,7 +4138,8 @@ pub struct AdminAccountSummary {
     pub role: AccountRole,
     /// Progress through first-login setup.
     pub setup_state: SetupState,
-    /// Rank. There is no separate level column; the retail wire hardcodes level 1.
+    /// Persisted player level (`profiles.rank`), kept equal to the level [`PlayerLevel`]
+    /// derives from `experience`.
     pub rank: u32,
     /// Accumulated experience.
     pub experience: u64,
@@ -6945,12 +6958,20 @@ pub struct MemberCard {
     pub club_set_iff_id: u32,
     /// Equipped ball's catalog id.
     pub comet_iff_id: u32,
-    /// Accumulated experience.
+    /// Lifetime experience total.
     pub experience: u32,
     /// Pang balance.
     pub pang: u64,
     /// Equipped character's durable stat levels and mastery.
     pub character_progress: CharacterProgress,
+}
+
+impl MemberCard {
+    /// The level this member's experience reaches.
+    #[must_use]
+    pub fn level(&self) -> PlayerLevel {
+        PlayerLevel::from_total_experience(u64::from(self.experience))
+    }
 }
 
 /// Immutable public member projection.

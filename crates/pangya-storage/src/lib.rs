@@ -32,7 +32,7 @@ use pangya_domain::{
     MatchRepositoryError, MatchResultKey, MessageEligibilityRepository, MyRoomFurniture,
     MyRoomProjection, NewAccount, NewHandover, NewMessageEligibility, Nickname,
     NoopStorageObserver, NormalizedNickname, NormalizedUsername, OfflineNote, OfflineNoteClaim,
-    OfflineNoteCommit, OfflineNoteRequest, PlayerRepository, PlayerSnapshot, Profile,
+    OfflineNoteCommit, OfflineNoteRequest, PlayerLevel, PlayerRepository, PlayerSnapshot, Profile,
     PurchaseRequest, PurchaseResult, RecentPlayer, RepairItem, RepairItemResult, RepositoryError,
     RepositoryFuture, RetailEquipmentChange, RetailEquipmentState, ServerBalances, ServiceKind,
     SetupState, SoloMatchResult, StarterGrant, StarterKey, StorageFault, StorageFaulted,
@@ -1216,13 +1216,14 @@ impl PgRepository {
             .map_err(|_| MatchRepositoryError::BalanceOverflow)?;
 
         let updated = sqlx::query!(
-            "UPDATE profiles SET pang = $2, experience = $3, updated_at = now() \
+            "UPDATE profiles SET pang = $2, experience = $3, rank = $6, updated_at = now() \
              WHERE account_id = $1 AND pang = $4 AND experience = $5",
             request.account_id().get(),
             new_pang,
             new_experience,
             old_pang,
-            old_experience
+            old_experience,
+            persisted_level(new_experience)
         )
         .execute(&mut *transaction)
         .await
@@ -1598,13 +1599,15 @@ impl PgRepository {
 
             if reward.pang() != 0 || reward.experience() != 0 {
                 let updated = sqlx::query!(
-                    "UPDATE profiles SET pang = $2, experience = $3, updated_at = now() \
+                    "UPDATE profiles SET pang = $2, experience = $3, rank = $6, \
+                            updated_at = now() \
                      WHERE account_id = $1 AND pang = $4 AND experience = $5",
                     account_id,
                     new_pang,
                     new_experience,
                     old_pang,
-                    old_experience
+                    old_experience,
+                    persisted_level(new_experience)
                 )
                 .execute(&mut *transaction)
                 .await
@@ -3745,6 +3748,14 @@ struct CharacterRow {
     stat_accuracy: i16,
     stat_spin: i16,
     stat_curve: i16,
+}
+
+/// The level stored in `profiles.rank` for an experience total. The references persist the
+/// level beside the experience (SuperSS-Dev `CmdUpdateLevelAndExp`, `player_info.cpp:2130`;
+/// K4T `EXPCoreSystem.cs:69`); here it is kept equal to what the total derives, so readers
+/// may use either.
+fn persisted_level(experience: i64) -> i32 {
+    i32::from(PlayerLevel::from_total_experience(u64::try_from(experience).unwrap_or(0)).level)
 }
 
 /// Decodes the five stat columns and mastery into the domain projection.

@@ -169,15 +169,19 @@ where
 
     /// Validates a `0x0158` request against its recipe: every recipe slot is named in order
     /// with the recipe's item (`channel.cpp:7010-7014`), the recipe is active and in its date
-    /// window, and the grant is drawn or fixed (`:7077-7120`). The player's level is not
-    /// checked: this server does not hold one yet.
-    fn magic_box_exchange(&self, request: &RetailMagicBoxExchange) -> Option<MagicBoxExchange> {
+    /// window, the player has reached its level (`:7022`), and the grant is drawn or fixed
+    /// (`:7077-7120`).
+    fn magic_box_exchange(
+        &self,
+        request: &RetailMagicBoxExchange,
+        player_level: u8,
+    ) -> Option<MagicBoxExchange> {
         if !(1..=MAX_MAGIC_BOX_EXCHANGES).contains(&request.exchanges) {
             return None;
         }
         let recipe = self.catalog.magic_box_recipe(request.recipe)?;
         let now = i64::from(unix_seconds(self.clock.now()));
-        if !recipe.active || !recipe.available_at(now) {
+        if !recipe.active || !recipe.available_at(now) || u32::from(player_level) < recipe.level {
             return None;
         }
         let wanted: Vec<_> = recipe
@@ -237,7 +241,11 @@ where
         ) else {
             return self.send(framed, &refused).await;
         };
-        let Some(exchange) = self.magic_box_exchange(&request) else {
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return self.send(framed, &refused).await;
+        };
+        let Some(exchange) = self.magic_box_exchange(&request, snapshot.profile.level().level)
+        else {
             tracing::debug!(recipe = request.recipe, "magic box exchange refused");
             return self.send(framed, &refused).await;
         };

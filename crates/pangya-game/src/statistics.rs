@@ -11,7 +11,9 @@
 //! Field meanings follow SuperSS-Dev's `UserInfo` and `Game::requestSaveInfo`
 //! (`Server Lib/Game Server/TYPE/pangya_game_st.h:614-735`, `GAME/game.cpp:1267-1330`).
 
-use pangya_domain::{MatchStatisticsDelta, PlayerStatistics, StrokeCompletion, StrokePlayerResult};
+use pangya_domain::{
+    MatchStatisticsDelta, PlayerLevel, PlayerStatistics, StrokeCompletion, StrokePlayerResult,
+};
 use pangya_protocol::{RetailMatchStatisticsReport, RetailPlayerStatistics, RetailYards};
 
 /// Longest believable single shot, in yards. Also bounds total travel per stroke.
@@ -113,7 +115,7 @@ fn narrow(value: u64) -> u32 {
 #[must_use]
 pub fn retail_statistics(
     totals: &PlayerStatistics,
-    experience: u32,
+    level: PlayerLevel,
     pang: u64,
 ) -> RetailPlayerStatistics {
     RetailPlayerStatistics {
@@ -135,8 +137,10 @@ pub fn retail_statistics(
         putt_ins: narrow(totals.putt_ins),
         longest_putt: RetailYards::new(totals.best_long_putt),
         longest_chip_in: RetailYards::new(totals.best_chip_in),
-        experience,
-        level: 0,
+        // The record carries the experience within the level, as SuperSS-Dev's `UserInfo`
+        // does (`player_info.cpp:2093-2118`), and the level as its rank byte.
+        experience: level.experience,
+        level: level.level,
         total_score: i32::try_from(totals.score).unwrap_or(if totals.score < 0 {
             i32::MIN
         } else {
@@ -305,7 +309,8 @@ mod tests {
             bunkers: u64::from(u32::MAX),
             ..PlayerStatistics::default()
         };
-        let record = retail_statistics(&totals, 900, 1_500);
+        // 900 total: Rookie F..A take 390, Beginner E 105, D 125, C 145; 135 into Beginner B.
+        let record = retail_statistics(&totals, PlayerLevel::from_total_experience(900), 1_500);
         assert_eq!(
             (
                 record.total_shots,
@@ -318,6 +323,9 @@ mod tests {
         assert_eq!((record.games_played, record.games_quit), (2, 1));
         assert_eq!(record.longest_drive.get(), 260.0);
         assert_eq!(record.bunkers, u16::MAX);
-        assert_eq!((record.experience, record.pang), (900, 1_500));
+        assert_eq!(
+            (record.experience, record.level, record.pang),
+            (135, 9, 1_500)
+        );
     }
 }

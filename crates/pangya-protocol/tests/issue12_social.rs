@@ -331,6 +331,7 @@ fn stats_request() -> UserStatisticsInfoResponse {
         request_type: 5,
         user_id: 7,
         experience: 123,
+        level: 6,
         pang: 456,
     }
 }
@@ -356,6 +357,7 @@ fn user_info_fanout_has_reference_widths_and_real_projection_fields() {
             request_type: 5,
             user_id: 7,
             experience: 123,
+            level: 6,
             pang: 456,
         },
         &PROFILE,
@@ -366,6 +368,7 @@ fn user_info_fanout_has_reference_widths_and_real_projection_fields() {
         1 + 4 + pangya_protocol::PLAYER_STATISTICS_BYTES
     );
     assert_eq!(&stats[1 + 4 + 74..1 + 4 + 78], &123_u32.to_le_bytes());
+    assert_eq!(stats[1 + 4 + 78], 6, "the rank byte follows the experience");
     assert_eq!(&stats[1 + 4 + 79..1 + 4 + 83], &456_u32.to_le_bytes());
     assert_eq!(&stats[1 + 4 + 91..1 + 4 + 96], &[0x7f; 5]);
     assert!(stats[1 + 4 + 96..].iter().all(|byte| *byte == 0));

@@ -7836,3 +7836,123 @@ async fn a_grand_prix_finish_pays_once_per_match(pool: PgPool) {
         vec![(0x100, 2)]
     );
 }
+
+/// Settlement persists the level its experience reaches in `profiles.rank`, for both the solo
+/// and the stroke path.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn settlement_persists_the_level_its_experience_reaches(pool: PgPool) {
+    use pangya_domain::PlayerLevel;
+    let repository = PgRepository::new(pool.clone());
+    let rank = |account_id: AccountId| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (i32, i64)>(
+                "SELECT rank, experience FROM profiles WHERE account_id = $1",
+            )
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("rank")
+        }
+    };
+
+    let solo = repository
+        .create_account(account("LevelSolo", Some("LevelSolo")))
+        .await
+        .expect("account");
+    // Two short of Rookie E; the solo reward (5) carries the player over.
+    sqlx::query("UPDATE profiles SET experience = 28 WHERE account_id = $1")
+        .bind(solo.account.id.get())
+        .execute(&pool)
+        .await
+        .expect("seed experience");
+    let begin = solo_begin(solo.account.id);
+    repository.begin_solo(begin.clone()).await.expect("begin");
+    repository
+        .mark_solo_in_game(solo_mark(&begin))
+        .await
+        .expect("in game");
+    let result = repository
+        .commit_solo_hole(solo_commit(&begin, 2))
+        .await
+        .expect("commit");
+    assert_eq!(result.experience_balance(), 33);
+    assert_eq!(rank(solo.account.id).await, (1, 33));
+
+    let first = repository
+        .create_account(account("LevelStrokeA", Some("LevelStrokeA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("LevelStrokeB", Some("LevelStrokeB")))
+        .await
+        .expect("second account");
+    // Rookie F..A take 390; the winner's 5 lands exactly on Beginner E.
+    sqlx::query("UPDATE profiles SET experience = 385 WHERE account_id = $1")
+        .bind(first.account.id.get())
+        .execute(&pool)
+        .await
+        .expect("seed experience");
+    let begin = stroke_begin(first.account.id, second.account.id);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    repository
+        .commit_stroke_match(stroke_commit(
+            &begin,
+            (0, StrokePlace::First, StrokeCompletion::WinnerByForfeit),
+            (0, StrokePlace::Second, StrokeCompletion::GiveUp),
+        ))
+        .await
+        .expect("commit");
+    assert_eq!(rank(first.account.id).await, (6, 390));
+    assert_eq!(PlayerLevel::from_total_experience(390).level, 6);
+    assert_eq!(rank(second.account.id).await, (0, 0));
+}
+
+/// Migration 0071's backfill derives exactly the level `PlayerLevel` derives, at and around
+/// every threshold.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn level_backfill_agrees_with_the_domain_thresholds(pool: PgPool) {
+    use pangya_domain::{PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
+    let migration = include_str!("../migrations/0071_player_level.sql");
+    let backfill = migration
+        .split("\nALTER TABLE")
+        .next()
+        .expect("backfill statement");
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_account(account("LevelFill", Some("LevelFill")))
+        .await
+        .expect("account");
+    let mut boundary = 0_u64;
+    let mut totals = vec![0_u64, u64::from(u32::MAX)];
+    for need in PLAYER_LEVEL_EXPERIENCE {
+        boundary += u64::from(need);
+        totals.extend([boundary - 1, boundary, boundary + 1]);
+    }
+    for total in totals {
+        sqlx::query("UPDATE profiles SET experience = $2, rank = 0 WHERE account_id = $1")
+            .bind(player.account.id.get())
+            .bind(i64::try_from(total).expect("total"))
+            .execute(&pool)
+            .await
+            .expect("seed experience");
+        sqlx::raw_sql(backfill)
+            .execute(&pool)
+            .await
+            .expect("backfill");
+        let rank: i32 = sqlx::query_scalar("SELECT rank FROM profiles WHERE account_id = $1")
+            .bind(player.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("rank");
+        assert_eq!(
+            rank,
+            i32::from(PlayerLevel::from_total_experience(total).level),
+            "experience {total}"
+        );
+    }
+}

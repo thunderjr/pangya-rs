@@ -720,7 +720,10 @@ impl EncodePacket for UserNameInfoResponse {
 pub struct UserStatisticsInfoResponse {
     pub request_type: u8,
     pub user_id: u32,
+    /// Experience within the current level.
     pub experience: u32,
+    /// Player level, the record's rank byte (`common/user_statistic_data.ksy:74-77`).
+    pub level: u8,
     pub pang: u64,
 }
 impl EncodePacket for UserStatisticsInfoResponse {
@@ -743,6 +746,7 @@ impl EncodePacket for UserStatisticsInfoResponse {
         // broader SuperSS projection. Pang is a u32 on this response.
         let mut body = [0_u8; crate::PLAYER_STATISTICS_BYTES];
         body[74..78].copy_from_slice(&self.experience.to_le_bytes());
+        body[78] = self.level;
         let pang =
             u32::try_from(self.pang).map_err(|_| PacketEncodeError::Invalid { field: "pang" })?;
         body[79..83].copy_from_slice(&pang.to_le_bytes());

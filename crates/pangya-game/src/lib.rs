@@ -77,7 +77,7 @@ use pangya_domain::{
     StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
 };
 use pangya_domain::{BoxOpen, MailAttachment};
-use pangya_domain::{GrandPrixFinish, SaleShopPurchase};
+use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
@@ -120,12 +120,13 @@ use pangya_protocol::{
     RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
     RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
     RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
-    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
-    RetailLockerDeposit, RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
-    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
-    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLevelUp,
+    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
+    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
+    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
+    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -5866,7 +5867,8 @@ where
                         &UserStatisticsInfoResponse {
                             request_type,
                             user_id,
-                            experience: card.experience,
+                            experience: card.level().experience,
+                            level: card.level().level,
                             pang: card.pang,
                         },
                     )
@@ -6609,8 +6611,23 @@ where
                             },
                         )
                     });
+                    let own_result = match_context.stroke.and_then(|context| {
+                        let index = context
+                            .roster
+                            .iter()
+                            .position(|candidate| *candidate == connection_id)?;
+                        result.players().get(index).copied()
+                    });
                     self.send_retail_stroke_committed(framed, *result, match_context.stroke)
                         .await?;
+                    if let Some(own) = own_result {
+                        self.send_retail_level_up(
+                            framed,
+                            own.experience_reward(),
+                            own.experience_balance(),
+                        )
+                        .await?;
+                    }
                     match_context.stroke = None;
                     let tally = std::mem::take(&mut match_context.tally);
                     let own = tally.account_id.and_then(|account_id| {
@@ -7460,7 +7477,7 @@ where
             self.send(
                 framed,
                 &RetailPlayerStatisticsReport {
-                    statistics: statistics::retail_statistics(&totals, card.experience, card.pang),
+                    statistics: statistics::retail_statistics(&totals, card.level(), card.pang),
                 },
             )
             .await?;
@@ -7617,7 +7634,7 @@ where
             &RetailPlayerStatisticsReport {
                 statistics: statistics::retail_statistics(
                     &recorded.totals,
-                    u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    snapshot.profile.level(),
                     snapshot.profile.pang,
                 ),
             },
@@ -7650,7 +7667,7 @@ where
             &RetailPlayerStatisticsReport {
                 statistics: statistics::retail_statistics(
                     &totals,
-                    u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    snapshot.profile.level(),
                     snapshot.profile.pang,
                 ),
             },
@@ -7716,6 +7733,42 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Announces a level-up (`0x010F`) when a settlement's experience carried the player past
+    /// one or more levels; nothing otherwise. The experience itself is already durable: the
+    /// level is derived from the settled total, so the notice only reports what storage holds.
+    /// SuperSS-Dev sends this from `player::addExp` at match end (`SESSION/player.cpp:128-190`,
+    /// called from `GAME/match.cpp:1774` and `GAME/practice.cpp:432`), without the in-game
+    /// `0x01D9` refresh it reserves for mail and tickets (`player.cpp:193-200`).
+    async fn send_retail_level_up(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        experience_reward: u64,
+        experience_balance: u64,
+    ) -> Result<(), GameRuntimeError> {
+        let before = PlayerLevel::from_total_experience(
+            experience_balance.saturating_sub(experience_reward),
+        );
+        let after = PlayerLevel::from_total_experience(experience_balance);
+        let gained = before.levels_gained(after);
+        if gained == 0 {
+            return Ok(());
+        }
+        tracing::info!(
+            from = before.level,
+            to = after.level,
+            rank = after.rank_name(),
+            "player levelled up"
+        );
+        self.send(
+            framed,
+            &RetailLevelUp {
+                gained,
+                level: after.level,
+            },
+        )
+        .await
     }
 
     async fn send_retail_stroke_committed(
@@ -8480,6 +8533,12 @@ where
                     },
                 )
                 .await?;
+                self.send_retail_level_up(
+                    framed,
+                    committed.experience_reward(),
+                    committed.experience_balance(),
+                )
+                .await?;
                 let tally = std::mem::take(&mut match_context.tally);
                 self.settle_match_achievements(
                     framed,
@@ -9205,16 +9264,17 @@ where
         if !event.is_rookie_instance() {
             return Err(GRAND_PRIX_NOT_OPEN);
         }
-        // Player level is not modelled (every account reads as level zero), so a level floor
-        // above zero can never be met. No Rookie event sets one.
-        if event.level.0 > 0 {
-            return Err(GRAND_PRIX_LEVEL);
-        }
         let snapshot = self
             .repository
             .load_player_snapshot(account_id)
             .await
             .map_err(|_| GRAND_PRIX_ROOM_REFUSED)?;
+        // The level window, a zero maximum meaning none (`channel.cpp:4410-4411`).
+        let level = snapshot.profile.level().level;
+        let (minimum, maximum) = event.level;
+        if level < minimum || (maximum > 0 && level > maximum) {
+            return Err(GRAND_PRIX_LEVEL);
+        }
         let required = self.catalog.grand_prix_required_equipment(event.link);
         if !required.is_empty() {
             let worn = self
@@ -9913,7 +9973,7 @@ where
                             slot: 0,
                             character_iff_id: character.iff_id,
                             flags: RoomPlayerFlags::new(false, false),
-                            level: 1,
+                            level: snapshot.profile.level().level,
                             user_id: u32::try_from(target.get()).unwrap_or(0),
                             character,
                             sale_shop: None,
@@ -11572,7 +11632,11 @@ where
                     .load_character_parts(account_id, character.id)
                     .await
                     .map_err(|_| GameRuntimeError::Snapshot)?;
-                let slots = character_stat_slots(&self.catalog, &part_iff_ids, &part_uids, stat);
+                let mut slots =
+                    character_stat_slots(&self.catalog, &part_iff_ids, &part_uids, stat);
+                if stat == CharacterStat::Power {
+                    slots += level_power_slots(snapshot.profile.level());
+                }
                 if u32::from(level) >= slots {
                     tracing::debug!(
                         stage = "no_slot",
@@ -14550,7 +14614,8 @@ where
                     user_id: narrow(snapshot.account.id.get())?,
                 },
                 statistics: RetailPlayerStatistics {
-                    experience: u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    experience: snapshot.profile.level().experience,
+                    level: snapshot.profile.level().level,
                     pang: snapshot.profile.pang,
                     ..RetailPlayerStatistics::default()
                 },
@@ -15363,7 +15428,8 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 user_id: u32::try_from(member.account_id().get()).unwrap_or(0),
             },
             statistics: RetailPlayerStatistics {
-                experience: card.experience,
+                experience: card.level().experience,
+                level: card.level().level,
                 pang: card.pang,
                 ..RetailPlayerStatistics::default()
             },
@@ -15403,7 +15469,7 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
 fn retail_room_information_user(member: &MemberSnapshot) -> RetailRoomInformationUser {
     RetailRoomInformationUser::new(
         u32::try_from(member.connection_id().get()).unwrap_or(0),
-        1,
+        member.card().level().level,
         0,
     )
 }
@@ -15415,7 +15481,7 @@ fn retail_room_player(slot: usize, member: &MemberSnapshot) -> RetailRoomPlayer 
         slot: u8::try_from(slot.saturating_add(1)).unwrap_or(u8::MAX),
         character_iff_id: member.character_iff_id().unwrap_or(0),
         flags: RoomPlayerFlags::new(member.is_owner(), member.is_ready()),
-        level: 1,
+        level: member.card().level().level,
         user_id: u32::try_from(member.account_id().get()).unwrap_or(0),
         // The client builds every player's model from this block when the hole loads, so
         // the catalog id has to be one its own Character.iff holds. Fitted parts are not
@@ -15548,11 +15614,10 @@ struct CharacterStatOperation {
 ///
 /// SuperSS-Dev sums four sources (`channel.cpp:7297-7333`): worn parts' `slot[stat]`, aux
 /// parts, the set-effect table, and character cards, then adds one power slot per five levels
-/// and one per unlocked `CharacterMastery.iff` row naming the stat. Only the first is durable
+/// and one per unlocked `CharacterMastery.iff` row naming the stat. Only the first is counted
 /// here: aux parts and character cards have no storage yet, SuperSS-Dev's own set-effect
-/// helper never adds anything (`pangya_st.h:450-470`), the level this server reports is the
-/// rookie level (where `(level - 1) / 5` is zero), and the U.S. 851 client ships no
-/// `CharacterMastery.iff`. A part counts only when it is an owned row, as SuperSS-Dev's
+/// helper never adds anything (`pangya_st.h:450-470`), the level's power slots are added by the
+/// caller ([`level_power_slots`]), and the U.S. 851 client ships no `CharacterMastery.iff`. A part counts only when it is an owned row, as SuperSS-Dev's
 /// `parts_id[i] != 0` test requires.
 fn character_stat_slots(
     catalog: &Catalog,
@@ -15665,10 +15730,16 @@ impl CardSlotAction {
 }
 
 /// Derives the durable key of one card slot frame on this transport.
-/// The player level mastery steps are gated on. Levels are not modelled yet: the lifetime record
-/// (`0x0045`) reports zero, so a step that needs any level stays locked until they are.
-fn retail_player_level(_snapshot: &PlayerSnapshot) -> u32 {
-    0
+/// The player level mastery steps are gated on, derived from the profile's experience.
+fn retail_player_level(snapshot: &PlayerSnapshot) -> u32 {
+    u32::from(snapshot.profile.level().level)
+}
+
+/// Power slots a player's level opens: one per five levels past Rookie A (SuperSS-Dev
+/// `channel::requestCharacterStatsUp`, `channel.cpp:7322-7324`, `(level - 1) / 5`, which reads
+/// zero for every Rookie level).
+fn level_power_slots(level: PlayerLevel) -> u32 {
+    u32::from(level.level.saturating_sub(1) / 5)
 }
 
 /// Derives the exactly-once key of one `0x0187` frame on one transport.
@@ -16637,6 +16708,21 @@ mod tests {
                 .len(),
             18
         );
+    }
+
+    #[test]
+    fn level_opens_one_power_slot_per_five_levels_past_rookie() {
+        let at = |level: u8| {
+            level_power_slots(PlayerLevel {
+                level,
+                experience: 0,
+            })
+        };
+        // SuperSS-Dev's `(level - 1) / 5`: none for any Rookie level, one from
+        // Beginner E (6), two from Junior E (11), thirteen at Infinite Legend A (70).
+        assert_eq!((at(0), at(1), at(5)), (0, 0, 0));
+        assert_eq!((at(6), at(10), at(11)), (1, 1, 2));
+        assert_eq!(at(70), 13);
     }
 
     #[test]
