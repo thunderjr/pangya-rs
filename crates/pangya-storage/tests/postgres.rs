@@ -6719,3 +6719,140 @@ async fn magic_box_exchange_is_atomic_and_refuses_unchanged(pool: PgPool) {
         (shards, 3, 7)
     );
 }
+
+/// Shop bundles: a set grants its contents for one price and skips a unique content already
+/// owned; a replay returns the stored result without charging again; a character is refused
+/// once owned and when the pang falls short.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn shop_bundles_grant_once_and_skip_owned_uniques(pool: PgPool) {
+    use pangya_domain::{
+        ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase, ShopBundleRefusal,
+    };
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_operator_account(account("BundleBuyer", Some("BundleBuyer")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    sqlx::query("UPDATE profiles SET pang = 150 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let definition = |type_id: u32, kind: ItemKind, stacking: ItemStacking| ItemDefinition {
+        type_id: ItemTypeId::new(type_id),
+        kind,
+        sale: ItemSale::Pang(100),
+        stacking,
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    };
+    let part = definition(0x0800_6046, ItemKind::CharacterPart, ItemStacking::Unique);
+    let owned_part = definition(0x0800_6047, ItemKind::CharacterPart, ItemStacking::Unique);
+    let stack = definition(
+        0x1a00_0001,
+        ItemKind::Consumable,
+        ItemStacking::Stackable { max_stack: 100 },
+    );
+    sqlx::query(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'bundle.owned', 1, 'character_part')",
+    )
+    .bind(account_id.get())
+    .bind(0x0800_6047_i64)
+    .execute(&pool)
+    .await
+    .expect("owned part");
+    let operation = EconomyOperationId::new(uuid::Uuid::new_v4());
+    let set = ShopBundlePurchase {
+        account_id,
+        operation_id: operation,
+        sold: ItemTypeId::new(0x2440_0016),
+        price: 100,
+        grants: vec![
+            ShopBundleGrant {
+                definition: part,
+                quantity: 1,
+            },
+            ShopBundleGrant {
+                definition: owned_part,
+                quantity: 1,
+            },
+            ShopBundleGrant {
+                definition: stack,
+                quantity: 5,
+            },
+        ],
+    };
+    let ShopBundleOutcome::Purchased {
+        granted,
+        pang_balance,
+    } = repository
+        .purchase_shop_bundle(set.clone())
+        .await
+        .expect("set")
+    else {
+        panic!("the set is bought");
+    };
+    assert_eq!(pang_balance, 50);
+    assert_eq!(
+        granted
+            .iter()
+            .map(|row| (row.type_id, row.quantity_after))
+            .collect::<Vec<_>>(),
+        vec![(0x0800_6046, 1), (0x1a00_0001, 5)],
+        "the owned part is skipped"
+    );
+    let replay = repository.purchase_shop_bundle(set).await.expect("replay");
+    assert_eq!(
+        replay,
+        ShopBundleOutcome::Purchased {
+            granted,
+            pang_balance: 50
+        }
+    );
+    let character = |price: u64| ShopBundlePurchase {
+        account_id,
+        operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
+        sold: ItemTypeId::new(0x0400_0004),
+        price,
+        grants: vec![ShopBundleGrant {
+            definition: definition(0x0400_0004, ItemKind::Character, ItemStacking::Unique),
+            quantity: 1,
+        }],
+    };
+    assert_eq!(
+        repository
+            .purchase_shop_bundle(character(60))
+            .await
+            .expect("short"),
+        ShopBundleOutcome::Refused(ShopBundleRefusal::InsufficientPang)
+    );
+    assert!(matches!(
+        repository
+            .purchase_shop_bundle(character(50))
+            .await
+            .expect("character"),
+        ShopBundleOutcome::Purchased {
+            pang_balance: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        repository
+            .purchase_shop_bundle(character(0))
+            .await
+            .expect("again"),
+        ShopBundleOutcome::Refused(ShopBundleRefusal::AlreadyOwned)
+    );
+    let (pang, characters): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT pang FROM profiles WHERE account_id = $1), \
+                (SELECT count(*) FROM characters WHERE account_id = $1)",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("state");
+    assert_eq!((pang, characters), (0, 2));
+}

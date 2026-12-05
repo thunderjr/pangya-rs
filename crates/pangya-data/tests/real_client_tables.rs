@@ -147,6 +147,21 @@ fn the_shipped_client_tables_load() {
         1532
     );
     assert!(!catalog.daily_quests().is_empty());
+    // The owner's first session bought Max and the Winter Coat Set: both must be sold, and
+    // every content of the set must be a catalog item.
+    let max = catalog
+        .shop_offer(pangya_domain::ItemTypeId::new(0x0400_0004))
+        .expect("Max is on sale");
+    assert_eq!(max.pang_price(), Some(10_000));
+    let set = pangya_domain::ItemTypeId::new(0x2440_0016);
+    assert!(catalog.shop_offer(set).is_some(), "the set is on sale");
+    let contents = catalog.set_item_contents(set).expect("set contents");
+    assert_eq!(contents.len(), 5);
+    assert!(contents.iter().all(|(type_id, _)| {
+        catalog
+            .item_definition(pangya_domain::ItemTypeId::new(*type_id))
+            .is_some()
+    }));
     // 1,248 Magic Box recipes numbered 1..=1248, and the random ones draw from their box.
     let last = catalog.magic_box_recipe(1247).expect("last recipe");
     assert_eq!(last.sequence, 1248);

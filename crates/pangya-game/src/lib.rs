@@ -67,6 +67,7 @@ use pangya_domain::{
 };
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
+use pangya_domain::{ShopBundleGrant, ShopBundleOutcome, ShopBundlePurchase};
 use pangya_login::{
     CapacityRegistry, FixedWindowLimiter, KeyedCapacityGuard, KeyedCapacityRegistry, RateDecision,
     RegistryError, RegistryGuard, generate_handover, parse_handover,
@@ -9236,6 +9237,50 @@ where
                 purchase_sequence,
                 line_index,
             );
+            if matches!(definition.kind, ItemKind::Character | ItemKind::SetItem) {
+                let Some(bundle) = self.retail_shop_bundle(account_id, operation_id, &definition)
+                else {
+                    tracing::debug!(
+                        stage = "bundle_contents",
+                        item_type_id = item.item_type_id,
+                        "retail purchase refused"
+                    );
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                };
+                let price = bundle.price;
+                match timeout(
+                    economy.command_timeout,
+                    self.repository.purchase_shop_bundle(bundle),
+                )
+                .await
+                {
+                    Ok(Ok(ShopBundleOutcome::Purchased {
+                        granted: rows,
+                        pang_balance: balance,
+                    })) => {
+                        spent = spent.saturating_add(price);
+                        pang_balance = Some(balance);
+                        for row in rows {
+                            granted.push(RetailSlotAssignItem {
+                                item_type_id: row.type_id,
+                                inventory_slot: u32::try_from(row.id)
+                                    .map_err(|_| GameRuntimeError::Snapshot)?,
+                                quantity_after: u16::try_from(row.quantity_after)
+                                    .unwrap_or(u16::MAX),
+                            });
+                        }
+                        continue;
+                    }
+                    Ok(Ok(ShopBundleOutcome::Refused(reason))) => {
+                        tracing::debug!(stage = "bundle", ?reason, "retail purchase refused");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::debug!(stage = "bundle", %error, "retail purchase refused");
+                    }
+                    Err(_) => tracing::debug!(stage = "timeout", "retail purchase refused"),
+                }
+                return self.refuse_retail_purchase(framed, account_id).await;
+            }
             let committed = timeout(
                 economy.command_timeout,
                 self.repository.purchase(PurchaseRequest {
@@ -9311,6 +9356,51 @@ where
             },
         )
         .await
+    }
+
+    /// What a character or set purchase grants: the character itself, or the set's contents
+    /// from `SetItem.iff` at their catalog definitions (SuperSS-Dev
+    /// `item_manager::getItemOfSetItem`). A ball content is one ball, as a shop ball pack is.
+    /// `None` when the price or any content is unknown, so nothing half-sold is ever offered.
+    fn retail_shop_bundle(
+        &self,
+        account_id: AccountId,
+        operation_id: pangya_domain::EconomyOperationId,
+        definition: &ItemDefinition,
+    ) -> Option<ShopBundlePurchase> {
+        let price = definition.pang_price().filter(|price| *price > 0)?;
+        let grants = if definition.kind == ItemKind::Character {
+            vec![ShopBundleGrant {
+                definition: *definition,
+                quantity: 1,
+            }]
+        } else {
+            let contents = self.catalog.set_item_contents(definition.type_id)?;
+            if contents.is_empty() {
+                return None;
+            }
+            contents
+                .into_iter()
+                .map(|(type_id, quantity)| {
+                    let content = *self.catalog.item_definition(ItemTypeId::new(type_id))?;
+                    let quantity = match content.stacking {
+                        pangya_domain::ItemStacking::Unique => 1,
+                        pangya_domain::ItemStacking::Stackable { .. } => quantity.max(1),
+                    };
+                    (content.kind != ItemKind::SetItem).then_some(ShopBundleGrant {
+                        definition: content,
+                        quantity,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
+        Some(ShopBundlePurchase {
+            account_id,
+            operation_id,
+            sold: definition.type_id,
+            price,
+            grants,
+        })
     }
 
     /// Answers the gift dialog's recipient check (`0x0007`) from durable accounts.

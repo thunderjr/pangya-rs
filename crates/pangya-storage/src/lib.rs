@@ -56,6 +56,7 @@ mod economy;
 mod magic_box;
 mod mail;
 mod quests;
+mod shop_bundles;
 mod statistics;
 
 /// Embedded forward-only PostgreSQL migrations.
@@ -3050,6 +3051,13 @@ impl PlayerRepository for PgRepository {
         notice: bool,
     ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
         Box::pin(self.observed(self.set_caddie_holiday_notice_inner(account_id, caddie_id, notice)))
+    }
+
+    fn purchase_shop_bundle(
+        &self,
+        purchase: pangya_domain::ShopBundlePurchase,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::ShopBundleOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.purchase_shop_bundle_inner(purchase)))
     }
 
     fn refresh_daily_quests(
