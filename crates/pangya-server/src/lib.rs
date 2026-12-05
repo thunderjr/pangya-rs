@@ -87,6 +87,31 @@ pub enum Command {
         #[command(subcommand)]
         command: AccountCommand,
     },
+    /// Client catalog checks. Needs no configuration or database.
+    Catalog {
+        /// Catalog action.
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
+}
+
+/// Catalog operator commands.
+#[derive(Debug, Subcommand)]
+pub enum CatalogCommand {
+    /// Loads a catalog directory exactly as `serve` would and reports each file. Exits non-zero
+    /// when any file or the catalog as a whole fails, so a deploy can run it before restarting.
+    Check(CatalogCheckArgs),
+}
+
+/// Catalog check arguments.
+#[derive(Debug, Args)]
+pub struct CatalogCheckArgs {
+    /// Directory holding the manifest and its tables.
+    #[arg(long)]
+    pub dir: PathBuf,
+    /// Manifest path relative to the directory.
+    #[arg(long, default_value = "manifest.toml")]
+    pub manifest: PathBuf,
 }
 
 /// Account operator commands.
@@ -184,6 +209,9 @@ pub enum ServerError {
     /// Database bootstrap exhausted bounded retry.
     #[error("database connection or migration failed after bounded retries")]
     Database,
+    /// `catalog check` found a file or the catalog invalid; details are on stdout.
+    #[error("catalog check failed")]
+    CatalogCheck,
     /// Listener bind failed.
     #[error("required listener could not bind")]
     Bind,
@@ -233,6 +261,12 @@ pub enum ServerError {
 /// # Errors
 /// Returns typed redacted startup, runtime, or operator failures.
 pub async fn run(cli: Cli) -> Result<(), ServerError> {
+    if let Command::Catalog {
+        command: CatalogCommand::Check(args),
+    } = &cli.command
+    {
+        return catalog_check(args);
+    }
     let overrides = CliOverrides {
         acknowledge_public_bind: cli.acknowledge_public_bind,
         profile: cli.profile,
@@ -259,6 +293,46 @@ pub async fn run(cli: Cli) -> Result<(), ServerError> {
         Command::Account {
             command: AccountCommand::Role(args),
         } => account_role(config, args).await,
+        Command::Catalog { .. } => Ok(()),
+    }
+}
+
+/// Reports each manifest file, then the whole catalog, on stdout: `ok <file> <kind> <records>`
+/// or `FAIL <file> <kind> <error variant>`, then `catalog ok ...` or `catalog FAIL <variant>`.
+fn catalog_check(args: &CatalogCheckArgs) -> Result<(), ServerError> {
+    let files = Catalog::check_files(&args.dir, &args.manifest).map_err(|error| {
+        println!("manifest FAIL {error:?}");
+        ServerError::CatalogCheck
+    })?;
+    let mut failed = false;
+    for (file, kind, result) in files {
+        match result {
+            Ok(records) => println!("ok {} {kind:?} {records}", file.display()),
+            Err(error) => {
+                failed = true;
+                println!("FAIL {} {kind:?} {error:?}", file.display());
+            }
+        }
+    }
+    match Catalog::load(&args.dir, &args.manifest) {
+        Ok(catalog) => println!(
+            "catalog ok fingerprint {}",
+            catalog
+                .fingerprint()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+        Err(error) => {
+            failed = true;
+            println!("catalog FAIL {error:?}");
+        }
+    }
+    if failed {
+        Err(ServerError::CatalogCheck)
+    } else {
+        Ok(())
     }
 }
 

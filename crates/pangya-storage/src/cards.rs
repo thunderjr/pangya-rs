@@ -4,7 +4,6 @@ use pangya_domain::{
     CardExchange, CardExchanged, CardPackOpen, CardPackOpened, CardSlotChange, CardSlotChangeKind,
     CardSlotChanged, CardStack, EconomyCommit, EconomyError,
 };
-use sqlx::Row as _;
 
 use super::*;
 use crate::economy::{

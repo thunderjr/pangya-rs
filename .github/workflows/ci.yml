@@ -53,6 +53,12 @@ jobs:
           tool: nextest
       - run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features rustls,postgres
       - run: ./scripts/check-proprietary-assets.sh
+      # Parallel branches have repeatedly claimed the same migration number. PR CI runs on the
+      # merge with main, so a clash with an already-merged migration fails here, before merge.
+      - name: Migration numbers are unique
+        run: |
+          dupes=$(ls crates/pangya-storage/migrations | cut -d_ -f1 | sort | uniq -d)
+          if [ -n "$dupes" ]; then echo "::error::duplicate migration numbers: $dupes"; exit 1; fi
       - run: cargo sqlx migrate run --source crates/pangya-storage/migrations
       - run: cargo sqlx prepare --workspace --check -- --all-targets --all-features
       - run: cargo fmt --all --check
