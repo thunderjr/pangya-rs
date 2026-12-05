@@ -2052,6 +2052,8 @@ where
         let workshop_rank_scope = uuid::Uuid::new_v4();
         let mut workshop_rank_replays = RetailWireReplayWindow::new();
         let mut transform_pending = None;
+        let workshop_tool_scope = uuid::Uuid::new_v4();
+        let mut workshop_tool_replays = RetailWireReplayWindow::new();
         // Retail shots are opaque client payloads, so the server counts strokes itself.
         let mut retail_strokes = 0_u32;
         let mut retail_stroke_sequence = RetailStrokeSequence::default();
@@ -2970,6 +2972,41 @@ where
                                         workshop_rank_scope,
                                         sequence,
                                         &mut transform_pending,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
+                                    club_sets::RETAIL_WORKSHOP_RECOVER
+                                        | club_sets::RETAIL_WORKSHOP_TRANSFER
+                                        | club_sets::RETAIL_WORKSHOP_RESET
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let mut digest = Sha256::new();
+                                digest.update(frame.opcode.to_le_bytes());
+                                digest.update(&frame.payload);
+                                let payload_digest: [u8; 32] = digest.finalize().into();
+                                let sequence = workshop_tool_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_workshop_tool(
+                                        &mut framed,
+                                        established.account_id,
+                                        frame.opcode,
+                                        &frame.payload,
+                                        workshop_tool_scope,
+                                        sequence,
                                     )
                                     .await
                                 {

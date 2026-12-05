@@ -3115,6 +3115,13 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.grant_club_mastery_inner(grant)))
     }
 
+    fn use_club_workshop_tool(
+        &self,
+        tool_use: pangya_domain::ClubWorkshopToolUse,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::ClubWorkshopToolOutcome, RepositoryError>> {
+        Box::pin(self.observed(self.use_club_workshop_tool_inner(tool_use)))
+    }
+
     fn refresh_daily_quests(
         &self,
         account_id: AccountId,
