@@ -10,6 +10,7 @@ mod caddies;
 mod cards;
 mod club_sets;
 pub mod lobby;
+mod locker;
 mod mail;
 pub mod match_state;
 mod papel;
@@ -50,6 +51,7 @@ use std::{
 use chrono::{Datelike as _, Timelike as _};
 use futures_util::{SinkExt as _, StreamExt as _};
 use pangya_data::Catalog;
+use pangya_domain::LockerPangMove;
 use pangya_domain::{
     AbortMatch, AbortMatchOutcome, AbortStrokeMatch, AbortStrokeMatchOutcome, AccountId,
     AdminItemGrant, BeginSoloMatch, BeginSoloMatchOutcome, BeginStrokeMatch,
@@ -108,23 +110,26 @@ use pangya_protocol::{
     RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
     RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
     RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant,
-    RetailLoginBonusRequest, RetailLoginBonusStatus, RetailMascotMessageResult,
-    RetailMascotMessageUpdate, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo,
-    RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
-    RetailMatchStatisticsReport, RetailMessageServerList, RetailMessageServerListRequest,
-    RetailMultiplayerJoined, RetailMultiplayerLeft, RetailMyRoomEnter, RetailMyRoomEntered,
-    RetailMyRoomFurniture, RetailMyRoomInventoryRequest, RetailMyRoomLayout, RetailNewSessionKey,
-    RetailNewSessionKeyRequest, RetailPangBalance, RetailPangRate, RetailPangSpent,
-    RetailPapelBall, RetailPapelDraw, RetailPapelPlay, RetailPapelPlayed, RetailPapelUnlimited,
-    RetailPauseAnnounce, RetailPauseRequest, RetailPlayerData, RetailPlayerHistoryEntries,
-    RetailPlayerHistoryRequest, RetailPlayerIdentity, RetailPlayerInfo, RetailPlayerLeftNotice,
-    RetailPlayerQuitGame, RetailPlayerStartHole, RetailPlayerStatistics,
-    RetailPlayerStatisticsReport, RetailPointBalance, RetailPracticeShotSync,
-    RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem, RetailPurchaseRequest,
-    RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened, RetailRateTable,
-    RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
+    RetailLockerCombinationResponse, RetailLockerEntryMode, RetailLockerEntryModeResult,
+    RetailLockerInventoryRequest, RetailLockerInventoryResponse, RetailLockerPage,
+    RetailLockerPageRequest, RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved,
+    RetailLockerPangRequest, RetailLockerPasswordChange, RetailLockerPasswordChanged,
+    RetailLockerPasswordCreate, RetailLockerPasswordCreated, RetailLoginBonusClaimRequest,
+    RetailLoginBonusClaimResponse, RetailLoginBonusItemGrant, RetailLoginBonusRequest,
+    RetailLoginBonusStatus, RetailMascotMessageResult, RetailMascotMessageUpdate, RetailMascotSeed,
+    RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer,
+    RetailMatchStart, RetailMatchStatisticsReport, RetailMessageServerList,
+    RetailMessageServerListRequest, RetailMultiplayerJoined, RetailMultiplayerLeft,
+    RetailMyRoomEnter, RetailMyRoomEntered, RetailMyRoomFurniture, RetailMyRoomInventoryRequest,
+    RetailMyRoomLayout, RetailNewSessionKey, RetailNewSessionKeyRequest, RetailPangBalance,
+    RetailPangRate, RetailPangSpent, RetailPapelBall, RetailPapelDraw, RetailPapelPlay,
+    RetailPapelPlayed, RetailPapelUnlimited, RetailPauseAnnounce, RetailPauseRequest,
+    RetailPlayerData, RetailPlayerHistoryEntries, RetailPlayerHistoryRequest, RetailPlayerIdentity,
+    RetailPlayerInfo, RetailPlayerLeftNotice, RetailPlayerQuitGame, RetailPlayerStartHole,
+    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance,
+    RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailPracticeStart, RetailPurchaseItem,
+    RetailPurchaseRequest, RetailPurchaseResponse, RetailRareShopOpen, RetailRareShopOpened,
+    RetailRateTable, RetailRecentPlayerSlot, RetailRoom, RetailRoomCensus, RetailRoomCreate,
     RetailRoomEquipmentUpdate, RetailRoomEquipmentUpdatePacket, RetailRoomInformationRequest,
     RetailRoomInformationResponse, RetailRoomInformationUser, RetailRoomInvite,
     RetailRoomInviteInfo, RetailRoomInviteInfoResponse, RetailRoomInviteNotification,
@@ -2006,6 +2011,7 @@ where
         // bounded salt+payload window, as for purchases.
         let inventory_scope = uuid::Uuid::new_v4();
         let mut inventory_replays = RetailWireReplayWindow::new();
+        let mut locker_session = locker::LockerSession::default();
         // Character stat changes spend Pang and have no application operation id either, so
         // they follow the purchase scheme: one transport scope and a bounded replay window.
         let character_stat_scope = uuid::Uuid::new_v4();
@@ -2766,6 +2772,43 @@ where
                             } else if self.config.retail_bootstrap
                                 && matches!(
                                     frame.opcode,
+                                    <RetailLockerInventoryRequest as DecodePacket>::OPCODE
+                                        | <RetailLockerPasswordCreate as DecodePacket>::OPCODE
+                                        | <RetailLockerCombinationAttempt as DecodePacket>::OPCODE
+                                        | <RetailLockerPasswordChange as DecodePacket>::OPCODE
+                                        | <RetailLockerEntryMode as DecodePacket>::OPCODE
+                                        | <RetailLockerPageRequest as DecodePacket>::OPCODE
+                                        | <RetailLockerPangRequest as DecodePacket>::OPCODE
+                                        | <RetailLockerPangMove as DecodePacket>::OPCODE
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Some(economy) = self.config.economy
+                                    && !economy_commands.admit_count(economy.commands_per_window)
+                                {
+                                    break Err(GameRuntimeError::Limited);
+                                }
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let sequence = inventory_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
+                                if let Err(error) = self
+                                    .handle_retail_locker(
+                                        &mut framed,
+                                        established.account_id,
+                                        &mut locker_session,
+                                        frame.opcode,
+                                        &frame.payload,
+                                        (inventory_scope, sequence),
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && matches!(
+                                    frame.opcode,
                                     <RetailItemDiscard as DecodePacket>::OPCODE
                                         | <RetailItemBuffUse as DecodePacket>::OPCODE
                                         | <RetailRentalExtend as DecodePacket>::OPCODE
@@ -2991,10 +3034,8 @@ where
                                         | RetailMyRoomEnter::OPCODE
                                         | RetailMyRoomInventoryRequest::OPCODE
                                         | <RetailMascotMessageUpdate as DecodePacket>::OPCODE
-                                        | RetailLockerInventoryRequest::OPCODE
                                         | 0x00b9
                                         | 0x00c9
-                                        | RetailLockerCombinationAttempt::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -8356,12 +8397,6 @@ where
         let account_id = u32::try_from(identity.account_id.get()).unwrap_or(0);
         match opcode {
             RetailShopJoin::OPCODE => self.send(framed, &RetailShopJoined).await,
-            RetailLockerInventoryRequest::OPCODE => {
-                self.send(framed, &RetailLockerInventoryResponse).await
-            }
-            RetailLockerCombinationAttempt::OPCODE => {
-                self.send(framed, &RetailLockerCombinationResponse).await
-            }
             RetailMyRoomEnter::OPCODE => {
                 let request =
                     decode_packet_payload::<RetailMyRoomEnter>(payload, profile, ServiceKind::Game)
@@ -10332,6 +10367,236 @@ where
             })
             .collect();
         self.send(framed, &RetailScratchyPlayed::Won(prizes)).await
+    }
+
+    /// Answers one locker request (issue #6): status `0x00D3`, password create `0x00D0`, unlock
+    /// `0x00CC`, change `0x00D1`, entry mode `0x00D2`, item page `0x00CD`, Pang balance `0x00D5`
+    /// and Pang move `0x00D4`. See [`locker`] for where this departs from SuperSS.
+    async fn handle_retail_locker(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        session: &mut locker::LockerSession,
+        opcode: u16,
+        payload: &[u8],
+        (scope, sequence): (uuid::Uuid, u64),
+    ) -> Result<(), GameRuntimeError> {
+        use locker::PasswordShape;
+        let profile = &CompatibilityProfile::US_852;
+        let state = self
+            .repository
+            .locker_state(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        match opcode {
+            <RetailLockerInventoryRequest as DecodePacket>::OPCODE => {
+                decode_packet_payload::<RetailLockerInventoryRequest>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                self.send(
+                    framed,
+                    &RetailLockerInventoryResponse {
+                        has_password: state.password.is_some(),
+                    },
+                )
+                .await
+            }
+            <RetailLockerPasswordCreate as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailLockerPasswordCreate>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                let status = match locker::shape(&request.password) {
+                    PasswordShape::Empty => LOCKER_CREATE_EMPTY,
+                    PasswordShape::TooLong => LOCKER_CREATE_TOO_LONG,
+                    PasswordShape::Valid if state.password.is_some() => LOCKER_CREATE_FAILED,
+                    PasswordShape::Valid => match self
+                        .repository
+                        .set_locker_password(account_id, locker::seal(&request.password))
+                        .await
+                    {
+                        Ok(()) => {
+                            session.unlocked = true;
+                            0
+                        }
+                        Err(error) => {
+                            tracing::debug!(?error, "locker password create failed");
+                            LOCKER_CREATE_FAILED
+                        }
+                    },
+                };
+                self.send(framed, &RetailLockerPasswordCreated { status })
+                    .await
+            }
+            <RetailLockerCombinationAttempt as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailLockerCombinationAttempt>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                let status = match locker::shape(&request.password) {
+                    PasswordShape::Empty => LOCKER_UNLOCK_EMPTY,
+                    PasswordShape::TooLong => LOCKER_UNLOCK_TOO_LONG,
+                    PasswordShape::Valid if session.verify(&state, &request.password) => {
+                        session.unlocked = true;
+                        0
+                    }
+                    PasswordShape::Valid => LOCKER_UNLOCK_WRONG,
+                };
+                self.send(framed, &RetailLockerCombinationResponse { status })
+                    .await
+            }
+            <RetailLockerPasswordChange as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailLockerPasswordChange>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                let shapes = (
+                    locker::shape(&request.old_password),
+                    locker::shape(&request.new_password),
+                );
+                let status = match shapes {
+                    (PasswordShape::Empty, _) | (_, PasswordShape::Empty) => LOCKER_CHANGE_EMPTY,
+                    (PasswordShape::TooLong, _) | (_, PasswordShape::TooLong) => {
+                        LOCKER_CHANGE_TOO_LONG
+                    }
+                    _ if !session.verify(&state, &request.old_password) => LOCKER_WRONG_PASSWORD,
+                    _ => match self
+                        .repository
+                        .set_locker_password(account_id, locker::seal(&request.new_password))
+                        .await
+                    {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            tracing::debug!(?error, "locker password change failed");
+                            LOCKER_CHANGE_FAILED
+                        }
+                    },
+                };
+                self.send(framed, &RetailLockerPasswordChanged { status })
+                    .await
+            }
+            <RetailLockerEntryMode as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailLockerEntryMode>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                let status = match locker::shape(&request.password) {
+                    PasswordShape::Empty => LOCKER_MODE_EMPTY,
+                    PasswordShape::TooLong => LOCKER_MODE_TOO_LONG,
+                    PasswordShape::Valid if !session.verify(&state, &request.password) => {
+                        LOCKER_WRONG_PASSWORD
+                    }
+                    PasswordShape::Valid => match self
+                        .repository
+                        .set_locker_entry_mode(account_id, request.mode)
+                        .await
+                    {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            tracing::debug!(?error, "locker entry mode change failed");
+                            LOCKER_MODE_FAILED
+                        }
+                    },
+                };
+                self.send(framed, &RetailLockerEntryModeResult { status })
+                    .await
+            }
+            <RetailLockerPageRequest as DecodePacket>::OPCODE => {
+                decode_packet_payload::<RetailLockerPageRequest>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                // Item storage is not built yet: every locker is empty, which SuperSS answers
+                // with an empty page (`channel.cpp:14472-14481`).
+                self.send(framed, &RetailLockerPage).await
+            }
+            <RetailLockerPangRequest as DecodePacket>::OPCODE => {
+                decode_packet_payload::<RetailLockerPangRequest>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                // SuperSS answers 0 when it cannot read the balance (`channel.cpp:14514-14520`);
+                // a locked locker shows nothing either.
+                let pang = if session.unlocked { state.pang } else { 0 };
+                self.send(framed, &RetailLockerPang { pang }).await
+            }
+            <RetailLockerPangMove as DecodePacket>::OPCODE => {
+                let request = decode_packet_payload::<RetailLockerPangMove>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                )
+                .map_err(|_| GameRuntimeError::Protocol)?;
+                let refuse = |status| RetailLockerPangMoved { status };
+                let deposit = match request.direction {
+                    1 => true,
+                    0 => false,
+                    _ => return self.send(framed, &refuse(LOCKER_PANG_BAD_DIRECTION)).await,
+                };
+                if !session.unlocked || request.amount == 0 {
+                    return self.send(framed, &refuse(LOCKER_PANG_FAILED)).await;
+                }
+                let moved = match self
+                    .repository
+                    .move_locker_pang(LockerPangMove {
+                        account_id,
+                        operation_id: inventory_removal_operation_id(
+                            account_id, opcode, payload, scope, sequence,
+                        ),
+                        deposit,
+                        amount: request.amount,
+                    })
+                    .await
+                {
+                    Ok(EconomyCommit::Committed(moved) | EconomyCommit::Replayed(moved)) => moved,
+                    Err(EconomyError::InsufficientPang) => {
+                        let status = if deposit {
+                            LOCKER_PANG_DEPOSIT_SHORT
+                        } else {
+                            LOCKER_PANG_WITHDRAW_SHORT
+                        };
+                        return self.send(framed, &refuse(status)).await;
+                    }
+                    Err(error) => {
+                        tracing::debug!(?error, "locker pang move refused");
+                        return self.send(framed, &refuse(LOCKER_PANG_FAILED)).await;
+                    }
+                };
+                self.send(framed, &RetailLockerPangMoved { status: 0 })
+                    .await?;
+                self.send(
+                    framed,
+                    &RetailPangSpent {
+                        remaining: moved.pang,
+                        spent: request.amount,
+                    },
+                )
+                .await?;
+                self.send(
+                    framed,
+                    &RetailLockerPang {
+                        pang: moved.locker_pang,
+                    },
+                )
+                .await
+            }
+            _ => Err(GameRuntimeError::Protocol),
+        }
     }
 
     async fn send_papel(
@@ -12925,6 +13190,26 @@ fn card_slot_operation_id(
 const SCRATCHY_NO_CARD: u32 = 3_000_036;
 /// Scratchy refusal for anything else; K4T's code for a failed grant (`:185`).
 const SCRATCHY_FAILED: u32 = 5;
+/// Locker refusals: SuperSS's channel error codes, sent as their low 16 bits, or its raw
+/// fallback code (`GAME/channel.cpp:14227-14597`), and the bare `1`/`0x75` it uses for a wrong
+/// password.
+const LOCKER_CREATE_EMPTY: u32 = 5_100_101 & 0xffff;
+const LOCKER_CREATE_TOO_LONG: u32 = 5_100_102 & 0xffff;
+const LOCKER_CREATE_FAILED: u32 = 5_100_100;
+const LOCKER_UNLOCK_EMPTY: u32 = 5_100_151 & 0xffff;
+const LOCKER_UNLOCK_TOO_LONG: u32 = 5_100_152 & 0xffff;
+const LOCKER_UNLOCK_WRONG: u32 = 0x75;
+const LOCKER_CHANGE_EMPTY: u32 = 5_100_201 & 0xffff;
+const LOCKER_CHANGE_TOO_LONG: u32 = 5_100_202 & 0xffff;
+const LOCKER_CHANGE_FAILED: u32 = 5_100_200;
+const LOCKER_MODE_EMPTY: u32 = 5_100_251 & 0xffff;
+const LOCKER_MODE_TOO_LONG: u32 = 5_100_252 & 0xffff;
+const LOCKER_MODE_FAILED: u32 = 5_100_250;
+const LOCKER_WRONG_PASSWORD: u32 = 1;
+const LOCKER_PANG_BAD_DIRECTION: u32 = 5_100_351 & 0xffff;
+const LOCKER_PANG_DEPOSIT_SHORT: u32 = 5_100_352 & 0xffff;
+const LOCKER_PANG_WITHDRAW_SHORT: u32 = 5_100_353 & 0xffff;
+const LOCKER_PANG_FAILED: u32 = 5_100_350;
 const PAPEL_NO_PANG: u32 = 0x0102;
 /// `0x021B`/`0x026C` fallback refusal (SuperSS `GAME/channel.cpp:15908-15913`).
 const PAPEL_FAILED: u32 = 0x0590_0100;
