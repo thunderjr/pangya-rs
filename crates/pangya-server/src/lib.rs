@@ -1226,6 +1226,7 @@ fn game_runtime_limits(config: &AppConfig) -> Result<GameRuntimeLimits, ServerEr
         idle_timeout: config.security.idle_timeout,
         command_timeout: config.game_command_timeout,
         shutdown_grace: config.shutdown_grace,
+        rental_sweep_interval: GameRuntimeLimits::default().rental_sweep_interval,
         codec: CodecLimits {
             max_client_frame_bytes: config.max_client_frame_bytes,
             max_server_plaintext_bytes: config.max_plaintext_bytes,
