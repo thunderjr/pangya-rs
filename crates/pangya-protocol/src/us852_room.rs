@@ -867,6 +867,8 @@ pub const MAX_RETAIL_PURCHASE_ITEMS: usize = 32;
 pub struct RetailPurchaseItem {
     /// Catalog type being bought.
     pub item_type_id: u32,
+    /// Days of a timed offer (`BuyItem::time`); zero for a permanent one.
+    pub days: u16,
     /// Requested quantity.
     pub quantity: u32,
     /// Client-asserted pang cost. Not authoritative.
@@ -920,13 +922,15 @@ impl RetailPurchaseItem {
     fn decode(reader: &mut PacketReader<'_>) -> Result<Self, PacketDecodeError> {
         let _unknown = reader.u32_le()?;
         let item_type_id = reader.u32_le()?;
-        let _unknown2 = reader.u16_le()?;
+        // SuperSS `BuyItem::time`, the days of a timed offer (`TYPE/pangya_game_st.h:2649-2659`).
+        let days = reader.u16_le()?;
         let _unknown3 = reader.u16_le()?;
         let quantity = reader.u32_le()?;
         let claimed_cost_pang = reader.u32_le()?;
         let claimed_cost_point = reader.u32_le()?;
         Ok(Self {
             item_type_id,
+            days,
             quantity,
             claimed_cost_pang,
             claimed_cost_point,
@@ -983,6 +987,8 @@ pub struct RetailPurchaseResponse {
 impl RetailPurchaseResponse {
     /// Status the client reads as "purchase refused".
     pub const REFUSED: u32 = 1;
+    /// SuperSS's refusal for a caddie part bought without its caddie (`GAME/channel.cpp:5970-5978`).
+    pub const NO_CADDIE: u32 = 11;
 }
 
 impl EncodePacket for RetailPurchaseResponse {

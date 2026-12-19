@@ -12703,6 +12703,176 @@ async fn game_retail_parts_rent_for_a_week_and_extend(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+/// Issues #19/#90: a part bought for an owned caddie goes on that caddie for the days bought,
+/// priced from `CaddieItem.iff` and filed by `0x00aa` as `{part, caddie id, hours, flag 2}`
+/// (SuperSS `item_manager.cpp:493-526`, `:1044-1098`); the same part again adds its days; a part
+/// for a caddie the player does not own is refused with `0x0068 {11}` (`channel.cpp:5970-5978`);
+/// the roster shows the part and its hours; and a caddie on holiday cannot be equipped, answered
+/// as a success with no caddie (`player.cpp:1206-1218`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_caddie_parts_and_holiday_equip(pool: PgPool) {
+    let account = create_account(&pool, "RetailCadPart", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let caddie_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 469762064, 'e2e.caddie.part', 1, 'caddie') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("caddie");
+    sqlx::query("UPDATE profiles SET pang = 5000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            caddie_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: None,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("caddie service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailCadPart").await;
+    let wire_id = u32::try_from(caddie_id).expect("caddie id");
+    let line = |type_id: u32, days: u16, price: u32| {
+        let mut purchase = pangya_protocol::PacketWriter::default();
+        purchase.u8(0);
+        purchase.u16_le(1);
+        purchase.u32_le(u32::MAX);
+        purchase.u32_le(type_id);
+        purchase.u16_le(days);
+        purchase.u16_le(0);
+        purchase.u32_le(1);
+        purchase.u32_le(price);
+        purchase.u32_le(0);
+        purchase.u32_le(0);
+        purchase.into_inner()
+    };
+
+    // Seven days of Pippin's part: 750 Pang, on the caddie for 168 hours.
+    send_packet(&mut stream, key, 3, 0x001d, &line(0x2200_0002, 7, 750)).await;
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+    assert_eq!(opcodes, [0x00c8, 0x0096, 0x00aa, 0x0068]);
+    assert_eq!(
+        u64::from_le_bytes(frames[0].1[0..8].try_into().expect("left")),
+        4_250
+    );
+    let row = &frames[2].1[2..];
+    assert_eq!(&row[0..4], &0x2200_0002_u32.to_le_bytes());
+    assert_eq!(&row[4..8], &wire_id.to_le_bytes(), "filed under the caddie");
+    assert_eq!(&row[8..11], &[168, 0, 2], "168 hours, time flag 2");
+    // The same part again: seven more days on top.
+    send_packet(&mut stream, key, 4, 0x001d, &line(0x2200_0002, 7, 750)).await;
+    let _ = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let (part, hours): (Option<i64>, f64) = sqlx::query_as(
+        "SELECT parts_type_id, EXTRACT(EPOCH FROM parts_until - now())::float8 / 3600 \
+         FROM caddie_employment WHERE inventory_item_id = $1",
+    )
+    .bind(caddie_id)
+    .fetch_one(&pool)
+    .await
+    .expect("part");
+    assert_eq!(part, Some(0x2200_0002));
+    assert!((335.0..=336.0).contains(&hours), "two weeks: {hours}");
+    // Papel's part without Papel: refused with 11, nothing charged.
+    send_packet(&mut stream, key, 5, 0x001d, &line(0x2000_2001, 7, 750)).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_eq!(&body[..4], &11_u32.to_le_bytes());
+    // Days with no price are refused.
+    send_packet(&mut stream, key, 6, 0x001d, &line(0x2200_0002, 15, 0)).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_eq!(&body[..4], &1_u32.to_le_bytes());
+    let pang: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("pang");
+    assert_eq!(pang, 3_500);
+
+    // On holiday it cannot be equipped: answered as a success with no caddie, and nothing is
+    // worn.
+    sqlx::query(
+        "UPDATE caddie_employment SET employed_until = now() - interval '1 hour' \
+         WHERE inventory_item_id = $1",
+    )
+    .bind(caddie_id)
+    .execute(&pool)
+    .await
+    .expect("holiday");
+    let mut equip = vec![1];
+    equip.extend_from_slice(&wire_id.to_le_bytes());
+    send_packet(&mut stream, key, 7, 0x0020, &equip).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x006b, vec![4, 1, 0, 0, 0, 0])
+    );
+    let worn: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_equipment_slots WHERE account_id = $1 AND slot_family = 'caddie'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("caddie slot");
+    assert_eq!(worn, 0);
+    drop(stream);
+
+    // The roster carries the part and its hours.
+    let token = issue_token(&pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RetailCadPart".to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut roster = None;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0071 {
+            roster = Some(body);
+        }
+    }
+    let roster = roster.expect("roster");
+    let caddie = &roster[4..];
+    assert_eq!(&caddie[8..12], &0x2200_0002_u32.to_le_bytes(), "the part");
+    let hours = u16::from_le_bytes([caddie[20], caddie[21]]);
+    assert!((335..=336).contains(&hours), "hours left: {hours}");
+    drop(stream);
+
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// A client-schema catalog with three daily quests (difficulties 1, 2, 2, as in the U.S. table),
 /// each with one objective counting to three, and a reward of two `0x1a000001` consumables.
 fn daily_quest_catalog() -> Catalog {
@@ -13129,6 +13299,19 @@ fn caddie_catalog() -> Catalog {
         pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES,
         &[pippin],
     );
+    // Caddie parts (#19): one of Pippin's (0x22000002) and one of Papel's (0x20002001), at the
+    // PAK's 260-byte width, sold for Pang with 1/7/15/30-day prices at the record's end.
+    let parts = [0x2200_0002_u32, 0x2000_2001].map(|type_id| {
+        let mut part = record(type_id, 260);
+        part[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&250_u32.to_le_bytes());
+        part[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        for (index, price) in [250_u16, 750, 0, 2_000].into_iter().enumerate() {
+            part[248 + 2 * index..250 + 2 * index].copy_from_slice(&price.to_le_bytes());
+        }
+        part
+    });
+    manifest += &stat_client_table(&base, "caddie_item.bin", "caddie_item", 260, &parts);
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("caddie catalog");
@@ -15265,13 +15448,26 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
         0x7c80_0001,
         0x4800_0001,
         0x3800_0001,
-        0x2000_0001,
         0x1400_0001,
         0x1000_0001,
         0x1800_0025,
     ] {
         buy(&mut stream, type_id).await;
     }
+    // A caddie part is not a loose row: it goes on its caddie for the days bought, so one for a
+    // caddie the player does not own, with no days, is refused (#19).
+    send_packet(
+        &mut stream,
+        key,
+        sequence,
+        0x001d,
+        &shop_line(0x2000_0001, 0),
+    )
+    .await;
+    sequence = sequence.wrapping_add(1);
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_ne!(le_u32_at(&refused, 0), 0);
     // A second caddie is refused unchanged.
     send_packet(&mut stream, key, sequence, 0x001d, &shop_line(CADDIE, 0)).await;
     let (opcode, refused) = receive_packet(&mut stream, key).await;
@@ -15289,9 +15485,9 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("state");
-    assert_eq!(pang, 1000 - 9 * 10, "nine priced rows, one free");
+    assert_eq!(pang, 1000 - 8 * 10, "eight priced rows, one free");
     assert_eq!(hair, 1);
-    assert_eq!(owned, 9, "every kind but the dye is an inventory row");
+    assert_eq!(owned, 8, "every kind but the dye is an inventory row");
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }

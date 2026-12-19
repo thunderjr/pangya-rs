@@ -8654,3 +8654,65 @@ async fn course_treasure_points_regrow_when_read_and_spend_one_per_game(pool: Pg
         1_000
     );
 }
+
+/// Issues #19/#90: the equipped caddie earns a match's experience once per match, levels up at
+/// `520 + 160 * level` with the rest carried over, and an unequipped account earns nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn caddie_experience_is_granted_once_per_match_to_the_equipped_caddie(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("CaddieExp", Some("CaddieExp")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let caddie = insert_item(&pool, account_id, 0x1c00_0010, 1, "caddie", "test.caddie").await;
+    let first = MatchId::new(Uuid::new_v4());
+    assert_eq!(
+        repository
+            .grant_caddie_experience(first, account_id, 600)
+            .await
+            .expect("no caddie"),
+        None,
+        "nothing is equipped"
+    );
+    sqlx::query(
+        "INSERT INTO caddie_employment (inventory_item_id, account_id, monthly) VALUES ($1, $2, false)",
+    )
+    .bind(caddie)
+    .bind(account_id.get())
+    .execute(&pool)
+    .await
+    .expect("employment");
+    sqlx::query(
+        "INSERT INTO player_equipment_slots (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'caddie', 0, $2, $3)",
+    )
+    .bind(account_id.get())
+    .bind(caddie)
+    .bind(0x1c00_0010_i64)
+    .execute(&pool)
+    .await
+    .expect("equip");
+    let second = MatchId::new(Uuid::new_v4());
+    let granted = repository
+        .grant_caddie_experience(second, account_id, 600)
+        .await
+        .expect("grant")
+        .expect("equipped");
+    assert_eq!((granted.level, granted.experience), (1, 80));
+    // The same match again changes nothing.
+    let replayed = repository
+        .grant_caddie_experience(second, account_id, 600)
+        .await
+        .expect("replay")
+        .expect("equipped");
+    assert_eq!(replayed, granted);
+    let stored: (i16, i64) = sqlx::query_as(
+        "SELECT level, experience FROM caddie_employment WHERE inventory_item_id = $1",
+    )
+    .bind(caddie)
+    .fetch_one(&pool)
+    .await
+    .expect("stored");
+    assert_eq!(stored, (1, 80));
+}
