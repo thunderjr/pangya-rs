@@ -75,8 +75,9 @@ use pangya_domain::{
     PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
     RetailEquipmentState, RoomError, RoomGrandPrix, RoomId, RoomName, RoomPassword, RoomProfile,
     RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind, ShopOverlay,
-    SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
-    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
+    SoloMatchResult, SourceAddressPrefix, SpecialCardEffect, SpecialCardUse,
+    StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
+    StrokeRosterOrder,
 };
 use pangya_domain::{BoxOpen, MailAttachment};
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
@@ -103,27 +104,29 @@ use pangya_protocol::{
     PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
-    RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailBigPapelPlay, RetailBigPapelPlayed, RetailBoxBalances, RetailBoxOpen, RetailBoxOpened,
-    RetailBoxSpent, RetailBoxSpentItems, RetailCaddie, RetailCard, RetailCardExchange,
-    RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
-    RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
-    RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
-    RetailCardSlotRequest, RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice,
-    RetailChannelJoined, RetailCharacter, RetailCharacterMasteryCardApply,
-    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
-    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
-    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
-    RetailCharacterStatusUpdate, RetailClientException, RetailClubChangeAnnounce,
-    RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
-    RetailContinueAloneAnswer, RetailContinueAloneOffer, RetailCookieBalanceRequest,
-    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
-    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
-    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
-    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
-    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLevelUp,
-    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RETAIL_RECENT_PLAYERS, RETAIL_SPECIAL_CARD_FAILED, RETAIL_SPECIAL_CARD_NOT_OWNED,
+    RETAIL_SPECIAL_CARD_NOT_SPECIAL, RETAIL_SPECIAL_CARD_UNKNOWN,
+    RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT, RETAIL_SPECIAL_CARD_ZERO, RepairCommitted, RepairRequest,
+    RetailAimRotate, RetailAimRotateRequest, RetailBigPapelPlay, RetailBigPapelPlayed,
+    RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,
+    RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
+    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
+    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
+    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
+    RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
+    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
+    RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
+    RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
+    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCometReliefAnnounce,
+    RetailCometReliefRequest, RetailContinueAloneAnswer, RetailContinueAloneOffer,
+    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
+    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
+    RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
+    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
+    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
     RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
     RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
     RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
@@ -158,28 +161,29 @@ use pangya_protocol::{
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailStanding,
-    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
-    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
-    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
-    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
-    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
-    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
-    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
-    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
-    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
-    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
-    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
-    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
-    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
-    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
-    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
-    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
-    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
-    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
-    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
+    RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd, RetailTurnStart,
+    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
+    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
+    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
+    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
+    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
+    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
+    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
+    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
+    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
+    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
+    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
+    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
+    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
+    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
+    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
+    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
+    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
+    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
+    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -2962,6 +2966,7 @@ where
                                         | <RetailScratchyPlay as DecodePacket>::OPCODE
                                         | <RetailBoxOpen as DecodePacket>::OPCODE
                                         | <RetailCardExchange as DecodePacket>::OPCODE
+                                        | <RetailSpecialCardUse as DecodePacket>::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -11778,6 +11783,110 @@ where
     /// SuperSS requires (`GAME/channel.cpp:12930-12935`). On success the replies follow SuperSS's
     /// order (`:12999-13037`): `0x00C8` Pang, `0x0216` items, `0x0229` rarity, `0x022A` card.
     /// Any refusal is `0x022A` with SuperSS's fallback code.
+    /// Uses one special card (client `0x00BD`) and answers `0x0160`, as SuperSS
+    /// `channel::requestUseCardSpecial` does (`GAME/channel.cpp:13054-13320`). Experience and
+    /// Pang cards then report the new balance, `0x01D9` (`SESSION/player.cpp:192-198`) or
+    /// `0x00C8` (K4T `Functions/CardCoreSystem.cs:424-436`); a timed card's effect runs until
+    /// its end date and is listed in the next login's `0x0137`.
+    async fn use_retail_special_card(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        request: RetailSpecialCardUse,
+    ) -> Result<(), GameRuntimeError> {
+        let refuse = |status| RetailSpecialCardUseResult::Refused(status);
+        if request.card_type_id == 0 {
+            return self.send(framed, &refuse(RETAIL_SPECIAL_CARD_ZERO)).await;
+        }
+        let card_type = ItemTypeId::new(request.card_type_id);
+        let Some(info) = self.catalog.card(card_type) else {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_UNKNOWN))
+                .await;
+        };
+        if info.kind != pangya_data::CardKind::Special {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_NOT_SPECIAL))
+                .await;
+        }
+        let Some(effect) = cards::special_card_effect(&info, &mut OsRng) else {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT))
+                .await;
+        };
+        let used = match self
+            .repository
+            .use_special_card(SpecialCardUse {
+                account_id,
+                operation_id,
+                card_type_id: card_type,
+                effect,
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(used) | EconomyCommit::Replayed(used)) => used,
+            Err(EconomyError::NotOwned | EconomyError::Depleted) => {
+                return self
+                    .send(framed, &refuse(RETAIL_SPECIAL_CARD_NOT_OWNED))
+                    .await;
+            }
+            Err(error) => {
+                tracing::debug!(?error, "special card use refused");
+                return self.send(framed, &refuse(RETAIL_SPECIAL_CARD_FAILED)).await;
+            }
+        };
+        self.send(
+            framed,
+            &RetailSpecialCardUseResult::Used {
+                inventory_id: u32::try_from(used.card.inventory_id.get()).unwrap_or(0),
+                card_type_id: request.card_type_id,
+                window: used.timed.map(|timed| (timed.started_at, timed.expires_at)),
+            },
+        )
+        .await?;
+        match effect {
+            SpecialCardEffect::Experience(amount) => {
+                // SuperSS announces a level-up first, then the level and the experience within
+                // it (`SESSION/player.cpp:182-198`).
+                let before = PlayerLevel::from_total_experience(
+                    used.experience.saturating_sub(amount.into()),
+                );
+                let after = PlayerLevel::from_total_experience(used.experience);
+                let gained = before.levels_gained(after);
+                if gained > 0 {
+                    self.send(
+                        framed,
+                        &RetailLevelUp {
+                            gained,
+                            level: after.level,
+                        },
+                    )
+                    .await?;
+                }
+                self.send(
+                    framed,
+                    &RetailExperienceUpdate {
+                        level: u32::from(after.level),
+                        experience: after.experience,
+                    },
+                )
+                .await
+            }
+            SpecialCardEffect::Pang(_) => {
+                self.send(
+                    framed,
+                    &RetailPangSpent {
+                        remaining: used.pang,
+                        spent: 0,
+                    },
+                )
+                .await
+            }
+            SpecialCardEffect::Timed { .. } => Ok(()),
+        }
+    }
+
     async fn exchange_retail_cards(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -13230,6 +13339,25 @@ where
                             &RetailCardExchangeResult::Failed {
                                 status: RETAIL_CARD_EXCHANGE_FAILED,
                             },
+                        )
+                        .await
+                    }
+                }
+            }
+            <RetailSpecialCardUse as DecodePacket>::OPCODE => {
+                match decode_packet_payload::<RetailSpecialCardUse>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.use_retail_special_card(framed, account_id, operation_id, request)
+                            .await
+                    }
+                    Err(_) => {
+                        self.send(
+                            framed,
+                            &RetailSpecialCardUseResult::Refused(RETAIL_SPECIAL_CARD_FAILED),
                         )
                         .await
                     }
@@ -14968,9 +15096,30 @@ where
                     card_type_id: card,
                     slot,
                     kind: card_slot_kind(slot),
+                    effect: (0, 0),
+                    window: None,
                 })
             })
             .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        // Running special cards follow, with no character or slot, their effect and dates, as
+        // SuperSS keeps them in the same list (`GAME/channel.cpp:13253-13270`).
+        let mut equipped = equipped;
+        equipped.extend(
+            self.repository
+                .active_special_cards(snapshot.account.id)
+                .await
+                .map_err(|_| GameRuntimeError::Snapshot)?
+                .into_iter()
+                .map(|card| RetailEquippedCard {
+                    character_type_id: 0,
+                    character_id: 0,
+                    card_type_id: card.card_type_id.get(),
+                    slot: 0,
+                    kind: 2,
+                    effect: (u32::from(card.effect), u32::from(card.amount)),
+                    window: Some((card.started_at, card.expires_at)),
+                }),
+        );
         self.send(framed, &RetailEquippedCards { cards: equipped })
             .await?;
 

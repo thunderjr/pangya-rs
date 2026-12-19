@@ -3755,7 +3755,7 @@ struct CharacterRow {
 /// level beside the experience (SuperSS-Dev `CmdUpdateLevelAndExp`, `player_info.cpp:2130`;
 /// K4T `EXPCoreSystem.cs:69`); here it is kept equal to what the total derives, so readers
 /// may use either.
-fn persisted_level(experience: i64) -> i32 {
+pub(crate) fn persisted_level(experience: i64) -> i32 {
     i32::from(PlayerLevel::from_total_experience(u64::try_from(experience).unwrap_or(0)).level)
 }
 
