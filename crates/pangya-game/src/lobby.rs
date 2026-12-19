@@ -301,6 +301,15 @@ pub enum LobbyStrokeCommand {
     Relay(RetailMatchRelay),
     /// Publish this participant's hole-loading progress to the rest of the match.
     LoadProgress(u8),
+    /// The hole this participant's client loaded: its tee and the pin (`0x001A`).
+    HoleInfo {
+        /// Tee position.
+        tee: crate::stroke_state::BallPosition,
+        /// Pin position.
+        pin: crate::stroke_state::BallPosition,
+    },
+    /// Where this participant's ball came to rest.
+    BallMoved(crate::stroke_state::BallPosition),
     /// Participant give-up.
     GiveUp,
     /// The survivor's answer to the continue-alone offer: play on (`true`) or end the match.
@@ -331,6 +340,13 @@ pub enum LobbyStrokeRouteResult {
 }
 
 /// Typed M6 persistence work retained independently of connection mappings.
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LobbyStrokePersistence {
     /// Aggregate no-reward abort.
@@ -1873,6 +1889,14 @@ impl LobbyRegistry {
                 .map(|()| LobbyStrokeRouteResult::Applied),
             LobbyStrokeCommand::LoadProgress(progress) => handle
                 .retail_load_progress(connection_id, progress)
+                .await
+                .map(|()| LobbyStrokeRouteResult::Applied),
+            LobbyStrokeCommand::HoleInfo { tee, pin } => handle
+                .stroke_hole_info(connection_id, tee, pin)
+                .await
+                .map(|()| LobbyStrokeRouteResult::Applied),
+            LobbyStrokeCommand::BallMoved(position) => handle
+                .stroke_ball_moved(connection_id, position)
                 .await
                 .map(|()| LobbyStrokeRouteResult::Applied),
             LobbyStrokeCommand::HoleOut => handle

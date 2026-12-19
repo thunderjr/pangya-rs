@@ -38,8 +38,9 @@ use crate::{
         ShopMember,
     },
     stroke_state::{
-        StrokeDeadline, StrokeDeadlineOutcome, StrokeHoleOutOutcome, StrokeLoadingOutcome,
-        StrokeMatchError, StrokeMatchPhase, StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan,
+        BallPosition, StrokeDeadline, StrokeDeadlineOutcome, StrokeHoleOutOutcome,
+        StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeMatchState,
+        StrokeRelayOutcome, StrokeStartPlan,
     },
     team_match,
     tourney::{
@@ -774,6 +775,13 @@ struct ScheduledDeadline {
     kind: MatchDeadlineKind,
 }
 
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingStrokePersistence {
     Abort(AbortStrokeMatch),
@@ -1887,6 +1895,17 @@ impl RoomState {
         {
             return Err(StrokeMatchError::RosterMismatch);
         }
+        // A team match must carry the room's own teams, seat for seat.
+        let teams: Vec<u8> = order
+            .iter()
+            .map(|index| self.members[*index].team)
+            .collect();
+        let team_mode = team_match::is_team_mode(self.settings.profile().mode);
+        if (team_mode && plan.teams() != Some(teams.as_slice()))
+            || (!team_mode && plan.teams().is_some())
+        {
+            return Err(StrokeMatchError::RosterMismatch);
+        }
         let begin = self.stroke.prepare_start(plan)?;
         self.pending_stroke_persistence = None;
         self.stroke_persistence_recipient = None;
@@ -2932,6 +2951,17 @@ enum RoomCommand {
         progress: u8,
         reply: oneshot::Sender<Result<(), StrokeMatchError>>,
     },
+    StrokeHoleInfo {
+        caller: PlayerConnectionId,
+        tee: BallPosition,
+        pin: BallPosition,
+        reply: oneshot::Sender<Result<(), StrokeMatchError>>,
+    },
+    StrokeBallMoved {
+        caller: PlayerConnectionId,
+        position: BallPosition,
+        reply: oneshot::Sender<Result<(), StrokeMatchError>>,
+    },
     StrokeContinueAnswer {
         caller: PlayerConnectionId,
         play_on: bool,
@@ -2960,6 +2990,13 @@ enum RoomCommand {
 }
 
 /// Persistence work retained by a room closure/control transition.
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoomCloseOutcome {
     /// No active persistence work.
@@ -3631,6 +3668,46 @@ impl RoomHandle {
         receive.await.map_err(|_| StrokeMatchError::Closed)?
     }
 
+    /// Records the hole a participant's client loaded: its tee and the pin (`0x001A`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrokeMatchError`] when no match is running or the caller is not in it.
+    pub async fn stroke_hole_info(
+        &self,
+        caller: PlayerConnectionId,
+        tee: BallPosition,
+        pin: BallPosition,
+    ) -> Result<(), StrokeMatchError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_stroke(RoomCommand::StrokeHoleInfo {
+            caller,
+            tee,
+            pin,
+            reply,
+        })?;
+        receive.await.map_err(|_| StrokeMatchError::Closed)?
+    }
+
+    /// Records where the caller's ball came to rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrokeMatchError`] when no match is running or the caller is not in it.
+    pub async fn stroke_ball_moved(
+        &self,
+        caller: PlayerConnectionId,
+        position: BallPosition,
+    ) -> Result<(), StrokeMatchError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_stroke(RoomCommand::StrokeBallMoved {
+            caller,
+            position,
+            reply,
+        })?;
+        receive.await.map_err(|_| StrokeMatchError::Closed)?
+    }
+
     /// Records that a participant holed out, and returns automatic settlement once both have.
     ///
     /// # Errors
@@ -4282,6 +4359,23 @@ async fn handle_normal(
             reply,
         } => {
             let _ignored = reply.send(state.retail_load_progress(caller, progress));
+            true
+        }
+        RoomCommand::StrokeHoleInfo {
+            caller,
+            tee,
+            pin,
+            reply,
+        } => {
+            let _ignored = reply.send(state.stroke.hole_info(caller, tee, pin));
+            true
+        }
+        RoomCommand::StrokeBallMoved {
+            caller,
+            position,
+            reply,
+        } => {
+            let _ignored = reply.send(state.stroke.ball_moved(caller, position));
             true
         }
         RoomCommand::StrokeContinueAnswer {

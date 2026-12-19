@@ -35,6 +35,8 @@ pub struct StrokeStartPlan {
     /// Whether a participant leaving during the load lets the others play on (retail) rather
     /// than aborting the match (the synthetic M6 contract).
     loading_departure_continues: bool,
+    /// Each roster seat's team in a team match (Red 0, Blue 1); `None` for individual play.
+    teams: Option<StrokeSeats<u8>>,
 }
 
 impl StrokeStartPlan {
@@ -81,7 +83,31 @@ impl StrokeStartPlan {
             game_timeout,
             max_strokes,
             loading_departure_continues: false,
+            teams: None,
         })
+    }
+
+    /// Plays the match as two teams sharing a ball each (SuperSS-Dev `Match`), one team per
+    /// roster seat, Red `0` or Blue `1`.
+    ///
+    /// # Errors
+    /// Returns [`StrokeMatchError::UnbalancedTeams`] unless there is one entry per seat and the
+    /// two teams have the same one or two players.
+    pub fn with_teams(mut self, teams: &[u8]) -> Result<Self, StrokeMatchError> {
+        let red = teams.iter().filter(|team| **team == 0).count();
+        let blue = teams.iter().filter(|team| **team == 1).count();
+        if teams.len() != self.roster.len() || red + blue != teams.len() || red != blue || red > 2 {
+            return Err(StrokeMatchError::UnbalancedTeams);
+        }
+        self.teams =
+            Some(StrokeSeats::from_slice(teams).map_err(|_| StrokeMatchError::UnbalancedTeams)?);
+        Ok(self)
+    }
+
+    /// Each roster seat's team, in a team match.
+    #[must_use]
+    pub fn teams(&self) -> Option<&[u8]> {
+        self.teams.as_ref().map(StrokeSeats::as_slice)
     }
 
     /// Lets the remaining participants play on when someone leaves during the load, as the
@@ -225,6 +251,13 @@ pub enum StrokeDeadline {
 }
 
 /// Result of a pure deadline transition.
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StrokeDeadlineOutcome {
     /// Deadline was stale and did not mutate state.
@@ -365,6 +398,34 @@ struct PlayerState {
     departed: bool,
     /// Forfeited after finishing the last hole: still a quit, but the card's score stands.
     finished_card: bool,
+    /// Where this player's ball lies on the current hole, as the client last reported it.
+    ball: Option<BallPosition>,
+    /// Strokes on the current hole; in a team match, the team's.
+    hole_strokes: u16,
+}
+
+/// A ball or pin position in course coordinates, as the client reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallPosition {
+    /// East-west axis.
+    pub x: f32,
+    /// Height.
+    pub y: f32,
+    /// North-south axis.
+    pub z: f32,
+}
+
+impl BallPosition {
+    /// Ground distance to another position, ignoring height, as SuperSS's `Location::diffXZ`
+    /// measures a ball against the pin (`Game Server/TYPE/pangya_game_st.h:1912-1918`).
+    #[must_use]
+    pub fn ground_distance(self, other: Self) -> f32 {
+        (self.x - other.x).hypot(self.z - other.z)
+    }
+
+    const fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
 }
 
 #[expect(
@@ -396,6 +457,8 @@ struct ActiveMatch {
     game_generation: u64,
     /// The continue-alone offer is due once the survivor's shot in flight lands.
     continue_offer_due: bool,
+    /// The current hole's pin, from the clients' hole information (`0x001A`).
+    pin: Option<BallPosition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -556,6 +619,8 @@ impl StrokeMatchState {
                 last_result: None,
                 departed: false,
                 finished_card: false,
+                ball: None,
+                hole_strokes: 0,
             })
             .collect();
         self.active = Some(ActiveMatch {
@@ -568,6 +633,7 @@ impl StrokeMatchState {
             turn_generation: 0,
             game_generation: 0,
             continue_offer_due: false,
+            pin: None,
         });
         Ok(begin)
     }
@@ -648,6 +714,9 @@ impl StrokeMatchState {
         active.turn_generation = 1;
         active.game_generation = 1;
         active.phase = ActivePhase::AwaitAction;
+        if let Some(shooter) = team_shooter(active) {
+            active.active = shooter;
+        }
         Ok(())
     }
 
@@ -770,13 +839,24 @@ impl StrokeMatchState {
             .turn_generation
             .checked_add(1)
             .ok_or(StrokeMatchError::Invariant)?;
-        active.players[index].strokes = next_strokes;
         active.players[index].last_result = Some(result);
         active.players[index].sequence = next_sequence;
-        if result.holed() {
-            active.players[index].completion = Some(StrokeCompletion::Holed);
+        let completion = if result.holed() {
+            Some(StrokeCompletion::Holed)
         } else if next_strokes == u16::from(active.plan.max_strokes) {
-            active.players[index].completion = Some(StrokeCompletion::StrokeCap);
+            Some(StrokeCompletion::StrokeCap)
+        } else {
+            None
+        };
+        // A team shares one ball: the stroke, and the hole it finishes, are the whole team's
+        // (SuperSS `Match::startTime` adds each stroke to the team, `match.cpp:651-684`).
+        for member in sharing_ball(active, index) {
+            let player = &mut active.players[member];
+            player.strokes = next_strokes;
+            player.hole_strokes = player.hole_strokes.saturating_add(1);
+            if completion.is_some() {
+                player.completion = completion;
+            }
         }
         active.turn = next_turn;
         if active
@@ -800,7 +880,7 @@ impl StrokeMatchState {
                 settlement: Some(commit),
             });
         }
-        active.active = next_unfinished(active, index);
+        active.active = next_shooter(active, index);
         active.turn_generation = next_generation;
         active.phase = ActivePhase::AwaitAction;
         if active.continue_offer_due {
@@ -863,6 +943,76 @@ impl StrokeMatchState {
         Ok(None)
     }
 
+    /// Records the hole a participant's client loaded (`0x001A`): the pin, and the caller's ball
+    /// on the tee. SuperSS keeps both from this frame (`VersusBase::requestInitHole` and, for a
+    /// team, `Match::requestInitHole`, `Game Server/GAME/match.cpp:266-334`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no match, the caller is not a participant, or a position
+    /// is not finite.
+    pub fn hole_info(
+        &mut self,
+        caller: PlayerConnectionId,
+        tee: BallPosition,
+        pin: BallPosition,
+    ) -> Result<(), StrokeMatchError> {
+        let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
+        let index = player_index(active, caller)?;
+        if !tee.is_finite() || !pin.is_finite() {
+            return Err(StrokeMatchError::InvalidProgress);
+        }
+        active.pin = Some(pin);
+        active.players[index].ball = Some(tee);
+        Ok(())
+    }
+
+    /// Records where the caller's ball came to rest (`0x001B` shot sync, or a `0x0019` relief
+    /// drop). Only the shooter's own report moves its ball: SuperSS ignores a sync another
+    /// client sends about someone else (`Match::requestTranslateSyncShotData`,
+    /// `Game Server/GAME/match.cpp:745-770`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no match, the caller is not a participant, or the position
+    /// is not finite.
+    pub fn ball_moved(
+        &mut self,
+        caller: PlayerConnectionId,
+        position: BallPosition,
+    ) -> Result<(), StrokeMatchError> {
+        let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
+        let index = player_index(active, caller)?;
+        if !position.is_finite() {
+            return Err(StrokeMatchError::InvalidProgress);
+        }
+        // A team's ball is the team's (`Match` keeps one location per team, `match.cpp:766-773`).
+        for member in sharing_ball(active, index) {
+            active.players[member].ball = Some(position);
+        }
+        Ok(())
+    }
+
+    /// The current hole's pin, once a client has reported it.
+    #[must_use]
+    pub fn pin(&self) -> Option<BallPosition> {
+        self.active.as_ref().and_then(|active| active.pin)
+    }
+
+    /// Where a participant's ball lies on the current hole, once reported.
+    #[must_use]
+    pub fn ball(&self, connection_id: PlayerConnectionId) -> Option<BallPosition> {
+        let active = self.active.as_ref()?;
+        let index = player_index(active, connection_id).ok()?;
+        active.players[index].ball
+    }
+
+    /// A participant's ground distance to the pin, when both are known.
+    #[must_use]
+    pub fn distance_to_pin(&self, connection_id: PlayerConnectionId) -> Option<f32> {
+        Some(self.ball(connection_id)?.ground_distance(self.pin()?))
+    }
+
     /// Records that a participant's ball is in the hole, without charging a stroke.
     ///
     /// A retail client plays the holing shot through the ordinary action/result pair and only
@@ -889,7 +1039,9 @@ impl StrokeMatchState {
         if active.players[index].strokes == 0 {
             return Err(StrokeMatchError::InvalidPhase);
         }
-        active.players[index].completion = Some(StrokeCompletion::Holed);
+        for member in sharing_ball(active, index) {
+            active.players[member].completion = Some(StrokeCompletion::Holed);
+        }
         if active
             .players
             .iter()
@@ -907,7 +1059,7 @@ impl StrokeMatchState {
             active.phase = ActivePhase::ResultsPending(commit);
             return Ok(StrokeHoleOutOutcome::Settlement(commit));
         }
-        if index == active.active {
+        if active.players[active.active].completion.is_some() {
             let next_turn = active
                 .turn
                 .checked_add(1)
@@ -916,7 +1068,7 @@ impl StrokeMatchState {
                 .turn_generation
                 .checked_add(1)
                 .ok_or(StrokeMatchError::Invariant)?;
-            active.active = next_unfinished(active, index);
+            active.active = next_shooter(active, index);
             active.turn = next_turn;
             active.turn_generation = next_generation;
         }
@@ -1323,12 +1475,21 @@ fn start_next_hole(active: &mut ActiveMatch) -> Result<(), StrokeMatchError> {
         player.sequence = 1;
         player.last_action = None;
         player.last_result = None;
+        player.hole_strokes = 0;
+    }
+    // The next hole's tee and pin arrive with its hole information.
+    active.pin = None;
+    for player in &mut active.players {
+        player.ball = None;
     }
     active.active = active
         .players
         .iter()
         .position(|player| player.completion.is_none())
         .ok_or(StrokeMatchError::Invariant)?;
+    if active.plan.teams.is_some() {
+        active.active = team_shooter(active).ok_or(StrokeMatchError::Invariant)?;
+    }
     Ok(())
 }
 
@@ -1341,6 +1502,82 @@ fn player_index(
         .iter()
         .position(|player| player.connection_id == caller)
         .ok_or(StrokeMatchError::NotParticipant)
+}
+
+/// The seats that share `index`'s ball: its whole team in a team match, itself otherwise.
+fn sharing_ball(active: &ActiveMatch, index: usize) -> Vec<usize> {
+    match active.plan.teams {
+        Some(teams) => (0..active.players.len())
+            .filter(|seat| {
+                *seat == index
+                    || (teams[*seat] == teams[index] && !is_forfeited(&active.players[*seat]))
+            })
+            .collect(),
+        None => vec![index],
+    }
+}
+
+/// Who shoots after `previous`: the next unfinished player in individual play, the team rule
+/// in a team match.
+fn next_shooter(active: &ActiveMatch, previous: usize) -> usize {
+    if active.plan.teams.is_some() {
+        team_shooter(active).unwrap_or(previous)
+    } else {
+        next_unfinished(active, previous)
+    }
+}
+
+/// The shooter in a team match, or `None` once both teams have finished the hole.
+///
+/// The team that plays is chosen as SuperSS's `Match::sort_team_turn` orders them
+/// (`Game Server/GAME/match.cpp:1839-1866`): a team still on the tee first, then the team whose
+/// ball is farther from the pin, then the one with fewer strokes, then Red. Within the team the
+/// players alternate, starting with a different one on each hole: player
+/// `(hole - 1 + strokes) % size` in room order (`Team::requestCalculePlayerTurn`,
+/// `GAME/team.cpp:366-374`, where every stroke advances `player_start_hole`, `match.cpp:664`).
+///
+/// SuperSS also breaks ties by the previous hole's winner, points and Pang; those come with
+/// team scoring.
+fn team_shooter(active: &ActiveMatch) -> Option<usize> {
+    let teams = active.plan.teams?;
+    // A player who left is skipped; the teammate plays the team's ball on.
+    let members = |team: u8| -> Vec<usize> {
+        (0..active.players.len())
+            .filter(|seat| teams[*seat] == team && !is_forfeited(&active.players[*seat]))
+            .collect()
+    };
+    let distance = |seat: usize| -> Option<f32> {
+        Some(active.players[seat].ball?.ground_distance(active.pin?))
+    };
+    let mut playing: Vec<(u8, Vec<usize>)> = [0_u8, 1]
+        .into_iter()
+        .map(|team| (team, members(team)))
+        .filter(|(_, seats)| {
+            seats
+                .first()
+                .is_some_and(|seat| active.players[*seat].completion.is_none())
+        })
+        .collect();
+    playing.sort_by(|(left_team, left), (right_team, right)| {
+        let (left_seat, right_seat) = (left[0], right[0]);
+        let left_strokes = active.players[left_seat].hole_strokes;
+        let right_strokes = active.players[right_seat].hole_strokes;
+        (left_strokes != 0)
+            .cmp(&(right_strokes != 0))
+            .then_with(|| {
+                // Farther first; an unreported ball compares equal.
+                match (distance(left_seat), distance(right_seat)) {
+                    (Some(left), Some(right)) => right.total_cmp(&left),
+                    _ => Ordering::Equal,
+                }
+            })
+            .then_with(|| left_strokes.cmp(&right_strokes))
+            .then_with(|| left_team.cmp(right_team))
+    });
+    let (_, seats) = playing.first()?;
+    let hole_index = usize::from(active.current_hole.saturating_sub(1));
+    let strokes = usize::from(active.players[seats[0]].hole_strokes);
+    seats.get((hole_index + strokes) % seats.len()).copied()
 }
 
 /// The next unfinished player after `previous` in roster order, wrapping; for two players this
@@ -1654,6 +1891,17 @@ mod tests {
             .settlement()
     }
 
+    fn finish_shot(
+        state: &mut StrokeMatchState,
+        caller: u64,
+        sequence: u32,
+    ) -> Option<CommitStrokeMatch> {
+        state
+            .accept_result(connection(caller), result(sequence, 0.0, false))
+            .unwrap_or_else(|error| unreachable!("{error:?}"))
+            .settlement()
+    }
+
     fn active_player(state: &StrokeMatchState) -> Option<PlayerConnectionId> {
         match state.phase() {
             StrokeMatchPhase::AwaitAction { active, .. } => Some(active),
@@ -1785,6 +2033,149 @@ mod tests {
             state.disconnect(connection(2)),
             Ok(StrokeDeadlineOutcome::Settlement(_))
         ));
+    }
+
+    #[test]
+    fn teams_share_a_ball_the_farther_team_plays_and_teammates_alternate() {
+        // Seats 1 and 3 are Red, 2 and 4 Blue.
+        let plan = plan_for(4, 2)
+            .with_teams(&[0, 1, 0, 1])
+            .unwrap_or_else(|_| unreachable!());
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        let at = |z: f32| BallPosition { x: 0.0, y: 0.0, z };
+        for seat in 1..=4 {
+            assert_eq!(
+                state.hole_info(connection(seat), at(0.0), at(300.0)),
+                Ok(())
+            );
+        }
+        // Red tees off first, with its first player on hole 1.
+        assert_eq!(active_player(&state), Some(connection(1)));
+        // The client's sync (`0x001B`) lands before its shot-end barrier (`0x001C`).
+        assert_eq!(
+            state.accept_action(connection(1), action(1, 1.0)),
+            Ok(RelayDisposition::Accepted)
+        );
+        assert_eq!(state.ball_moved(connection(1), at(200.0)), Ok(()));
+        assert_eq!(finish_shot(&mut state, 1, 1), None);
+        // Blue has not teed off yet.
+        assert_eq!(active_player(&state), Some(connection(2)));
+        assert_eq!(
+            state.accept_action(connection(2), action(1, 1.0)),
+            Ok(RelayDisposition::Accepted)
+        );
+        assert_eq!(state.ball_moved(connection(2), at(250.0)), Ok(()));
+        assert_eq!(finish_shot(&mut state, 2, 1), None);
+        // Red's ball is 100 away against Blue's 50: Red again, its other player.
+        assert_eq!(active_player(&state), Some(connection(3)));
+        assert_eq!(shoot(&mut state, 3, 1, false), None);
+        assert_eq!(
+            state.hole_out(connection(3)),
+            Ok(StrokeHoleOutOutcome::Waiting)
+        );
+        // Red holed in two; Blue plays on with its other player.
+        assert_eq!(active_player(&state), Some(connection(4)));
+        assert_eq!(shoot(&mut state, 4, 1, false), None);
+        assert_eq!(
+            state.hole_out(connection(2)),
+            Ok(StrokeHoleOutOutcome::Waiting)
+        );
+        // Hole 2: Red again first, now starting with its second player.
+        assert!(matches!(
+            state.phase(),
+            StrokeMatchPhase::AwaitAction { hole: 2, .. }
+        ));
+        assert_eq!(active_player(&state), Some(connection(3)));
+        assert_eq!(
+            state.accept_action(connection(1), action(1, 1.0)),
+            Err(StrokeMatchError::InvalidTurn)
+        );
+        assert_eq!(shoot(&mut state, 3, 1, false), None);
+        assert_eq!(
+            state.hole_out(connection(1)),
+            Ok(StrokeHoleOutOutcome::Waiting)
+        );
+        assert_eq!(active_player(&state), Some(connection(4)));
+        assert_eq!(shoot(&mut state, 4, 1, false), None);
+        let commit = match state.hole_out(connection(4)) {
+            Ok(StrokeHoleOutOutcome::Settlement(commit)) => commit,
+            other => unreachable!("{other:?}"),
+        };
+        // Every player carries the team's strokes: Red 2 + 1, Blue 2 + 1.
+        let strokes: Vec<_> = commit
+            .players()
+            .iter()
+            .map(|player| player.strokes())
+            .collect();
+        assert_eq!(strokes, [3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn team_plans_need_balanced_sides() {
+        assert_eq!(
+            plan_for(2, 1).with_teams(&[0, 0]).map(|_| ()),
+            Err(StrokeMatchError::UnbalancedTeams)
+        );
+        assert_eq!(
+            plan_for(4, 1).with_teams(&[0, 1, 0]).map(|_| ()),
+            Err(StrokeMatchError::UnbalancedTeams)
+        );
+        assert!(plan_for(2, 1).with_teams(&[1, 0]).is_ok());
+    }
+
+    #[test]
+    fn balls_and_the_pin_are_tracked_per_hole() {
+        let plan = plan_for(2, 2);
+        let mut state = StrokeMatchState::new();
+        let at = |x: f32, z: f32| BallPosition { x, y: 0.0, z };
+        assert_eq!(
+            state.hole_info(connection(1), at(0.0, 0.0), at(0.0, 300.0)),
+            Err(StrokeMatchError::InvalidPhase)
+        );
+        playing_all(&mut state, &plan);
+        assert_eq!(
+            state.hole_info(connection(1), at(0.0, 0.0), at(0.0, 300.0)),
+            Ok(())
+        );
+        assert_eq!(
+            state.hole_info(connection(2), at(1.0, 0.0), at(0.0, 300.0)),
+            Ok(())
+        );
+        assert_eq!(state.distance_to_pin(connection(1)), Some(300.0));
+        assert_eq!(
+            state.ball_moved(
+                connection(1),
+                BallPosition {
+                    x: 30.0,
+                    y: 5.0,
+                    z: 260.0
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(state.distance_to_pin(connection(1)), Some(50.0));
+        assert_eq!(
+            state.ball_moved(connection(9), at(0.0, 0.0)),
+            Err(StrokeMatchError::NotParticipant)
+        );
+        assert_eq!(
+            state.ball_moved(
+                connection(2),
+                BallPosition {
+                    x: f32::NAN,
+                    y: 0.0,
+                    z: 0.0
+                }
+            ),
+            Err(StrokeMatchError::InvalidProgress)
+        );
+        // Finishing the hole clears both until the next hole's information arrives.
+        assert_eq!(shoot(&mut state, 1, 1, true), None);
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        assert_eq!(state.pin(), None);
+        assert_eq!(state.ball(connection(1)), None);
+        assert_eq!(state.distance_to_pin(connection(2)), None);
     }
 
     #[test]

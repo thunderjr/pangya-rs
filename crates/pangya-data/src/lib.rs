@@ -1884,11 +1884,11 @@ impl Catalog {
             .and_then(|at| record.opaque.get(at..at + 4))
             .and_then(|bytes| bytes.try_into().ok())
             .map(f32::from_le_bytes);
-        pangya_domain::RetailCourseReward {
-            star_num: star.map_or(0, |star| star & 0x0f),
-            pang_rate: rate.filter(|rate| rate.is_finite()).unwrap_or(1.0),
-            ..plain
-        }
+        pangya_domain::RetailCourseReward::new(
+            star.map_or(0, |star| star & 0x0f),
+            rate.filter(|rate| rate.is_finite()).unwrap_or(1.0),
+            plain.clear_bonus,
+        )
     }
 
     /// The contents of a set as `(catalog id, quantity)`, in slot order, from the PAK
