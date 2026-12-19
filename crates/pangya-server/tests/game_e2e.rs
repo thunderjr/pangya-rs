@@ -10439,7 +10439,8 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
     }
 
     // Item use: owned and equipped once, so the first use is debited and announced to both and
-    // the second is refused in silence.
+    // the second is refused in silence. The user also gets the `0x0216` line for its stack
+    // (K4T `Game/GameBase.cs:961-977`), and the item leaves its item-bar slot.
     send_packet(
         &mut host,
         host_key,
@@ -10448,8 +10449,22 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         &0x1a00_0001_u32.to_le_bytes(),
     )
     .await;
-    let host_item = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let mut host_item = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
     let guest_item = drain_frames(&mut guest_stream, guest_key, Duration::from_millis(900)).await;
+    let (opcode, update) = host_item.remove(0);
+    assert_eq!(opcode, 0x0216, "the user's stack update comes first");
+    assert_eq!(
+        u32::from_le_bytes(update[4..8].try_into().expect("count")),
+        1
+    );
+    let line = &update[8..];
+    assert_eq!(line[0], 0x02);
+    assert_eq!(&line[1..5], &0x1a00_0001_u32.to_le_bytes());
+    assert_eq!(
+        &line[13..21],
+        &[2, 0, 0, 0, 1, 0, 0, 0],
+        "two before, one after"
+    );
     assert_eq!(host_item, guest_item, "both see the same announcement");
     assert_eq!(host_item.len(), 1);
     let (opcode, body) = &host_item[0];
@@ -10463,6 +10478,18 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         .await
         .expect("debited consumable");
     assert_eq!(remaining, 1, "the use is debited durably");
+    let slots: Vec<i64> = sqlx::query_scalar(
+        "SELECT item_type_id FROM player_equipment_slots \
+         WHERE account_id = $1 AND slot_family = 'consumable'",
+    )
+    .bind(owner.account.id.get())
+    .fetch_all(&pool)
+    .await
+    .expect("item bar");
+    assert!(
+        !slots.contains(&0x1a00_0001),
+        "the used item left its slot: {slots:?}"
+    );
     send_packet(
         &mut host,
         host_key,
