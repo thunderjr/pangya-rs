@@ -1677,14 +1677,16 @@ pub enum RetailEquipmentAnnounce {
         /// Club-set catalog id.
         club_type_id: u32,
     },
-    /// Equipped character data.
+    /// The whole equipped `CharacterInfo`: parts, stats, mastery and the twelve card slots.
+    ///
+    /// SuperSS writes the full block (`PACKET/packet_func_sv.cpp:4838-4842`), and room members
+    /// take the character's card loadout, and with it the stat bonuses the client derives from
+    /// it, from this block.
     Character {
         /// Connection whose loadout changed.
         connection_id: u32,
-        /// Character catalog id.
-        character_type_id: u32,
-        /// Character roster slot.
-        character_uid: u32,
+        /// The character block as stored.
+        character: Box<RetailCharacter>,
     },
 }
 
@@ -1734,23 +1736,11 @@ impl EncodePacket for RetailEquipmentAnnounce {
             }
             Self::Character {
                 connection_id,
-                character_type_id,
-                character_uid,
+                character,
             } => {
                 writer.u8(4);
                 writer.u32_le(*connection_id);
-                RetailCharacter {
-                    iff_id: *character_type_id,
-                    uid: *character_uid,
-                    hair_color: 0,
-                    part_iff_ids: [0; CHARACTER_PARTS],
-                    part_uids: [0; CHARACTER_PARTS],
-                    aux_parts: [0; crate::CHARACTER_AUX_PARTS],
-                    stats: [0; crate::CHARACTER_STATS],
-                    mastery: 0,
-                    cards: [0; crate::CHARACTER_CARDS],
-                }
-                .encode_body(writer);
+                character.encode_body(writer);
             }
         }
         Ok(())
@@ -2732,14 +2722,30 @@ mod tests {
 
     #[test]
     fn packetdoc_004b_has_zero_prefix_type_connection_and_payload() {
+        let mut cards = [0; crate::CHARACTER_CARDS];
+        cards[0] = 0x7c00_0001;
         let packet = RetailEquipmentAnnounce::Character {
             connection_id: 0x1122_3344,
-            character_type_id: 0x0400_000b,
-            character_uid: 42,
+            character: Box::new(RetailCharacter {
+                iff_id: 0x0400_000b,
+                uid: 42,
+                hair_color: 0,
+                part_iff_ids: [0; CHARACTER_PARTS],
+                part_uids: [0; CHARACTER_PARTS],
+                aux_parts: [0; crate::CHARACTER_AUX_PARTS],
+                stats: [1, 2, 3, 4, 5],
+                mastery: 0,
+                cards,
+            }),
         };
         let bytes = encode_packet_payload(&packet, &profile()).expect("encode announce");
         assert_eq!(&bytes[..9], &[0, 0, 0, 0, 4, 0x44, 0x33, 0x22, 0x11]);
         assert_eq!(bytes.len(), 9 + CHARACTER_BLOCK_BYTES);
+        let card = 0x7c00_0001_u32.to_le_bytes();
+        assert!(
+            bytes.windows(4).any(|window| window == card),
+            "the card loadout rides the block"
+        );
     }
 
     #[test]
