@@ -1888,6 +1888,17 @@ impl RoomState {
         {
             return Err(StrokeMatchError::RosterMismatch);
         }
+        // A team match must carry the room's own teams, seat for seat.
+        let teams: Vec<u8> = order
+            .iter()
+            .map(|index| self.members[*index].team)
+            .collect();
+        let team_mode = team_match::is_team_mode(self.settings.profile().mode);
+        if (team_mode && plan.teams() != Some(teams.as_slice()))
+            || (!team_mode && plan.teams().is_some())
+        {
+            return Err(StrokeMatchError::RosterMismatch);
+        }
         let begin = self.stroke.prepare_start(plan)?;
         self.pending_stroke_persistence = None;
         self.stroke_persistence_recipient = None;
