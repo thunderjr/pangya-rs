@@ -10886,8 +10886,14 @@ where
         } else {
             plan
         };
+        // A Match room settles as SuperSS's Match; each seat's loss is decided at the end.
+        let reward_mode = if team_match::is_team_mode(profile.mode) {
+            pangya_domain::RetailRewardMode::Match { lost: false }
+        } else {
+            pangya_domain::RetailRewardMode::Versus
+        };
         let plan = match self.retail_reward_terms(
-            pangya_domain::RetailRewardMode::Versus,
+            reward_mode,
             course,
             profile.hole_progression == 3,
             1,

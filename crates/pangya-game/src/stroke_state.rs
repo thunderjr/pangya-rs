@@ -1174,6 +1174,11 @@ impl StrokeMatchState {
 
     /// Takes one of `caller`'s own shot syncs into their bounded Pang tally, returning what the
     /// bounds removed. A match not settled under `retail-v1` keeps no tally.
+    ///
+    /// In a team match the ball and its Pang are the team's: SuperSS writes each shot sync's
+    /// figures to the team and pays every member the team's (`Match::requestShotSync` and
+    /// `Match::requestUpdateTeamPang`, `Game Server/GAME/match.cpp:775-781, 1185-1197`), so the
+    /// report goes to every teammate's tally alike.
     pub fn report_pang(
         &mut self,
         caller: PlayerConnectionId,
@@ -1185,9 +1190,18 @@ impl StrokeMatchState {
             return Ok(0);
         };
         let hole_count = active.plan.begin().config().hole_count();
-        Ok(active.players[index]
+        let removed = active.players[index]
             .pang
-            .report(sample, config, hole_count))
+            .report(sample, config, hole_count);
+        if let Some(teams) = active.plan.teams {
+            let team = teams[index];
+            for seat in 0..active.players.len() {
+                if seat != index && teams[seat] == team {
+                    active.players[seat].pang.report(sample, config, hole_count);
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Records that a participant's ball is in the hole, without charging a stroke.
@@ -2055,6 +2069,24 @@ fn build_commit(active: &ActiveMatch) -> Result<CommitStrokeMatch, StrokeMatchEr
         // Everyone plays the same hole; a player who left is paid nothing regardless.
         *slot = player.pang.evidence(active.current_hole);
     }
+    if let Some(teams) = active.plan.teams {
+        // A team match pays the clear bonus to both teams when it ends on the course, decided
+        // or played out (`Match::changeHole`, `Game Server/GAME/match.cpp:399-426`); a
+        // departure ends it from `Match::deletePlayer` without one. A departure before both
+        // teams teed off lets the match play on here, and it still pays no clear bonus.
+        let cleared = !active.players.iter().any(is_forfeited);
+        let [red, blue] = active.team_points;
+        let winner = match red.cmp(&blue) {
+            Ordering::Greater => Some(0),
+            Ordering::Less => Some(1),
+            Ordering::Equal => None,
+        };
+        for (seat, slot) in evidence.iter_mut().enumerate().take(active.players.len()) {
+            slot.cleared = cleared;
+            // A draw loses for nobody (`Match::requestFinishExpGame`, `match.cpp:1140-1141`).
+            slot.team_lost = winner.is_some_and(|winner| teams[seat] != winner);
+        }
+    }
     Ok(commit.with_retail(pangya_domain::RetailStrokeTerms { context, evidence }))
 }
 
@@ -2592,6 +2624,80 @@ mod tests {
             .map(|player| player.place())
             .collect();
         assert!(places[2] > places[0] && places[3] > places[1]);
+    }
+
+    fn match_context() -> pangya_domain::RetailRewardContext {
+        pangya_domain::RetailRewardContext {
+            mode: pangya_domain::RetailRewardMode::Match { lost: false },
+            course: pangya_domain::RetailCourseReward::plain(0),
+            shuffle: false,
+            rates: pangya_domain::RetailRewardRates::default(),
+            card_field: 1,
+        }
+    }
+
+    /// A team match decided on the course pays both teams the clear bonus and marks only the
+    /// losing team's seats as lost (`GAME/match.cpp:399-426, 1128-1166`).
+    #[test]
+    fn a_decided_team_match_settles_the_losers_seats_as_lost_and_both_as_cleared() {
+        let plan = plan_for(2, 3)
+            .with_teams(&[0, 1])
+            .unwrap_or_else(|_| unreachable!())
+            .with_retail(match_context(), RetailRewardConfig::default());
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        let mut settled = None;
+        for _ in 1..=2 {
+            assert_eq!(shoot(&mut state, 1, 1, false), None);
+            assert_eq!(
+                state.hole_out(connection(1)),
+                Ok(StrokeHoleOutOutcome::Waiting)
+            );
+            settled = shoot(&mut state, 2, 1, false);
+        }
+        let commit = settled.unwrap_or_else(|| unreachable!("decided after two holes"));
+        let terms = commit.retail().unwrap_or_else(|| unreachable!());
+        assert_eq!(terms.context, match_context());
+        assert_eq!(
+            terms.evidence[..2]
+                .iter()
+                .map(|evidence| (evidence.team_lost, evidence.cleared))
+                .collect::<Vec<_>>(),
+            [(false, true), (true, true)]
+        );
+    }
+
+    /// The team ball's Pang is the team's: a shot sync from one member is every member's, and
+    /// a departure settles without a clear bonus.
+    #[test]
+    fn a_team_shares_its_pang_and_a_departure_pays_no_clear_bonus() {
+        let plan = plan_for(4, 2)
+            .with_teams(&[0, 1, 0, 1])
+            .unwrap_or_else(|_| unreachable!())
+            .with_retail(match_context(), RetailRewardConfig::default());
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        let sample = ShotPangSample {
+            pang: 120,
+            bonus_pang: 10,
+            display_state: pangya_protocol::SHOT_DISPLAY_CLEAR_BONUS,
+        };
+        assert_eq!(state.report_pang(connection(1), sample), Ok(0));
+        assert_eq!(shoot(&mut state, 1, 1, false), None);
+        assert_eq!(shoot(&mut state, 2, 1, false), None);
+        let commit = match state.disconnect(connection(4)) {
+            Ok(StrokeDeadlineOutcome::Settlement(commit)) => commit,
+            other => unreachable!("{other:?}"),
+        };
+        let terms = commit.retail().unwrap_or_else(|| unreachable!());
+        let pang: Vec<_> = terms.evidence[..4]
+            .iter()
+            .map(|evidence| (evidence.client_pang, evidence.client_bonus_pang))
+            .collect();
+        assert_eq!(pang, [(120, 10), (0, 0), (120, 10), (0, 0)]);
+        assert!(terms.evidence.iter().all(|evidence| !evidence.cleared));
+        // Level on points: nobody lost.
+        assert!(terms.evidence.iter().all(|evidence| !evidence.team_lost));
     }
 
     #[test]
