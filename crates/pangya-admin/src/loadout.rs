@@ -35,7 +35,7 @@ use pangya_domain::{
 };
 use serde::Serialize;
 
-use crate::{AdminError, AdminState, Operator};
+use crate::{AdminError, AdminState, Reader};
 
 /// The repository surface the loadout reads: player state and active special cards.
 pub trait LoadoutRepository: PlayerRepository + EconomyRepository {}
@@ -395,7 +395,7 @@ fn character_body(id: CharacterId, inputs: &CharacterInputs) -> CharacterBody {
 /// `GET /accounts/{id}/loadout`
 pub(crate) async fn loadout(
     State(state): State<AdminState>,
-    _operator: Operator,
+    _reader: Reader,
     Path(id): Path<i64>,
 ) -> Result<Json<LoadoutBody>, AdminError> {
     let account = AccountId::new(id).map_err(|_| AdminError::BadRequest("invalid_account_id"))?;

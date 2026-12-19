@@ -102,6 +102,9 @@ enabled = false
 session_lifetime = "12h"
 logins_per_window = 10
 rate_window = "60s"
+# SHA-256 (64 hex) of a read-only bearer token for the shot calculator's live/loadout reads;
+# unset accepts no token. Prefer PANGYA__HTTP__ADMIN_API__READER_TOKEN_SHA256.
+# reader_token_sha256 = "<sha256 of the token>"
 # The panel is a separate service (pangya-admin, port 5173) that proxies /admin/v1 here, so
 # the session cookie stays same-origin without CORS. This listener serves no HTML.
 
