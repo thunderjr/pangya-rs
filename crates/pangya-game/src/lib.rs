@@ -17,6 +17,7 @@ mod locker;
 mod mail;
 pub mod match_state;
 mod papel;
+mod reward_tally;
 pub mod room;
 mod sale_shop;
 mod scratchy;
@@ -39,6 +40,7 @@ pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
     SoloMatchState, SoloStartPlan, WindRange, deterministic_conditions, retail_hole_wind,
 };
+pub use reward_tally::RetailRewardConfig;
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
     RoomDisconnect, RoomEvent, RoomHandle, RoomIdentity, spawn_room,
@@ -82,7 +84,7 @@ use pangya_domain::{
     StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
     StrokeRosterOrder,
 };
-use pangya_domain::{BoxOpen, MailAttachment};
+use pangya_domain::{BoxOpen, MailAttachment, RentalChange, RentalChangeKind, RentalChanged};
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
@@ -820,6 +822,9 @@ pub struct GameRuntimeConfig {
     /// Required by a real U.S. client, which never sends or understands the synthetic
     /// family. Reference-derived and unverified against a client, so it stays opt-in.
     pub retail_bootstrap: bool,
+    /// Settles retail matches under the `retail-v1` reward (Pang and experience as SuperSS
+    /// pays them) instead of the synthetic contracts. `None` keeps the synthetic contracts.
+    pub retail_rewards: Option<RetailRewardConfig>,
 }
 
 impl Default for GameRuntimeConfig {
@@ -834,6 +839,7 @@ impl Default for GameRuntimeConfig {
             economy: None,
             login_bonus: None,
             retail_bootstrap: false,
+            retail_rewards: None,
         }
     }
 }
@@ -7530,6 +7536,35 @@ where
     }
 
     /// Derives the authoritative match plan from the room's complete profile.
+    /// The `retail-v1` terms a retail match on `plan` settles under, when rewards are enabled.
+    ///
+    /// The course's stars and Pang rate come from its `Course.iff` row; a shuffle-course room
+    /// pays the reference's extra ten points of Pang rate (`GAME/game.cpp:1262`).
+    fn retail_reward_terms(
+        &self,
+        mode: pangya_domain::RetailRewardMode,
+        plan: MatchPlan,
+        shuffle: bool,
+        card_field: u8,
+        artifact_id: u32,
+    ) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
+        let config = self.config.retail_rewards?;
+        let ordinal = u8::try_from(plan.course_id().get().saturating_sub(1)).unwrap_or(0);
+        // An experience artifact adds its points to the server rate, as SuperSS's
+        // `Game::initArtefact` does (`GAME/game.cpp:837-853`).
+        let rates = artifacts::with_experience_points(config.rates, artifact_id);
+        Some((
+            pangya_domain::RetailRewardContext {
+                mode,
+                course: self.catalog.course_reward(ordinal),
+                shuffle,
+                rates,
+                card_field,
+            },
+            config,
+        ))
+    }
+
     fn retail_match_plan(&self, profile: RoomProfile) -> Result<MatchPlan, GameRuntimeError> {
         // Retail course ordinals are zero-based on the wire; the durable domain ID is
         // positive and therefore starts one above the wire value.
@@ -7785,7 +7820,7 @@ where
     /// Whether `account_id` may put `artifact_id` on its room: an artifact whose effect this
     /// server applies, owned together with at least one unit of its mana.
     async fn retail_artifact_selectable(&self, account_id: AccountId, artifact_id: u32) -> bool {
-        if !artifacts::is_supported(artifact_id) {
+        if !artifacts::is_supported(artifact_id, self.config.retail_rewards.is_some()) {
             return false;
         }
         let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
@@ -7815,7 +7850,9 @@ where
             return None;
         };
         let profile = snapshot.summary().profile();
-        if profile.grand_prix.is_some() || !artifacts::is_supported(profile.artifact_id) {
+        if profile.grand_prix.is_some()
+            || !artifacts::is_supported(profile.artifact_id, self.config.retail_rewards.is_some())
+        {
             return None;
         }
         let master = snapshot
@@ -8066,7 +8103,24 @@ where
         };
         // The match's persisted weather stays its own record; the client is told each hole's
         // own sky, drawn from the room's rain rate and every player's rain cards.
-        let mut rain = match_state::RainTerms::default();
+        let mut rain = match_state::RainTerms {
+            rate: self
+                .config
+                .retail_rewards
+                .map_or(match_state::SERVER_RAIN_RATE, |config| config.rain_rate),
+            persist: false,
+        };
+        // A rain artifact adds its points to the room's rate (`GAME/game.cpp:855-866`). A Grand
+        // Prix room's "artifact" is its rule, which carries no rain points.
+        if let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            rain.rate = rain.rate.saturating_add(artifacts::rain_points(
+                snapshot.summary().profile().artifact_id,
+            ));
+        }
         for member in roster {
             if let Ok(running) = self
                 .repository
@@ -9257,6 +9311,27 @@ where
                 );
                 let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
                     .map_err(|_| GameRuntimeError::InvalidConfig)?;
+                // Practice keeps a third of its Pang; a Rookie-tab Grand Prix pays less of
+                // both (`GAME/practice.cpp:94-115`, `GAME/grand_prix.cpp:672-676, 1448`).
+                let reward_mode = match profile
+                    .grand_prix
+                    .and_then(|event| self.catalog.grand_prix_event(event.event_type_id))
+                {
+                    Some(event) => pangya_domain::RetailRewardMode::GrandPrix {
+                        rookie: event.is_rookie_instance(),
+                    },
+                    None => pangya_domain::RetailRewardMode::Practice { hole_repeat: false },
+                };
+                let plan = match self.retail_reward_terms(
+                    reward_mode,
+                    course,
+                    profile.hole_progression == 3,
+                    1,
+                    profile.artifact_id,
+                ) {
+                    Some((context, config)) => plan.with_retail(context, config),
+                    None => plan,
+                };
                 let prepared = self
                     .lobby
                     .route_solo(identity.connection_id, LobbySoloCommand::PrepareStart(plan))
@@ -9368,6 +9443,7 @@ where
                 }
                 self.record_retail_stroke(identity.connection_id, strokes, false)
                     .await?;
+                self.report_retail_solo_pang(identity, &sync).await;
                 let announce = RetailPracticeShotSync {
                     connection_id: sync.connection_id,
                     hole: match_context.solo_hole,
@@ -10734,6 +10810,16 @@ where
         } else {
             plan
         };
+        let plan = match self.retail_reward_terms(
+            pangya_domain::RetailRewardMode::Versus,
+            course,
+            profile.hole_progression == 3,
+            1,
+            profile.artifact_id,
+        ) {
+            Some((context, config)) => plan.with_retail(context, config),
+            None => plan,
+        };
         let begin = match self
             .lobby
             .route_stroke(
@@ -10762,6 +10848,34 @@ where
     ///
     /// The client owns trajectory, so the coordinates are not meaningful here; what the
     /// match actor needs is the stroke sequence and whether the ball was holed.
+    /// Hands a Practice, tournament or Grand Prix shot sync's client Pang to the card's bounded
+    /// `retail-v1` tally, logging whatever the bounds remove.
+    async fn report_retail_solo_pang(
+        &self,
+        identity: &RoomIdentity,
+        sync: &RetailPracticeShotSyncRequest,
+    ) {
+        let sample = reward_tally::ShotPangSample {
+            pang: sync.pang,
+            bonus_pang: sync.bonus_pang,
+            display_state: sync.display_state,
+        };
+        if let Ok(LobbySoloRouteResult::Clamped(removed)) = self
+            .lobby
+            .route_solo(identity.connection_id, LobbySoloCommand::ReportPang(sample))
+            .await
+            && removed > 0
+        {
+            tracing::warn!(
+                account = identity.account_id.get(),
+                reported_pang = sync.pang,
+                reported_bonus = sync.bonus_pang,
+                removed,
+                "client shot-sync Pang clamped"
+            );
+        }
+    }
+
     async fn record_retail_stroke(
         &self,
         connection_id: PlayerConnectionId,
@@ -11821,6 +11935,17 @@ where
             tracing::debug!(stage = "empty_request", "retail purchase refused");
             return self.refuse_retail_purchase(framed, account_id).await;
         }
+        if request.rental {
+            return self
+                .handle_retail_rental_purchase(
+                    framed,
+                    account_id,
+                    &request,
+                    purchase_scope,
+                    purchase_sequence,
+                )
+                .await;
+        }
 
         let mut spent = 0_u64;
         let mut pang_balance = None;
@@ -11940,6 +12065,7 @@ where
                                     .unwrap_or(u16::MAX),
                                 rental_days,
                                 time_flag: if rental_days > 0 { 2 } else { 0 },
+                                ends_at: None,
                             });
                         }
                         continue;
@@ -11984,6 +12110,7 @@ where
                         quantity_after: u16::try_from(result.quantity_after).unwrap_or(u16::MAX),
                         rental_days: 0,
                         time_flag: 0,
+                        ends_at: None,
                     });
                 }
                 Ok(Err(error)) => {
@@ -12013,6 +12140,116 @@ where
         // (`Game Server/GAME/channel.cpp:6230-6260`), so the client files the new rows into its
         // inventory without a relog. Shop purchases emit no `0x00ec`: every reference reserves it
         // for personal-shop and locker transfers (`pangbox--packetdoc/.../server/00ec.ksy:12-20`).
+        self.send(
+            framed,
+            &RetailInventorySlotAssign {
+                items: granted,
+                pang,
+                cookie: balances.1,
+            },
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailPurchaseResponse {
+                status: 0,
+                pang,
+                points: balances.1,
+            },
+        )
+        .await
+    }
+
+    /// Rents the requested parts for seven days each at their `Part.iff` rental price.
+    ///
+    /// SuperSS prices a rental at `valor_rental` for seven days and files it with time flag `6`
+    /// (`GAME/item_manager.cpp:259-266`, `:1812-1921`), answering with the same balances,
+    /// `0x00aa` and result a purchase sends (`GAME/channel.cpp:6230-6260`). Only a part with a
+    /// rental price can be rented, and not one the player already owns (K4T
+    /// `Functions/GameShopCoreSystem.cs:125-158`).
+    async fn handle_retail_rental_purchase(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        request: &RetailPurchaseRequest,
+        purchase_scope: uuid::Uuid,
+        purchase_sequence: u64,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(economy) = self.config.economy else {
+            return self.refuse_retail_purchase(framed, account_id).await;
+        };
+        let mut spent = 0_u64;
+        let mut pang_balance = None;
+        let mut granted = Vec::with_capacity(request.items.len());
+        for (line_index, item) in request.items.iter().enumerate() {
+            let type_id = ItemTypeId::new(item.item_type_id);
+            let is_part = self
+                .catalog
+                .item_definition(type_id)
+                .is_some_and(|definition| definition.kind == ItemKind::CharacterPart);
+            let Some(price) = self.catalog.part_rental_price(type_id).filter(|_| is_part) else {
+                tracing::debug!(
+                    stage = "not_rentable",
+                    item_type_id = item.item_type_id,
+                    "retail rental refused"
+                );
+                return self.refuse_retail_purchase(framed, account_id).await;
+            };
+            let operation_id = retail_purchase_operation_id(
+                account_id,
+                item,
+                purchase_scope,
+                purchase_sequence,
+                line_index,
+            );
+            let changed = timeout(
+                economy.command_timeout,
+                self.repository.change_rental(RentalChange {
+                    account_id,
+                    operation_id,
+                    kind: RentalChangeKind::Rent(type_id),
+                    pang_cost: u64::from(price),
+                    days: RETAIL_RENTAL_DAYS,
+                }),
+            )
+            .await;
+            let changed = match changed {
+                Ok(Ok(EconomyCommit::Committed(changed) | EconomyCommit::Replayed(changed))) => {
+                    changed
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(stage = "economy", %error, "retail rental refused");
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                }
+                Err(_) => {
+                    tracing::debug!(stage = "timeout", "retail rental refused");
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                }
+            };
+            spent = spent.saturating_add(changed.pang_cost);
+            pang_balance = Some(changed.pang_balance);
+            granted.push(RetailSlotAssignItem {
+                item_type_id: changed.item_type_id.get(),
+                inventory_slot: u32::try_from(changed.inventory_id.get())
+                    .map_err(|_| GameRuntimeError::Snapshot)?,
+                quantity_after: 1,
+                rental_days: RETAIL_RENTAL_DAYS,
+                time_flag: RETAIL_RENTAL_TIME_FLAG,
+                ends_at: Some(i64::from(unix_seconds(changed.expires_at))),
+            });
+        }
+        let balances = self.retail_balances(account_id).await?;
+        let pang = pang_balance.unwrap_or(balances.0);
+        self.send(
+            framed,
+            &RetailPangSpent {
+                remaining: pang,
+                spent,
+            },
+        )
+        .await?;
+        self.send(framed, &RetailPointBalance { points: balances.1 })
+            .await?;
         self.send(
             framed,
             &RetailInventorySlotAssign {
@@ -13530,6 +13767,7 @@ where
                                 quantity: item.quantity,
                                 class: RetailInventoryClass::Miscellaneous,
                                 club: None,
+                                rental: None,
                             },
                         ))
                     })
@@ -13769,6 +14007,7 @@ where
                         quantity_after: u16::try_from(item.quantity_after).unwrap_or(u16::MAX),
                         rental_days: 0,
                         time_flag: 0,
+                        ends_at: None,
                     })
                     .collect(),
                 pang: opened.pang_balance,
@@ -14083,6 +14322,7 @@ where
                     quantity: held.quantity,
                     class: sale_shop_row_class(kind),
                     club: None,
+                    rental: None,
                 },
             }),
         )
@@ -14175,6 +14415,7 @@ where
                             quantity: item.quantity,
                             class: sale_shop_row_class(*kind),
                             club: None,
+                            rental: None,
                         },
                     }),
                 )
@@ -14453,15 +14694,38 @@ where
                 .await
             }
             <RetailRentalExtend as DecodePacket>::OPCODE => {
-                // Extending charges the part's rental price, which this server does not read
-                // from `Part.iff` yet, and no purchase creates a rental. SuperSS-Dev's refusal
-                // for a part that is not a rental (`channel.cpp:6711-6712`, `6768-6770`).
-                tracing::debug!("retail rental extend refused: rental pricing is not loaded");
+                let extended = match decode_packet_payload::<RetailRentalExtend>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.extend_retail_rental(account_id, operation_id, request.0.item_id)
+                            .await
+                    }
+                    Err(_) => None,
+                };
+                // SuperSS sends the new balance before the result (`channel.cpp:6747-6760`).
+                if let Some(changed) = extended {
+                    self.send(
+                        framed,
+                        &RetailPangSpent {
+                            remaining: changed.pang_balance,
+                            spent: changed.pang_cost,
+                        },
+                    )
+                    .await?;
+                }
                 self.send_rental_result(
                     framed,
                     RetailRentalResult {
                         action: RetailRentalAction::Extend,
-                        item: None,
+                        item: extended.and_then(|changed| {
+                            Some((
+                                changed.item_type_id.get(),
+                                u32::try_from(changed.inventory_id.get()).ok()?,
+                            ))
+                        }),
                     },
                 )
                 .await
@@ -14550,6 +14814,59 @@ where
     }
 
     /// Deletes one owned rental part, returning its catalog and row ids.
+    /// Extends an owned rented part to seven days from now for its rental price.
+    ///
+    /// SuperSS accepts any owned part with a `Part.iff` rental price and charges that price for
+    /// seven days from the moment of extending (`GAME/channel.cpp:6678-6773`); the row must be a
+    /// rental here as well, since a permanent part has no end date to move.
+    async fn extend_retail_rental(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        item_id: u32,
+    ) -> Option<RentalChanged> {
+        let economy = self.config.economy?;
+        let inventory_id = InventoryItemId::new(i64::from(item_id)).ok()?;
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let row = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.id == inventory_id && item.expires_at.is_some())?;
+        let Some(price) = self.catalog.part_rental_price(row.item_type_id) else {
+            tracing::debug!(
+                stage = "not_rentable",
+                item_id,
+                "retail rental extend refused"
+            );
+            return None;
+        };
+        match timeout(
+            economy.command_timeout,
+            self.repository.change_rental(RentalChange {
+                account_id,
+                operation_id,
+                kind: RentalChangeKind::Extend(inventory_id),
+                pang_cost: u64::from(price),
+                days: RETAIL_RENTAL_DAYS,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(EconomyCommit::Committed(changed) | EconomyCommit::Replayed(changed))) => {
+                Some(changed)
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(stage = "economy", %error, "retail rental extend refused");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     async fn delete_retail_rental(
         &self,
         account_id: AccountId,
@@ -16066,7 +16383,14 @@ where
                     .find(|progress| progress.inventory_id == item.id.get())
                     .map_or_else(RetailClubSetState::default, club_set_state)
             });
+            // A rental's window: it always ran seven days from its last rent or extend
+            // (`RETAIL_RENTAL_DAYS`), so its start is read back from its end.
+            let rental = item.expires_at.map(|ends| {
+                let end = i64::from(unix_seconds(ends));
+                (end - i64::from(RETAIL_RENTAL_DAYS) * 86_400, end)
+            });
             RetailInventoryItem {
+                rental,
                 item_id: narrow(item.id.get())?,
                 item_type_id: item.item_type_id.get(),
                 quantity: item.quantity,
@@ -17027,10 +17351,12 @@ fn character_stat_operation_id(
     EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
 }
 
-/// Derives the economy operation key for the `ordinal`-th use of one consumable in one match.
-///
-/// A use is identified by match, account, type and how many of that type this connection had
-/// already used, so a replayed debit for the same use cannot consume a second item.
+/// Days one rental or extension of a part runs (SuperSS `GAME/item_manager.cpp:259-266`,
+/// `GAME/channel.cpp:6715`).
+const RETAIL_RENTAL_DAYS: u16 = 7;
+/// SuperSS's `flag_time` for a part rented by the day (`GAME/item_manager.cpp:259-266`).
+const RETAIL_RENTAL_TIME_FLAG: u8 = 6;
+
 /// The item-bar update that follows one in-match use, keyed by that use.
 fn retail_item_slot_operation_id(use_operation: EconomyOperationId) -> EconomyOperationId {
     let mut hasher = Sha256::new();
@@ -17042,6 +17368,10 @@ fn retail_item_slot_operation_id(use_operation: EconomyOperationId) -> EconomyOp
     EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
 }
 
+/// Derives the economy operation key for the `ordinal`-th use of one consumable in one match.
+///
+/// A use is identified by match, account, type and how many of that type this connection had
+/// already used, so a replayed debit for the same use cannot consume a second item.
 fn retail_item_use_operation_id(
     account_id: AccountId,
     match_id: MatchId,

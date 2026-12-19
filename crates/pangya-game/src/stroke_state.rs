@@ -12,6 +12,8 @@ use pangya_domain::{
     StrokeSeats,
 };
 use pangya_protocol::{StrokeShotAction, StrokeShotResult};
+
+use crate::reward_tally::{PangTally, RetailRewardConfig, ShotPangSample};
 use thiserror::Error;
 
 use crate::match_state::{
@@ -37,6 +39,7 @@ pub struct StrokeStartPlan {
     loading_departure_continues: bool,
     /// Each roster seat's team in a team match (Red 0, Blue 1); `None` for individual play.
     teams: Option<StrokeSeats<u8>>,
+    retail: Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)>,
 }
 
 impl StrokeStartPlan {
@@ -84,6 +87,7 @@ impl StrokeStartPlan {
             max_strokes,
             loading_departure_continues: false,
             teams: None,
+            retail: None,
         })
     }
 
@@ -108,6 +112,27 @@ impl StrokeStartPlan {
     #[must_use]
     pub fn teams(&self) -> Option<&[u8]> {
         self.teams.as_ref().map(StrokeSeats::as_slice)
+    }
+
+    /// The same plan settled under `retail-v1`: the begin request records the formula, and
+    /// each player's shot-sync Pang is bounded by `config`.
+    #[must_use]
+    pub fn with_retail(
+        mut self,
+        context: pangya_domain::RetailRewardContext,
+        config: RetailRewardConfig,
+    ) -> Self {
+        self.begin = self
+            .begin
+            .with_reward_formula(pangya_domain::RewardFormula::RetailV1);
+        self.retail = Some((context, config));
+        self
+    }
+
+    /// The `retail-v1` terms, when the match settles under them.
+    #[must_use]
+    pub const fn retail(&self) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
+        self.retail
     }
 
     /// Lets the remaining participants play on when someone leaves during the load, as the
@@ -402,6 +427,8 @@ struct PlayerState {
     ball: Option<BallPosition>,
     /// Strokes on the current hole; in a team match, the team's.
     hole_strokes: u16,
+    /// The player's bounded shot-sync Pang.
+    pang: PangTally,
 }
 
 /// A ball or pin position in course coordinates, as the client reports it.
@@ -632,6 +659,7 @@ impl StrokeMatchState {
                 finished_card: false,
                 ball: None,
                 hole_strokes: 0,
+                pang: PangTally::default(),
             })
             .collect();
         self.active = Some(ActiveMatch {
@@ -1038,6 +1066,24 @@ impl StrokeMatchState {
     #[must_use]
     pub fn distance_to_pin(&self, connection_id: PlayerConnectionId) -> Option<f32> {
         Some(self.ball(connection_id)?.ground_distance(self.pin()?))
+    }
+
+    /// Takes one of `caller`'s own shot syncs into their bounded Pang tally, returning what the
+    /// bounds removed. A match not settled under `retail-v1` keeps no tally.
+    pub fn report_pang(
+        &mut self,
+        caller: PlayerConnectionId,
+        sample: ShotPangSample,
+    ) -> Result<u32, StrokeMatchError> {
+        let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
+        let index = player_index(active, caller)?;
+        let Some((_, config)) = active.plan.retail() else {
+            return Ok(0);
+        };
+        let hole_count = active.plan.begin().config().hole_count();
+        Ok(active.players[index]
+            .pang
+            .report(sample, config, hole_count))
     }
 
     /// Records that a participant's ball is in the hole, without charging a stroke.
@@ -1727,13 +1773,23 @@ fn build_commit(active: &ActiveMatch) -> Result<CommitStrokeMatch, StrokeMatchEr
         .collect::<Result<Vec<_>, _>>()?;
     let players = StrokeSeats::from_slice(&players).map_err(|_| StrokeMatchError::Invariant)?;
     let begin = active.plan.begin();
-    CommitStrokeMatch::new(
+    let commit = CommitStrokeMatch::new(
         begin.match_id(),
         begin.result_key(),
         begin.config(),
         players,
     )
-    .map_err(|_| StrokeMatchError::Invariant)
+    .map_err(|_| StrokeMatchError::Invariant)?;
+    let Some((context, _)) = active.plan.retail() else {
+        return Ok(commit);
+    };
+    let mut evidence =
+        [pangya_domain::RetailRewardEvidence::default(); pangya_domain::MAX_STROKE_PLAYERS];
+    for (slot, player) in evidence.iter_mut().zip(&active.players) {
+        // Everyone plays the same hole; a player who left is paid nothing regardless.
+        *slot = player.pang.evidence(active.current_hole);
+    }
+    Ok(commit.with_retail(pangya_domain::RetailStrokeTerms { context, evidence }))
 }
 
 fn same_action(left: StrokeShotAction, right: StrokeShotAction) -> bool {
@@ -2573,6 +2629,73 @@ mod tests {
             })
         );
         assert_eq!(state.take_finished_hole(), None);
+    }
+
+    /// A `retail-v1` settlement carries each player's own bounded Pang, and only their own:
+    /// another participant's report for the same seat is not theirs to make.
+    #[test]
+    fn retail_settlement_carries_each_players_bounded_pang() {
+        let context = pangya_domain::RetailRewardContext {
+            mode: pangya_domain::RetailRewardMode::Versus,
+            course: pangya_domain::RetailCourseReward::plain(0),
+            shuffle: false,
+            rates: pangya_domain::RetailRewardRates::default(),
+            card_field: 1,
+        };
+        let plan = plan(10).with_retail(context, RetailRewardConfig::default());
+        assert_eq!(
+            plan.begin().reward_formula(),
+            pangya_domain::RewardFormula::RetailV1
+        );
+        let mut state = StrokeMatchState::new();
+        playing(&mut state, &plan, false);
+        let roster = plan.roster_seats();
+        let sample = |pang| ShotPangSample {
+            pang,
+            bonus_pang: 0,
+            display_state: pangya_protocol::SHOT_DISPLAY_HOLED,
+        };
+        assert_eq!(state.report_pang(roster[0], sample(250)), Ok(0));
+        assert_eq!(state.report_pang(roster[1], sample(6000)), Ok(4500));
+        for (index, connection) in [roster[0], roster[1]].into_iter().enumerate() {
+            assert_eq!(
+                state.accept_action(connection, action(1, 1.0)),
+                Ok(RelayDisposition::Accepted)
+            );
+            assert!(
+                state
+                    .accept_result(connection, result(1, 1.0, false))
+                    .is_ok()
+            );
+            if index == 0 {
+                assert_eq!(
+                    state.hole_out(connection),
+                    Ok(StrokeHoleOutOutcome::Waiting)
+                );
+            }
+        }
+        let commit = match state.hole_out(roster[1]) {
+            Ok(StrokeHoleOutOutcome::Settlement(commit)) => commit,
+            other => unreachable!("both finished settles the hole: {other:?}"),
+        };
+        let terms = commit.retail().copied().unwrap_or_else(|| unreachable!());
+        assert_eq!(terms.context, context);
+        assert_eq!(
+            (
+                terms.evidence[0].client_pang,
+                terms.evidence[0].pang_clamped
+            ),
+            (250, 0)
+        );
+        // One hole: 1 500 at most, after the 4 000 step.
+        assert_eq!(
+            (
+                terms.evidence[1].client_pang,
+                terms.evidence[1].pang_clamped
+            ),
+            (1500, 4500)
+        );
+        assert_eq!(terms.evidence[0].holes_reached, 1);
     }
 
     /// The hole cannot be over before it has been played, and it cannot be over while the

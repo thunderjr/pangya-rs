@@ -748,6 +748,12 @@ impl EncodePacket for RetailTurnEnd {
     }
 }
 
+/// `ShotSyncData` display flag: the shot holed out (`acerto_hole`, bit 8 of SuperSS-Dev's
+/// `_stDisplay`, `TYPE/game_type.hpp:266-290`).
+pub const SHOT_DISPLAY_HOLED: u32 = 1 << 8;
+/// `ShotSyncData` display flag: the card's clear bonus is due (`clear_bonus`, bit 13).
+pub const SHOT_DISPLAY_CLEAR_BONUS: u32 = 1 << 13;
+
 /// Client-owned post-shot state submitted by Practice as client opcode `0x001b`.
 ///
 /// The full request is the packed 38-byte `ShotSyncData`; only fields needed to produce the
@@ -763,6 +769,13 @@ pub struct RetailPracticeShotSyncRequest {
     pub z: f32,
     /// Coarse lie outcome (`2` playable, `3` out of bounds, `4` holed, `5` unplayable).
     pub state: u8,
+    /// The client's cumulative Pang for the match so far (`ShotSyncData::pang`).
+    pub pang: u32,
+    /// The client's cumulative bonus Pang (`ShotSyncData::bonus_pang`).
+    pub bonus_pang: u32,
+    /// Display flags (`state_shot.display`); see [`SHOT_DISPLAY_HOLED`] and
+    /// [`SHOT_DISPLAY_CLEAR_BONUS`].
+    pub display_state: u32,
     /// Client shot-state bitfield returned by the server.
     pub shot_state: u32,
     /// Client-observed shot duration.
@@ -786,9 +799,9 @@ impl DecodePacket for RetailPracticeShotSyncRequest {
         let state = reader.u8()?;
         let _bunker = reader.u8()?;
         let _unknown = reader.u8()?;
-        let _pang = reader.u32_le()?;
-        let _bonus_pang = reader.u32_le()?;
-        let _display_state = reader.u32_le()?;
+        let pang = reader.u32_le()?;
+        let bonus_pang = reader.u32_le()?;
+        let display_state = reader.u32_le()?;
         let shot_state = reader.u32_le()?;
         let shot_time = reader.u16_le()?;
         let _grand_prix_penalty = reader.u8()?;
@@ -803,6 +816,9 @@ impl DecodePacket for RetailPracticeShotSyncRequest {
             x,
             z,
             state,
+            pang,
+            bonus_pang,
+            display_state,
             shot_state,
             shot_time,
         })
