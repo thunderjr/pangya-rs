@@ -963,6 +963,45 @@ pub struct PurchaseRequest {
     pub quantity: u32,
 }
 
+/// Rent a part for a number of days, or extend a rental, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RentalChange {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// What to do.
+    pub kind: RentalChangeKind,
+    /// The part's rental price, from `Part.iff`.
+    pub pang_cost: u64,
+    /// Days the rental runs from now.
+    pub days: u16,
+}
+
+/// What a [`RentalChange`] does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RentalChangeKind {
+    /// Rent this part as a new row.
+    Rent(ItemTypeId),
+    /// Extend this owned rented row.
+    Extend(InventoryItemId),
+}
+
+/// Durable result of one rent or extend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RentalChanged {
+    /// The rented row.
+    pub inventory_id: InventoryItemId,
+    /// Its part.
+    pub item_type_id: ItemTypeId,
+    /// When the rental now ends.
+    pub expires_at: SystemTime,
+    /// Pang charged.
+    pub pang_cost: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+}
+
 /// Exact committed purchase result stored for replay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PurchaseResult {
@@ -5438,6 +5477,17 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: MatchCardBonus,
     ) -> RepositoryFuture<'_, Result<Option<MatchCardBonusGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Rents or extends a part, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn change_rental(
+        &self,
+        _request: RentalChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<RentalChanged>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))

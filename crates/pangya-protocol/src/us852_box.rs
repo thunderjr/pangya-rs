@@ -193,6 +193,7 @@ mod tests {
                 quantity_after: 30,
                 rental_days: 0,
                 time_flag: 0,
+                ends_at: None,
             }],
             ..assign
         };
