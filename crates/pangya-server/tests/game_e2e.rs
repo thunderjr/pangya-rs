@@ -8646,8 +8646,9 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
     let (opcode, wind) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x005b, "wind");
-    // No reference server ever reports a still hole as zero wind.
-    assert!(wind.first().is_some_and(|&strength| strength >= 1));
+    // The strength byte is zero-based, shown as `strength + 1` metres, and a default room
+    // draws `0..=8` (SuperSS-Dev `GAME/course.cpp:35`, `:128-151`; `versus_base.cpp:360`).
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
     let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0053, "hole intro");
     let connection_id = u32::from_le_bytes(
@@ -8905,8 +8906,9 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
     let (opcode, wind) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x005b, "wind");
-    // No reference server ever reports a still hole as zero wind.
-    assert!(wind.first().is_some_and(|&strength| strength >= 1));
+    // The strength byte is zero-based, shown as `strength + 1` metres, and a default room
+    // draws `0..=8` (SuperSS-Dev `GAME/course.cpp:35`, `:128-151`; `versus_base.cpp:360`).
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
     let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0053, "hole intro");
     let connection_id = u32::from_le_bytes(
