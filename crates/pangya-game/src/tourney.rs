@@ -212,9 +212,10 @@ impl Tourney {
     }
 }
 
-/// Score against par after `holes` holes of `par` in `strokes` strokes.
-pub(crate) fn score_against_par(strokes: u16, holes: u8, par: u8) -> i32 {
-    i32::from(strokes) - i32::from(holes) * i32::from(par)
+/// Score against par of `strokes` strokes over holes whose pars sum to `par`
+/// ([`pangya_domain::MatchPlan::par_through`]).
+pub(crate) fn score_against_par(strokes: u16, par: u32) -> i32 {
+    i32::from(strokes) - i32::try_from(par).unwrap_or(i32::MAX)
 }
 
 #[cfg(test)]
@@ -276,7 +277,7 @@ mod tests {
 
     #[test]
     fn score_is_strokes_against_par_so_far() {
-        assert_eq!(score_against_par(7, 2, 4), -1);
-        assert_eq!(score_against_par(14, 3, 4), 2);
+        assert_eq!(score_against_par(7, 8), -1);
+        assert_eq!(score_against_par(14, 12), 2);
     }
 }

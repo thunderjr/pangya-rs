@@ -983,11 +983,12 @@ impl PgRepository {
         }
         let catalog_fingerprint = request.catalog_fingerprint();
         let seed = request.seed();
+        let hole_pars = hole_pars_column(request.config());
         let inserted = sqlx::query!(
             "INSERT INTO matches \
              (id, result_commit_key, course_id, hole, hole_mode, par, catalog_sha256, seed, weather, \
-              wind_speed_tenths, wind_angle_degrees) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
+              wind_speed_tenths, wind_angle_degrees, hole_pars) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING",
             request.match_id().get(),
             request.result_key().get(),
             i64::from(request.config().course_id().get()),
@@ -1000,7 +1001,8 @@ impl PgRepository {
             i16::try_from(request.wind().speed_tenths())
                 .map_err(|_| MatchRepositoryError::CorruptData)?,
             i16::try_from(request.wind().angle_degrees())
-                .map_err(|_| MatchRepositoryError::CorruptData)?
+                .map_err(|_| MatchRepositoryError::CorruptData)?,
+            hole_pars.as_deref()
         )
         .execute(&mut *transaction)
         .await
@@ -1035,6 +1037,7 @@ impl PgRepository {
             MatchPersistenceRow,
             r#"SELECT m.id AS "id!", m.result_commit_key AS "result_commit_key!",
                       m.course_id AS "course_id!", m.hole AS "hole!", m.hole_mode AS "hole_mode!", m.par AS "par!",
+                  m.hole_pars AS "hole_pars?",
                       m.catalog_sha256 AS "catalog_sha256!", m.seed AS "seed!",
                       m.weather AS "weather!",
                       m.wind_speed_tenths AS "wind_speed_tenths!",
@@ -1165,6 +1168,7 @@ impl PgRepository {
             || row.hole != i16::from(request.config().hole_count())
             || row.hole_mode != i16::from(request.config().hole_mode())
             || row.par != i16::from(request.config().par())
+            || row.hole_pars != hole_pars_column(request.config())
         {
             return Err(MatchRepositoryError::WrongConfig);
         }
@@ -1351,11 +1355,12 @@ impl PgRepository {
 
         let fingerprint = request.catalog_fingerprint();
         let seed = request.seed();
+        let hole_pars = hole_pars_column(request.config());
         let inserted = sqlx::query!(
             "INSERT INTO matches \
              (id, result_commit_key, mode, course_id, hole, hole_mode, par, catalog_sha256, seed, weather, \
-              wind_speed_tenths, wind_angle_degrees, reward_formula) \
-             VALUES ($1, $2, 'stroke_two', $3, $4, $5, $6, $7, $8, $9, $10, $11, 'stroke-two-v1') \
+              wind_speed_tenths, wind_angle_degrees, reward_formula, hole_pars) \
+             VALUES ($1, $2, 'stroke_two', $3, $4, $5, $6, $7, $8, $9, $10, $11, 'stroke-two-v1', $12) \
              ON CONFLICT DO NOTHING",
             request.match_id().get(),
             request.result_key().get(),
@@ -1369,7 +1374,8 @@ impl PgRepository {
             i16::try_from(request.wind().speed_tenths())
                 .map_err(|_| MatchRepositoryError::CorruptData)?,
             i16::try_from(request.wind().angle_degrees())
-                .map_err(|_| MatchRepositoryError::CorruptData)?
+                .map_err(|_| MatchRepositoryError::CorruptData)?,
+            hole_pars.as_deref()
         )
         .execute(&mut *transaction)
         .await
@@ -3826,6 +3832,7 @@ struct MatchPersistenceRow {
     hole: i16,
     hole_mode: i16,
     par: i16,
+    hole_pars: Option<Vec<i16>>,
     catalog_sha256: Vec<u8>,
     seed: Vec<u8>,
     weather: String,
@@ -3873,6 +3880,7 @@ impl MatchPersistenceRow {
             && self.hole == i16::from(request.config().hole_count())
             && self.hole_mode == i16::from(request.config().hole_mode())
             && self.par == i16::from(request.config().par())
+            && self.hole_pars == hole_pars_column(request.config())
             && fingerprint == request.catalog_fingerprint()
             && seed == request.seed()
             && weather == request.weather()
@@ -3934,6 +3942,7 @@ struct StrokeMatchPersistenceRow {
     hole: i16,
     hole_mode: i16,
     par: i16,
+    hole_pars: Option<Vec<i16>>,
     catalog_sha256: Vec<u8>,
     seed: Vec<u8>,
     weather: String,
@@ -3981,6 +3990,7 @@ impl StrokeMatchPersistenceRow {
             && self.hole == i16::from(request.config().hole_count())
             && self.hole_mode == i16::from(request.config().hole_mode())
             && self.par == i16::from(request.config().par())
+            && self.hole_pars == hole_pars_column(request.config())
             && fingerprint == request.catalog_fingerprint()
             && seed == request.seed()
             && parse_weather(&self.weather)? == request.weather()
@@ -4005,7 +4015,7 @@ async fn lock_stroke_match(
         StrokeMatchPersistenceRow,
         r#"SELECT id AS "id!", result_commit_key AS "result_commit_key!", mode AS "mode!",
                   course_id AS "course_id!", hole AS "hole!", hole_mode AS "hole_mode!", par AS "par!",
-                  catalog_sha256 AS "catalog_sha256!", seed AS "seed!", weather AS "weather!",
+                  hole_pars AS "hole_pars?", catalog_sha256 AS "catalog_sha256!", seed AS "seed!", weather AS "weather!",
                   wind_speed_tenths AS "wind_speed_tenths!",
                   wind_angle_degrees AS "wind_angle_degrees!",
                   reward_formula AS "reward_formula!", status AS "status!"
@@ -4079,6 +4089,7 @@ fn validate_stroke_commit(
         || row.hole != i16::from(request.config().hole_count())
         || row.hole_mode != i16::from(request.config().hole_mode())
         || row.par != i16::from(request.config().par())
+        || row.hole_pars != hole_pars_column(request.config())
     {
         return Err(MatchRepositoryError::WrongConfig);
     }
@@ -4092,6 +4103,14 @@ fn validate_stroke_commit(
         return Err(MatchRepositoryError::InputDrift);
     }
     Ok(())
+}
+
+/// The `matches.hole_pars` column for a plan: its played holes' pars, or NULL for a plan that
+/// scores every hole against its single par.
+fn hole_pars_column(config: pangya_domain::MatchPlan) -> Option<Vec<i16>> {
+    config
+        .hole_pars()
+        .map(|pars| pars.iter().map(|par| i16::from(*par)).collect())
 }
 
 fn persisted_stroke_result(
@@ -4110,6 +4129,19 @@ fn persisted_stroke_result(
         u8::try_from(row.par).map_err(|_| MatchRepositoryError::CorruptData)?,
     )
     .map_err(|_| MatchRepositoryError::CorruptData)?;
+    let config = match &row.hole_pars {
+        None => config,
+        Some(pars) => {
+            let pars = pars
+                .iter()
+                .map(|par| u8::try_from(*par))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| MatchRepositoryError::CorruptData)?;
+            config
+                .with_hole_pars(&pars)
+                .map_err(|_| MatchRepositoryError::CorruptData)?
+        }
+    };
     let mut results = Vec::with_capacity(players.len());
     for persisted in players {
         let participant = pangya_domain::StrokeParticipant::new(
@@ -4219,6 +4251,7 @@ async fn lock_match(
         MatchPersistenceRow,
         r#"SELECT m.id AS "id!", m.result_commit_key AS "result_commit_key!",
                   m.course_id AS "course_id!", m.hole AS "hole!", m.hole_mode AS "hole_mode!", m.par AS "par!",
+                  m.hole_pars AS "hole_pars?",
                   m.catalog_sha256 AS "catalog_sha256!", m.seed AS "seed!",
                   m.weather AS "weather!",
                   m.wind_speed_tenths AS "wind_speed_tenths!",

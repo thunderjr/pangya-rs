@@ -1575,7 +1575,7 @@ impl RoomState {
         let phase = card.phase();
         let progress = card
             .start_plan()
-            .map(|plan| plan.begin().config().par())
+            .map(|plan| plan.begin().config().par_through(completed_hole))
             .zip(card.total_strokes());
         if let Some(commit) = commit {
             self.deliver_solo_to(
@@ -1594,7 +1594,7 @@ impl RoomState {
                 connection_id: u32::try_from(caller.get()).unwrap_or(0),
                 hole: completed_hole,
                 strokes: u8::try_from(strokes).unwrap_or(u8::MAX),
-                score: tourney::score_against_par(strokes, completed_hole, par),
+                score: tourney::score_against_par(strokes, par),
                 pang: 0,
                 bonus_pang: 0,
                 hole_finished: true,
