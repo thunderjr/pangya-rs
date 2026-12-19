@@ -6843,6 +6843,7 @@ where
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
+                            own.participant().account_id(),
                             own.experience_reward()
                                 .saturating_add(own.card_experience_bonus()),
                             own.experience_balance(),
@@ -8094,6 +8095,7 @@ where
     async fn send_retail_level_up(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
         experience_reward: u64,
         experience_balance: u64,
     ) -> Result<(), GameRuntimeError> {
@@ -8105,6 +8107,8 @@ where
         if gained == 0 {
             return Ok(());
         }
+        self.mail_level_up_prizes(account_id, before.level, after.level)
+            .await;
         tracing::info!(
             from = before.level,
             to = after.level,
@@ -8119,6 +8123,38 @@ where
             },
         )
         .await
+    }
+
+    /// Mails the `LevelUpPrizeItem.iff` prizes of every level above `before` up to `after`, one
+    /// mail per level, as SuperSS-Dev's `player::addExp` does (`SESSION/player.cpp:128-176`),
+    /// from `@GM` as K4T sends them (`Functions/EXP/EXPCoreSystem.cs:45-50`).
+    ///
+    /// Each mail's operation id is derived from the account and the level, so a settlement
+    /// replay, or a level reached again after any correction, never mails a prize twice. A
+    /// failure is logged and leaves the level-up itself untouched: the experience is already
+    /// durable.
+    pub(crate) async fn mail_level_up_prizes(&self, account_id: AccountId, before: u8, after: u8) {
+        let mut delivered = false;
+        for level in before.saturating_add(1)..=after {
+            let attachments = mail::level_up_prize_attachments(&self.catalog, u16::from(level));
+            if attachments.is_empty() {
+                continue;
+            }
+            let mail = pangya_domain::SystemMail {
+                operation_id: mail::level_up_prize_operation_id(account_id, level),
+                sender_name: mail::LEVEL_UP_PRIZE_SENDER.to_owned(),
+                recipient: account_id,
+                message: mail::LEVEL_UP_PRIZE_MESSAGE.to_vec(),
+                attachments,
+            };
+            match self.repository.send_system_mail(mail).await {
+                Ok(commit) => delivered |= !commit.replayed,
+                Err(error) => tracing::warn!(%error, level, "level-up prize not mailed"),
+            }
+        }
+        if delivered {
+            self.social.notify_mail(account_id);
+        }
     }
 
     async fn send_retail_stroke_committed(
@@ -8943,6 +8979,7 @@ where
                 .await?;
                 self.send_retail_level_up(
                     framed,
+                    identity.account_id,
                     committed
                         .experience_reward()
                         .saturating_add(committed.card_experience_bonus()),
@@ -12217,6 +12254,8 @@ where
                         },
                     )
                     .await?;
+                    self.mail_level_up_prizes(account_id, before.level, after.level)
+                        .await;
                 }
                 self.send(
                     framed,

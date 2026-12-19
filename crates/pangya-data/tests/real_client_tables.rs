@@ -52,6 +52,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("GrandPrixRankReward.iff", "grand_prix_rank_reward"),
     ("GrandPrixSpecialHole.iff", "grand_prix_special_hole"),
     ("GrandPrixAIOptionalData.sff", "grand_prix_ai_optional_data"),
+    ("LevelUpPrizeItem.iff", "level_up_prize"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -338,6 +339,25 @@ fn the_shipped_client_tables_load() {
     assert!(!scheduled.is_rookie_instance());
     assert_eq!(scheduled.start.minute, 10);
     // Its field: 990 AI golfers in nine classes, and three rank rewards on a Beginner event.
+    // Level-up prizes (#125): 71 rows, levels 0-70; level 0 has none.
+    assert!(catalog.level_up_prizes(0).is_empty());
+    assert_eq!(
+        catalog.level_up_prizes(1),
+        [
+            pangya_data::LevelUpPrize {
+                type_id: 0x1800_0008,
+                quantity: 10,
+                time: 0
+            },
+            pangya_data::LevelUpPrize {
+                type_id: 0x1800_0007,
+                quantity: 10,
+                time: 0
+            },
+        ]
+    );
+    assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    assert_eq!(catalog.level_up_prizes(70)[0].quantity, 1_000_000);
     let golfers = catalog.grand_prix_golfers();
     assert_eq!(golfers.len(), 990);
     assert_eq!(golfers.iter().filter(|(_, class)| *class == 1).count(), 110);

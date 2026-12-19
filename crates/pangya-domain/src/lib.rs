@@ -5659,6 +5659,39 @@ pub enum MailKind {
     Letter,
     /// A shop gift (`0x001f`): the attachments were bought for the recipient.
     Gift,
+    /// Sent by the server itself, such as a level-up prize (issue #125): no sending account
+    /// and nothing paid.
+    System,
+}
+
+/// The Pang Pouch (`Item.iff` `0x1A000010`): claiming one adds its quantity to the Pang balance
+/// instead of the inventory (SuperSS-Dev `item_manager::addItem`,
+/// `Game Server/GAME/item_manager.cpp:1597-1617`).
+pub const PANG_POUCH: ItemTypeId = ItemTypeId::new(0x1a00_0010);
+
+/// A mail the server sends on its own behalf. Replaying the same `operation_id` returns the
+/// original mail, which is what makes a prize exactly-once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemMail {
+    /// Idempotency key.
+    pub operation_id: EconomyOperationId,
+    /// Sender display name shown to the recipient.
+    pub sender_name: String,
+    /// Recipient account.
+    pub recipient: AccountId,
+    /// Raw message bytes.
+    pub message: Vec<u8>,
+    /// Items the recipient will claim.
+    pub attachments: Vec<MailAttachment>,
+}
+
+/// What claiming a mail's attachments did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MailClaim {
+    /// Inventory rows the attachments created or stacked onto.
+    pub items: Vec<MailClaimedItem>,
+    /// The Pang balance after a Pang Pouch was credited, when one was.
+    pub pang_balance: Option<u64>,
 }
 
 /// A mail to commit: the sender is debited `pang_cost` and the recipient receives the mail in
@@ -6779,16 +6812,28 @@ pub trait PlayerRepository: Send + Sync {
         ))))
     }
 
-    /// Moves every unclaimed attachment of one mail into the account's inventory atomically.
+    /// Delivers a mail from the server itself, replaying a repeated operation.
+    fn send_system_mail(
+        &self,
+        _mail: SystemMail,
+    ) -> RepositoryFuture<'_, Result<MailSendCommit, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Other,
+        ))))
+    }
+
+    /// Moves every unclaimed attachment of one mail into the account's inventory atomically; a
+    /// [`PANG_POUCH`] attachment is credited to the Pang balance instead.
     ///
     /// `definitions` are the catalog definitions of the attachments the caller read; the claim
-    /// is refused with [`RepositoryError::CorruptData`] unless they cover every unclaimed one.
+    /// is refused with [`RepositoryError::CorruptData`] unless they cover every unclaimed one
+    /// other than a Pang Pouch.
     fn claim_mail(
         &self,
         _account_id: AccountId,
         _mail_id: i64,
         _definitions: Vec<ItemDefinition>,
-    ) -> RepositoryFuture<'_, Result<Vec<MailClaimedItem>, RepositoryError>> {
+    ) -> RepositoryFuture<'_, Result<MailClaim, RepositoryError>> {
         Box::pin(std::future::ready(Err(RepositoryError::NotFound)))
     }
 

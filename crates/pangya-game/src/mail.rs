@@ -106,6 +106,64 @@ fn mail_operation_id(
     EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
 }
 
+/// Who a level-up prize comes from, as K4T sends it (`Functions/EXP/EXPCoreSystem.cs:47`).
+pub(crate) const LEVEL_UP_PRIZE_SENDER: &str = "@GM";
+/// A level-up prize's message, SuperSS-Dev's (`SESSION/player.cpp:173`).
+pub(crate) const LEVEL_UP_PRIZE_MESSAGE: &[u8] = b"Level UP! Prize.";
+
+/// The idempotency key of `account_id`'s prize for reaching `level`: one per account and level.
+pub(crate) fn level_up_prize_operation_id(account_id: AccountId, level: u8) -> EconomyOperationId {
+    mail_operation_id(
+        b"level-up-prize",
+        account_id,
+        uuid::Uuid::nil(),
+        u64::from(level),
+        &[],
+    )
+}
+
+/// The attachments of a level's prize mail, from `LevelUpPrizeItem.iff`.
+///
+/// A Pang Pouch keeps its quantity: it is credited as Pang on claim. Any other prize must be a
+/// catalog item, or the claim could never deliver it, and is skipped otherwise. A unique item is
+/// one unit: the table's quantity for a timed mascot counts days (SuperSS-Dev turns it into a
+/// duration, `item_manager::initItemFromBuyItem`, `GAME/item_manager.cpp:238`), which this inventory does not keep, the same
+/// rule Papel and box prizes follow (`boxes.rs`). A stack is capped at its catalog maximum.
+pub(crate) fn level_up_prize_attachments(catalog: &Catalog, level: u16) -> Vec<MailAttachment> {
+    catalog
+        .level_up_prizes(level)
+        .into_iter()
+        .filter_map(|prize| {
+            let item_type_id = ItemTypeId::new(prize.type_id);
+            if item_type_id == pangya_domain::PANG_POUCH {
+                return Some(MailAttachment {
+                    item_type_id,
+                    quantity: prize.quantity,
+                });
+            }
+            let Some(definition) = catalog.item_definition(item_type_id) else {
+                tracing::warn!(
+                    type_id = prize.type_id,
+                    level,
+                    "level-up prize is not a catalog item"
+                );
+                return None;
+            };
+            let quantity = match definition.stacking {
+                pangya_domain::ItemStacking::Unique => 1,
+                pangya_domain::ItemStacking::Stackable { max_stack } => {
+                    prize.quantity.min(max_stack)
+                }
+            };
+            Some(MailAttachment {
+                item_type_id,
+                quantity,
+            })
+        })
+        .take(pangya_domain::MAX_MAIL_ATTACHMENTS)
+        .collect()
+}
+
 /// What a mailbox request changed, so the caller can refresh projections.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MailOutcome {
@@ -434,8 +492,10 @@ where
                 .await?;
             return Ok(MailOutcome::default());
         }
+        // A Pang Pouch is credited as Pang and needs no definition.
         let Some(definitions) = attachments
             .iter()
+            .filter(|attachment| attachment.item_type_id != pangya_domain::PANG_POUCH)
             .map(|attachment| {
                 self.catalog
                     .item_definition(attachment.item_type_id)
@@ -452,8 +512,9 @@ where
             .claim_mail(account_id, mail_id, definitions)
             .await
         {
-            Ok(items) => {
-                let items = items
+            Ok(claim) => {
+                let items = claim
+                    .items
                     .iter()
                     .map(|item| {
                         Ok(RetailItemStatusChange {
@@ -473,6 +534,18 @@ where
                     },
                 )
                 .await?;
+                if let Some(remaining) = claim.pang_balance {
+                    // SuperSS updates the balance with `0x00C8 {pang, 0}` after a pouch
+                    // (`Game Server/GAME/match.cpp:1815-1821` uses the same frame for Pang).
+                    self.send(
+                        framed,
+                        &RetailPangSpent {
+                            remaining,
+                            spent: 0,
+                        },
+                    )
+                    .await?;
+                }
                 self.send(framed, &status(0)).await?;
                 Ok(MailOutcome {
                     durable_change: true,
