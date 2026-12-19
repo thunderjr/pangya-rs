@@ -12282,6 +12282,14 @@ fn character_stat_catalog(tag: &str) -> Catalog {
 }
 
 fn character_stat_service(pool: PgPool, tag: &str) -> Arc<GameService<PgRepository>> {
+    character_stat_service_with(pool, tag, Duration::from_secs(10))
+}
+
+fn character_stat_service_with(
+    pool: PgPool,
+    tag: &str,
+    rental_sweep_interval: Duration,
+) -> Arc<GameService<PgRepository>> {
     Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool)),
@@ -12292,6 +12300,7 @@ fn character_stat_service(pool: PgPool, tag: &str) -> Arc<GameService<PgReposito
                 unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
                 limits: GameRuntimeLimits {
                     packets_per_window: 200,
+                    rental_sweep_interval,
                     ..GameRuntimeLimits::default()
                 },
                 solo_practice: None,
@@ -12807,6 +12816,87 @@ async fn game_retail_parts_rent_for_a_week_and_extend(pool: PgPool) {
     assert!(u32::from_le_bytes(row[8..12].try_into().expect("hours")) >= 167);
     drop(stream);
 
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Issue #26: a worn rental part that runs out while its player is online comes off within one
+/// sweep, as SuperSS's ten-second warehouse check does (`SESSION/player_manager.cpp:489-560`),
+/// and the player is shown the change as the `0x006b` character reply, without relogging.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_rentals_expire_while_online(pool: PgPool) {
+    let account = create_account(&pool, "RetailExpire", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let character_id = account.character.id.get();
+    let part_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class, expires_at) \
+         VALUES ($1, $2, 'e2e.expire.part', 1, 'character_part', now() + interval '1 hour') \
+         RETURNING id",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(STAT_PART))
+    .fetch_one(&pool)
+    .await
+    .expect("rented part");
+    sqlx::query(
+        "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, $2, 0, $3, $4)",
+    )
+    .bind(account_id.get())
+    .bind(character_id)
+    .bind(part_id)
+    .bind(i64::from(STAT_PART))
+    .execute(&pool)
+    .await
+    .expect("worn part");
+
+    let service = character_stat_service_with(pool.clone(), "expire", Duration::from_millis(200));
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, roster) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailExpire").await;
+    assert_eq!(&roster[16..20], &STAT_PART.to_le_bytes(), "worn at login");
+    // Nothing happens while it runs.
+    assert!(
+        drain_frames(&mut stream, key, Duration::from_millis(700))
+            .await
+            .is_empty()
+    );
+
+    sqlx::query(
+        "UPDATE inventory_items SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(part_id)
+    .execute(&pool)
+    .await
+    .expect("run out");
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
+    assert_eq!(frames.len(), 1, "one update: {frames:?}");
+    let (opcode, body) = &frames[0];
+    assert_eq!(*opcode, 0x006b);
+    assert_eq!(&body[..2], &[4, 0], "applied, character parts");
+    assert_eq!(body.len(), 2 + pangya_protocol::CHARACTER_BLOCK_BYTES);
+    assert_eq!(&body[2 + 12..2 + 16], &[0; 4], "the part is off");
+    let worn: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_part_slots WHERE account_id = $1")
+            .bind(account_id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("slots");
+    assert_eq!(worn, 0);
+    assert_eq!(
+        inventory_row_quantity(&pool, part_id).await,
+        Some(1),
+        "the row stays owned, to renew or delete"
+    );
+    // Once off, later sweeps send nothing.
+    assert!(
+        drain_frames(&mut stream, key, Duration::from_millis(700))
+            .await
+            .is_empty()
+    );
+
+    drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }

@@ -664,6 +664,10 @@ pub struct GameRuntimeLimits {
     pub command_timeout: Duration,
     /// Connection and lobby drain deadline.
     pub shutdown_grace: Duration,
+    /// How often an online player's expired rental parts come off. SuperSS-Dev checks every
+    /// connected player's warehouse each 10 seconds (`Game Server/game_server.cpp:5585-5596`,
+    /// `SESSION/player_manager.cpp:236-248`).
+    pub rental_sweep_interval: Duration,
     /// Framed transport limits.
     pub codec: CodecLimits,
 }
@@ -695,6 +699,7 @@ impl Default for GameRuntimeLimits {
             idle_timeout: Duration::from_secs(120),
             command_timeout: Duration::from_secs(3),
             shutdown_grace: Duration::from_secs(10),
+            rental_sweep_interval: Duration::from_secs(10),
             codec: CodecLimits::default(),
         }
     }
@@ -1774,6 +1779,7 @@ where
             || limits.command_timeout.is_zero()
             || limits.command_timeout > Duration::from_secs(300)
             || limits.shutdown_grace.is_zero()
+            || limits.rental_sweep_interval.is_zero()
             || limits.shutdown_grace < limits.command_timeout
             || limits.shutdown_grace > Duration::from_secs(300)
             || limits.codec.max_client_frame_bytes < 5
@@ -2242,6 +2248,7 @@ where
         let mut terminal_generation = 0_u64;
         let mut terminal_identity: Option<(MatchId, MatchResultKey)> = None;
         let mut social_events = self.social.subscribe();
+        let mut next_rental_sweep = Instant::now() + self.config.limits.rental_sweep_interval;
 
         let result = loop {
             let deadline = if matches!(state, GameState::AwaitHandover | GameState::AwaitChannel) {
@@ -2281,6 +2288,18 @@ where
                         Err(broadcast::error::RecvError::Closed) => break Err(GameRuntimeError::Limited),
                     };
                     if let Err(error) = self.handle_social_event(&mut framed, connection_id, event).await { break Err(error); }
+                }
+                // Expired rental parts come off while the player is online, not only at the next
+                // login. Not during a match: the outfit a match started with stays until it ends.
+                () = sleep_until(next_rental_sweep.into()), if matches!(state, GameState::InChannel | GameState::InRoom) && identity.is_some() => {
+                    next_rental_sweep = Instant::now() + self.config.limits.rental_sweep_interval;
+                    if let Some(established) = identity.as_ref()
+                        && let Err(error) = self
+                            .sweep_expired_rentals(&mut framed, connection_id, established.account_id)
+                            .await
+                    {
+                        break Err(error);
+                    }
                 }
                 event = async {
                     tokio::select! {
@@ -15410,6 +15429,37 @@ where
             .await
             .map_err(|_| GameRuntimeError::Snapshot)?;
         retail_character_from_snapshot(&snapshot, &state)
+    }
+
+    /// Takes an online player's expired rental parts off their characters, then shows the change.
+    ///
+    /// SuperSS-Dev's ten-second check unequips an expired part and saves the character
+    /// (`SESSION/player_manager.cpp:489-560`) but tells nobody, so its client keeps wearing the
+    /// part until it relogs. Here the player gets the equipped character back as the `0x006b`
+    /// character reply its own equip would get, and a room sees it as `0x004b` type 4, as it does
+    /// for any other change to that character.
+    async fn sweep_expired_rentals(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        connection_id: PlayerConnectionId,
+        account_id: AccountId,
+    ) -> Result<(), GameRuntimeError> {
+        let released = match self.repository.release_expired_parts(account_id).await {
+            Ok(released) => released,
+            Err(error) => {
+                tracing::debug!(?error, "rental expiry sweep skipped");
+                return Ok(());
+            }
+        };
+        if released == 0 {
+            return Ok(());
+        }
+        tracing::debug!(released, "expired rental parts unequipped while online");
+        let character = self.equipped_retail_character(account_id).await?;
+        self.send(framed, &RetailEquipmentUpdated::CharacterFull(character))
+            .await?;
+        self.announce_equipped_character(connection_id, account_id)
+            .await
     }
 
     /// Shows the room the caller's equipped character again after its stats or card slots
