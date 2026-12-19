@@ -33,12 +33,14 @@ use pangya_domain::{
     MyRoomProjection, NewAccount, NewHandover, NewMessageEligibility, Nickname,
     NoopStorageObserver, NormalizedNickname, NormalizedUsername, OfflineNote, OfflineNoteClaim,
     OfflineNoteCommit, OfflineNoteRequest, PlayerLevel, PlayerRepository, PlayerSnapshot, Profile,
-    PurchaseRequest, PurchaseResult, RecentPlayer, RepairItem, RepairItemResult, RepositoryError,
-    RepositoryFuture, RetailEquipmentChange, RetailEquipmentState, ServerBalances, ServiceKind,
-    SetupState, SoloMatchResult, StarterGrant, StarterKey, StorageFault, StorageFaulted,
-    StorageObserver, StrokeCompletion, StrokeCount, StrokeMatchResult, StrokePlace,
-    StrokePlayerCommit, StrokePlayerResult, StrokeReward, StrokeRosterOrder, StrokeSeats, Weather,
-    WindConditions, synthetic_solo_reward_v1, synthetic_stroke_player_reward_v1,
+    PurchaseRequest, PurchaseResult, RETAIL_REWARD_FORMULA, RecentPlayer, RepairItem,
+    RepairItemResult, RepositoryError, RepositoryFuture, RetailEquipmentChange,
+    RetailEquipmentState, RetailRewardEvidence, RetailRewardMode, RetailSettlement, RewardFormula,
+    ServerBalances, ServiceKind, SetupState, SoloMatchResult, StarterGrant, StarterKey,
+    StorageFault, StorageFaulted, StorageObserver, StrokeCompletion, StrokeCount,
+    StrokeMatchResult, StrokePlace, StrokePlayerCommit, StrokePlayerResult, StrokeReward,
+    StrokeRosterOrder, StrokeSeats, Weather, WindConditions, retail_solo_reward_v1,
+    retail_stroke_player_reward_v1, synthetic_solo_reward_v1, synthetic_stroke_player_reward_v1,
 };
 use sqlx::{
     FromRow, PgPool, Postgres, Row, Transaction,
@@ -988,8 +990,8 @@ impl PgRepository {
         let inserted = sqlx::query!(
             "INSERT INTO matches \
              (id, result_commit_key, course_id, hole, hole_mode, par, catalog_sha256, seed, weather, \
-              wind_speed_tenths, wind_angle_degrees, hole_pars) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING",
+              wind_speed_tenths, wind_angle_degrees, hole_pars, reward_formula) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
             request.match_id().get(),
             request.result_key().get(),
             i64::from(request.config().course_id().get()),
@@ -1003,7 +1005,8 @@ impl PgRepository {
                 .map_err(|_| MatchRepositoryError::CorruptData)?,
             i16::try_from(request.wind().angle_degrees())
                 .map_err(|_| MatchRepositoryError::CorruptData)?,
-            hole_pars.as_deref()
+            hole_pars.as_deref(),
+            solo_formula_text(request.reward_formula())
         )
         .execute(&mut *transaction)
         .await
@@ -1211,8 +1214,22 @@ impl PgRepository {
         .map_err(match_db_error)?
         .ok_or(MatchRepositoryError::WrongAccount)?;
         let (old_pang, old_experience) = (balances.pang, balances.experience);
-        let reward = synthetic_solo_reward_v1(request.config(), request.strokes())
+        let (reward, settlement) = if row.reward_formula == RETAIL_REWARD_FORMULA {
+            let (context, evidence) = request.retail().ok_or(MatchRepositoryError::InputDrift)?;
+            let (reward, settlement) = retail_solo_reward_v1(
+                request.config(),
+                request.strokes(),
+                context,
+                evidence,
+                level_of(old_experience),
+            )
             .map_err(|_| MatchRepositoryError::CorruptData)?;
+            (reward, Some((settlement, evidence)))
+        } else {
+            let reward = synthetic_solo_reward_v1(request.config(), request.strokes())
+                .map_err(|_| MatchRepositoryError::CorruptData)?;
+            (reward, None)
+        };
         let new_pang = checked_balance_add(old_pang, reward.pang())?;
         let new_experience = checked_balance_add(old_experience, reward.experience())?;
         let pang_delta =
@@ -1220,50 +1237,36 @@ impl PgRepository {
         let experience_delta = i64::try_from(reward.experience())
             .map_err(|_| MatchRepositoryError::BalanceOverflow)?;
 
-        let updated = sqlx::query!(
-            "UPDATE profiles SET pang = $2, experience = $3, rank = $6, updated_at = now() \
-             WHERE account_id = $1 AND pang = $4 AND experience = $5",
-            request.account_id().get(),
-            new_pang,
-            new_experience,
-            old_pang,
-            old_experience,
-            persisted_level(new_experience)
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(match_db_error)?;
-        if updated.rows_affected() != 1 {
-            return Err(MatchRepositoryError::Storage(
-                StorageFault::UnexpectedRowCount,
-            ));
+        if pang_delta != 0 || experience_delta != 0 {
+            let updated = sqlx::query!(
+                "UPDATE profiles SET pang = $2, experience = $3, rank = $6, updated_at = now() \
+                 WHERE account_id = $1 AND pang = $4 AND experience = $5",
+                request.account_id().get(),
+                new_pang,
+                new_experience,
+                old_pang,
+                old_experience,
+                persisted_level(new_experience)
+            )
+            .execute(&mut *transaction)
+            .await
+            .map_err(match_db_error)?;
+            if updated.rows_affected() != 1 {
+                return Err(MatchRepositoryError::Storage(
+                    StorageFault::UnexpectedRowCount,
+                ));
+            }
         }
-        sqlx::query!(
-            "INSERT INTO currency_ledger \
-             (account_id, match_id, idempotency_key, currency, delta, reason, balance_after) \
-             VALUES ($1, $2, $3, 'pang', $4, 'solo-v1', $5)",
+        insert_match_ledger(
+            &mut transaction,
             request.account_id().get(),
             request.match_id().get(),
             request.result_key().get(),
-            pang_delta,
-            new_pang
+            &row.reward_formula,
+            (pang_delta, new_pang),
+            (experience_delta, new_experience),
         )
-        .execute(&mut *transaction)
-        .await
-        .map_err(match_db_error)?;
-        sqlx::query!(
-            "INSERT INTO progression_ledger \
-             (account_id, match_id, idempotency_key, progression, delta, reason, balance_after) \
-             VALUES ($1, $2, $3, 'experience', $4, 'solo-v1', $5)",
-            request.account_id().get(),
-            request.match_id().get(),
-            request.result_key().get(),
-            experience_delta,
-            new_experience
-        )
-        .execute(&mut *transaction)
-        .await
-        .map_err(match_db_error)?;
+        .await?;
         sqlx::query!(
             "UPDATE match_players SET strokes = $3, score = $4, place = 1, \
                     completion = 'holed', pang_reward = $5, experience_reward = $6, \
@@ -1282,6 +1285,17 @@ impl PgRepository {
         .execute(&mut *transaction)
         .await
         .map_err(match_db_error)?;
+        if let Some((settlement, evidence)) = settlement {
+            insert_retail_settlement(
+                &mut transaction,
+                request.match_id().get(),
+                request.account_id().get(),
+                request.result_key().get(),
+                &settlement,
+                evidence,
+            )
+            .await?;
+        }
         sqlx::query!(
             "INSERT INTO match_audit_events (match_id, account_id, event, outcome) \
              VALUES ($1, $2, 'committed', 'success')",
@@ -1361,7 +1375,7 @@ impl PgRepository {
             "INSERT INTO matches \
              (id, result_commit_key, mode, course_id, hole, hole_mode, par, catalog_sha256, seed, weather, \
               wind_speed_tenths, wind_angle_degrees, reward_formula, hole_pars) \
-             VALUES ($1, $2, 'stroke_two', $3, $4, $5, $6, $7, $8, $9, $10, $11, 'stroke-two-v1', $12) \
+             VALUES ($1, $2, 'stroke_two', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              ON CONFLICT DO NOTHING",
             request.match_id().get(),
             request.result_key().get(),
@@ -1376,6 +1390,7 @@ impl PgRepository {
                 .map_err(|_| MatchRepositoryError::CorruptData)?,
             i16::try_from(request.wind().angle_degrees())
                 .map_err(|_| MatchRepositoryError::CorruptData)?,
+            stroke_formula_text(request.reward_formula()),
             hole_pars.as_deref()
         )
         .execute(&mut *transaction)
@@ -1594,8 +1609,30 @@ impl PgRepository {
                 .get(&account_id)
                 .copied()
                 .ok_or(MatchRepositoryError::CorruptData)?;
-            let reward = synthetic_stroke_player_reward_v1(request.config(), *player)
+            let (reward, settlement) = if row.reward_formula == RETAIL_REWARD_FORMULA {
+                let terms = request.retail().ok_or(MatchRepositoryError::InputDrift)?;
+                let context = terms.context;
+                let evidence = terms
+                    .evidence
+                    .get(usize::from(player.participant().roster_order().get()))
+                    .copied()
+                    .ok_or(MatchRepositoryError::CorruptData)?;
+                let (reward, settlement) = retail_stroke_player_reward_v1(
+                    request.config(),
+                    *player,
+                    context,
+                    evidence,
+                    u8::try_from(request.players().len())
+                        .map_err(|_| MatchRepositoryError::CorruptData)?,
+                    level_of(old_experience),
+                )
                 .map_err(|_| MatchRepositoryError::CorruptData)?;
+                (reward, Some((settlement, evidence)))
+            } else {
+                let reward = synthetic_stroke_player_reward_v1(request.config(), *player)
+                    .map_err(|_| MatchRepositoryError::CorruptData)?;
+                (reward, None)
+            };
             let new_pang = checked_balance_add(old_pang, reward.pang())?;
             let new_experience = checked_balance_add(old_experience, reward.experience())?;
             let pang_delta =
@@ -1623,33 +1660,17 @@ impl PgRepository {
                         StorageFault::UnexpectedRowCount,
                     ));
                 }
-                sqlx::query!(
-                    "INSERT INTO currency_ledger \
-                     (account_id, match_id, idempotency_key, currency, delta, reason, balance_after) \
-                     VALUES ($1, $2, $3, 'pang', $4, 'stroke-two-v1', $5)",
-                    account_id,
-                    request.match_id().get(),
-                    player.participant().player_result_key().get(),
-                    pang_delta,
-                    new_pang
-                )
-                .execute(&mut *transaction)
-                .await
-                .map_err(match_db_error)?;
-                sqlx::query!(
-                    "INSERT INTO progression_ledger \
-                     (account_id, match_id, idempotency_key, progression, delta, reason, balance_after) \
-                     VALUES ($1, $2, $3, 'experience', $4, 'stroke-two-v1', $5)",
-                    account_id,
-                    request.match_id().get(),
-                    player.participant().player_result_key().get(),
-                    experience_delta,
-                    new_experience
-                )
-                .execute(&mut *transaction)
-                .await
-                .map_err(match_db_error)?;
             }
+            insert_match_ledger(
+                &mut transaction,
+                account_id,
+                request.match_id().get(),
+                player.participant().player_result_key().get(),
+                &row.reward_formula,
+                (pang_delta, new_pang),
+                (experience_delta, new_experience),
+            )
+            .await?;
 
             let settled = sqlx::query!(
                 "UPDATE match_players SET strokes = $3, score = $4, quit = $5, place = $6, \
@@ -1674,6 +1695,17 @@ impl PgRepository {
             .map_err(match_db_error)?;
             if settled.rows_affected() != 1 {
                 return Err(MatchRepositoryError::CorruptData);
+            }
+            if let Some((settlement, evidence)) = settlement {
+                insert_retail_settlement(
+                    &mut transaction,
+                    request.match_id().get(),
+                    account_id,
+                    player.participant().player_result_key().get(),
+                    &settlement,
+                    evidence,
+                )
+                .await?;
             }
 
             if player.completion().is_record_eligible() {
@@ -3854,7 +3886,7 @@ struct MatchPersistenceRow {
 
 impl MatchPersistenceRow {
     fn matches_begin(&self, request: &BeginSoloMatch) -> Result<bool, MatchRepositoryError> {
-        if self.mode != "solo_practice" || self.reward_formula != "solo-v1" {
+        if self.mode != "solo_practice" || !is_solo_formula(&self.reward_formula) {
             return Err(MatchRepositoryError::WrongMode);
         }
         if !(1..=18).contains(&self.hole)
@@ -3885,14 +3917,15 @@ impl MatchPersistenceRow {
             && fingerprint == request.catalog_fingerprint()
             && seed == request.seed()
             && weather == request.weather()
-            && wind == request.wind())
+            && wind == request.wind()
+            && self.reward_formula == solo_formula_text(request.reward_formula()))
     }
 
     fn persisted_result(&self) -> Result<SoloMatchResult, MatchRepositoryError> {
         if self.status != "committed"
             || self.mode != "solo_practice"
             || !(1..=18).contains(&self.hole)
-            || self.reward_formula != "solo-v1"
+            || !is_solo_formula(&self.reward_formula)
             || self.participant_order != 0
             || self.player_result_key != self.result_commit_key
         {
@@ -3996,6 +4029,7 @@ impl StrokeMatchPersistenceRow {
             && seed == request.seed()
             && parse_weather(&self.weather)? == request.weather()
             && wind == request.wind()
+            && self.reward_formula == stroke_formula_text(request.reward_formula())
             && players.len() == request.participants().len()
             && players
                 .iter()
@@ -4070,7 +4104,7 @@ fn validate_stroke_aggregate(
         .enumerate()
         .all(|(index, player)| usize::try_from(player.participant_order).ok() == Some(index));
     if row.mode != "stroke_two"
-        || row.reward_formula != "stroke-two-v1"
+        || !is_stroke_formula(&row.reward_formula)
         || !(1..=18).contains(&row.hole)
         || !ordered
         || !distinct
@@ -4192,10 +4226,18 @@ fn persisted_stroke_result(
                     .ok_or(MatchRepositoryError::CorruptData)?,
             )?,
         );
-        if reward
-            != synthetic_stroke_player_reward_v1(config, input)
-                .map_err(|_| MatchRepositoryError::CorruptData)?
-        {
+        let legacy = synthetic_stroke_player_reward_v1(config, input)
+            .map_err(|_| MatchRepositoryError::CorruptData)?;
+        let consistent = if row.reward_formula == RETAIL_REWARD_FORMULA {
+            // retail-v1 amounts depend on inputs kept in `match_player_rewards`; the score is
+            // the synthetic contract's and a quit is paid nothing.
+            reward.score() == legacy.score()
+                && (!(completion.is_forfeit() || input.finished_card())
+                    || (reward.pang() == 0 && reward.experience() == 0))
+        } else {
+            reward == legacy
+        };
+        if !consistent {
             return Err(MatchRepositoryError::CorruptData);
         }
         let balances = ServerBalances::from_persisted(
@@ -4287,12 +4329,152 @@ async fn lock_match(
     })
 }
 
+/// The level a lifetime experience total reaches.
+fn level_of(experience: i64) -> u8 {
+    PlayerLevel::from_total_experience(u64::try_from(experience).unwrap_or(0)).level
+}
+
+/// Writes a settled player's Pang and experience ledger rows under the match's formula. A
+/// zero figure, which only `retail-v1` produces, writes no row: every ledger delta is positive.
+async fn insert_match_ledger(
+    transaction: &mut Transaction<'_, Postgres>,
+    account_id: i64,
+    match_id: Uuid,
+    player_key: Uuid,
+    reason: &str,
+    (pang_delta, pang_after): (i64, i64),
+    (experience_delta, experience_after): (i64, i64),
+) -> Result<(), MatchRepositoryError> {
+    if pang_delta > 0 {
+        sqlx::query!(
+            "INSERT INTO currency_ledger \
+             (account_id, match_id, idempotency_key, currency, delta, reason, balance_after) \
+             VALUES ($1, $2, $3, 'pang', $4, $5, $6)",
+            account_id,
+            match_id,
+            player_key,
+            pang_delta,
+            reason,
+            pang_after
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(match_db_error)?;
+    }
+    if experience_delta > 0 {
+        sqlx::query!(
+            "INSERT INTO progression_ledger \
+             (account_id, match_id, idempotency_key, progression, delta, reason, balance_after) \
+             VALUES ($1, $2, $3, 'experience', $4, $5, $6)",
+            account_id,
+            match_id,
+            player_key,
+            experience_delta,
+            reason,
+            experience_after
+        )
+        .execute(&mut **transaction)
+        .await
+        .map_err(match_db_error)?;
+    }
+    Ok(())
+}
+
+const fn retail_mode_text(mode: RetailRewardMode) -> &'static str {
+    match mode {
+        RetailRewardMode::Versus => "versus",
+        RetailRewardMode::Practice { hole_repeat: false } => "practice",
+        RetailRewardMode::Practice { hole_repeat: true } => "hole_repeat",
+        RetailRewardMode::Tourney => "tourney",
+        RetailRewardMode::GrandPrix { rookie: false } => "grand_prix",
+        RetailRewardMode::GrandPrix { rookie: true } => "grand_prix_rookie",
+    }
+}
+
+/// Records how a `retail-v1` player's reward was reached, including what the server's bounds
+/// removed from the client's Pang, so an operator can audit it later.
+async fn insert_retail_settlement(
+    transaction: &mut Transaction<'_, Postgres>,
+    match_id: Uuid,
+    account_id: i64,
+    player_key: Uuid,
+    settlement: &RetailSettlement,
+    evidence: RetailRewardEvidence,
+) -> Result<(), MatchRepositoryError> {
+    let input = settlement.input;
+    let money =
+        |value: u64| i64::try_from(value).map_err(|_| MatchRepositoryError::BalanceOverflow);
+    let percent = |value: u32| i32::try_from(value).map_err(|_| MatchRepositoryError::CorruptData);
+    sqlx::query!(
+        "INSERT INTO match_player_rewards \
+         (match_id, account_id, player_result_key, formula, reward_mode, star_num, \
+          course_pang_rate, clear_bonus, hole_count, players, place, holes_reached, level, \
+          client_pang, client_bonus_pang, cleared, shuffle, experience_rate, pang_rate, \
+          pang_clamped, pang, bonus_pang, experience, paid_pang, paid_experience) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+                 $18, $19, $20, $21, $22, $23, $24, $25)",
+        match_id,
+        account_id,
+        player_key,
+        RETAIL_REWARD_FORMULA,
+        retail_mode_text(input.mode),
+        i16::from(input.course.star_num),
+        input.course.pang_rate(),
+        i32::try_from(input.course.clear_bonus).map_err(|_| MatchRepositoryError::CorruptData)?,
+        i16::from(input.hole_count),
+        i16::from(input.players),
+        i16::from(input.place),
+        i16::from(input.holes_reached),
+        i16::from(input.level),
+        money(input.client_pang)?,
+        money(input.client_bonus_pang)?,
+        input.cleared,
+        input.shuffle,
+        percent(input.rates.experience_percent)?,
+        percent(input.rates.pang_percent)?,
+        i64::from(evidence.pang_clamped),
+        money(settlement.reward.pang)?,
+        money(settlement.reward.bonus_pang)?,
+        money(settlement.reward.experience)?,
+        money(settlement.paid.total_pang())?,
+        money(settlement.paid.experience)?
+    )
+    .execute(&mut **transaction)
+    .await
+    .map_err(match_db_error)?;
+    Ok(())
+}
+
+/// The `matches.reward_formula` a solo match begins under.
+const fn solo_formula_text(formula: RewardFormula) -> &'static str {
+    match formula {
+        RewardFormula::Legacy => "solo-v1",
+        RewardFormula::RetailV1 => RETAIL_REWARD_FORMULA,
+    }
+}
+
+/// The `matches.reward_formula` a stroke match begins under.
+const fn stroke_formula_text(formula: RewardFormula) -> &'static str {
+    match formula {
+        RewardFormula::Legacy => "stroke-two-v1",
+        RewardFormula::RetailV1 => RETAIL_REWARD_FORMULA,
+    }
+}
+
+fn is_solo_formula(formula: &str) -> bool {
+    formula == "solo-v1" || formula == RETAIL_REWARD_FORMULA
+}
+
+fn is_stroke_formula(formula: &str) -> bool {
+    formula == "stroke-two-v1" || formula == RETAIL_REWARD_FORMULA
+}
+
 fn validate_authority(
     row: &MatchPersistenceRow,
     account_id: AccountId,
     result_key: MatchResultKey,
 ) -> Result<(), MatchRepositoryError> {
-    if row.mode != "solo_practice" || row.reward_formula != "solo-v1" {
+    if row.mode != "solo_practice" || !is_solo_formula(&row.reward_formula) {
         return Err(MatchRepositoryError::WrongMode);
     }
     if row.participant_order != 0 || row.player_result_key != row.result_commit_key {

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO matches (id, result_commit_key, mode, course_id, hole, hole_mode, par, catalog_sha256, seed, weather, wind_speed_tenths, wind_angle_degrees, reward_formula, hole_pars) VALUES ($1, $2, 'stroke_two', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int2",
+        "Int2",
+        "Int2",
+        "Bytea",
+        "Bytea",
+        "Text",
+        "Int2",
+        "Int2",
+        "Text",
+        "Int2Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "502afc4ff16ab812fd280230edf1bec3dd12a48bbd42dde75203f1efa4feaae5"
+}

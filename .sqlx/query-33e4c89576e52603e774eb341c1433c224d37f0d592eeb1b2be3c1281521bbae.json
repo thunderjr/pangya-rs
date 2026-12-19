@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO currency_ledger (account_id, match_id, idempotency_key, currency, delta, reason, balance_after) VALUES ($1, $2, $3, 'pang', $4, $5, $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33e4c89576e52603e774eb341c1433c224d37f0d592eeb1b2be3c1281521bbae"
+}
