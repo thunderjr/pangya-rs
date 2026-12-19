@@ -51,12 +51,45 @@ pub const CLIENT_PAK_MASCOT_POWER_DRIVE_OFFSET: usize = 0x107;
 /// PAK `Card.iff` width: `IFF::Card` after the 168-byte base, with `flag1`/`flag2`
 /// (`data_iff.h:680-705`).
 pub const CLIENT_PAK_CARD_RECORD_BYTES: usize = 360;
-/// U.S. base `Card.iff` width.
-const CLIENT_US_CARD_RECORD_BYTES: usize = super::CLIENT_CARD_RECORD_BYTES;
 /// Card `c[5]` (`u16`) sits ten bytes before the effect in both generations.
 const CARD_STATS_BEFORE_EFFECT: usize = 2 * CHARACTER_STAT_COUNT;
-/// PAK `Card.iff`: effect type and amount. Pippin (N) reads `2, 1`, Lolo (SC) `5, 8`.
-pub const CLIENT_PAK_CARD_EFFECT_OFFSET: usize = 0xdc;
+/// PAK `Card.iff`: effect type and amount, 16 bytes after the U.S. table's. Pippin (N) reads
+/// `2, 1`, Lolo (SC) `5, 8`.
+pub const CLIENT_PAK_CARD_EFFECT_OFFSET: usize = CLIENT_CARD_EFFECT_OFFSET + 16;
+
+/// `Ability.iff` width: `typeid`, `EfeitoOrNo[3]`, `type[3]`, `rate[3]` (`f32`), two
+/// `SYSTEMTIME`s and two flags (SuperSS-Dev `IFF::Ability`, `data_iff.h:938-1000`). Unlike every
+/// item table its rows begin with the item's type id, not the `active, typeid` header.
+pub const CLIENT_ABILITY_RECORD_BYTES: usize = 80;
+/// `Ability.iff`: effect types (`u32`), then their rates (`f32`).
+const ABILITY_TYPES_OFFSET: usize = 16;
+const ABILITY_RATES_OFFSET: usize = 28;
+/// `eEFFECT_TYPE::SWITCH_TWO_EFFECT`: an item with two effects the player switches between
+/// shot by shot; a zero rate makes one of them the item's drive bonus (`data_iff.h:951`,
+/// `player_info.cpp:1067-1076`).
+pub const ABILITY_SWITCH_TWO_EFFECT: u32 = 11;
+
+/// The effects an item adds when worn, from `Ability.iff`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemAbility {
+    /// Effect types (`eEFFECT_TYPE`); zero is none.
+    pub types: [u32; 3],
+    /// Each effect's rate or parameter.
+    pub rates: [f32; 3],
+}
+
+impl ItemAbility {
+    /// Whether the item's drive bonus is one side of a switch the player flips per shot, so it
+    /// applies only to shots taken with the switch on yards (SuperSS `getExtraPower`'s
+    /// `_pwr_condition_actived`, set from the shot's `SWITCH_TWO_EFFECT` flag).
+    #[must_use]
+    pub fn drive_is_switched(&self) -> bool {
+        self.types
+            .iter()
+            .zip(self.rates)
+            .any(|(kind, rate)| *kind == ABILITY_SWITCH_TWO_EFFECT && rate == 0.0)
+    }
+}
 
 /// A ring's stats, stat slots and drive bonus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,6 +201,20 @@ impl Catalog {
         )?)
     }
 
+    /// Whether `Ability.iff` is loaded, so that an item without a row truly has no ability.
+    #[must_use]
+    pub fn has_abilities(&self) -> bool {
+        self.0.records.contains_key(&CatalogKind::Ability)
+    }
+
+    /// The ability row of an item, if it has one (SuperSS `iff::findAbility`).
+    #[must_use]
+    pub fn item_ability(&self, type_id: ItemTypeId) -> Option<ItemAbility> {
+        self.positional_rows(CatalogKind::Ability, CLIENT_ABILITY_RECORD_BYTES)
+            .find(|row| row.get(0..4) == Some(type_id.get().to_le_bytes().as_slice()))
+            .and_then(item_ability)
+    }
+
     /// A caddie's stats (SuperSS `Caddie::c[5]`).
     #[must_use]
     pub fn caddie_stats(&self, type_id: ItemTypeId) -> Option<StatArray> {
@@ -203,6 +250,17 @@ fn aux_part_stats(record: &CatalogRecord) -> Option<AuxPartStats> {
     })
 }
 
+fn item_ability(row: &[u8]) -> Option<ItemAbility> {
+    let word = |at: usize| -> Option<[u8; 4]> { row.get(at..at + 4)?.try_into().ok() };
+    let mut types = [0; 3];
+    let mut rates = [0.0; 3];
+    for index in 0..3 {
+        types[index] = u32::from_le_bytes(word(ABILITY_TYPES_OFFSET + 4 * index)?);
+        rates[index] = f32::from_le_bytes(word(ABILITY_RATES_OFFSET + 4 * index)?);
+    }
+    Some(ItemAbility { types, rates })
+}
+
 fn mascot_stats(record: &CatalogRecord) -> Option<MascotStats> {
     Some(MascotStats {
         stats: bytes5(record, CLIENT_PAK_MASCOT_STATS_OFFSET)?,
@@ -213,11 +271,7 @@ fn mascot_stats(record: &CatalogRecord) -> Option<MascotStats> {
 }
 
 fn card_stats(record: &CatalogRecord) -> Option<CardStats> {
-    let effect = match record_width(record) {
-        CLIENT_US_CARD_RECORD_BYTES => CLIENT_CARD_EFFECT_OFFSET,
-        CLIENT_PAK_CARD_RECORD_BYTES => CLIENT_PAK_CARD_EFFECT_OFFSET,
-        _ => return None,
-    };
+    let effect = super::card_layout(record_width(record))?.effect;
     Some(CardStats {
         slots: words(record, effect - CARD_STATS_BEFORE_EFFECT)?,
         effect: u16_at(record, effect)?,
@@ -296,7 +350,10 @@ mod tests {
     #[test]
     fn a_card_reads_in_both_table_generations() {
         for (width, effect) in [
-            (CLIENT_US_CARD_RECORD_BYTES, CLIENT_CARD_EFFECT_OFFSET),
+            (
+                super::super::CLIENT_CARD_RECORD_BYTES,
+                CLIENT_CARD_EFFECT_OFFSET,
+            ),
             (CLIENT_PAK_CARD_RECORD_BYTES, CLIENT_PAK_CARD_EFFECT_OFFSET),
         ] {
             let row = record(
@@ -316,6 +373,23 @@ mod tests {
                 "{width}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_zero_rate_switch_makes_a_drive_bonus_conditional() {
+        let mut row = [0_u8; CLIENT_ABILITY_RECORD_BYTES];
+        row[0..4].copy_from_slice(&0x7021_0000_u32.to_le_bytes());
+        row[ABILITY_TYPES_OFFSET..ABILITY_TYPES_OFFSET + 4]
+            .copy_from_slice(&ABILITY_SWITCH_TWO_EFFECT.to_le_bytes());
+        let switched = item_ability(&row).expect("row");
+        assert_eq!(switched.types, [11, 0, 0]);
+        assert!(switched.drive_is_switched());
+        row[ABILITY_RATES_OFFSET..ABILITY_RATES_OFFSET + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+        assert!(!item_ability(&row).expect("row").drive_is_switched());
+        // A power-gauge ability beside a drive bonus (the Hybrid Ring) does not switch it.
+        let mut gauge = [0_u8; CLIENT_ABILITY_RECORD_BYTES];
+        gauge[ABILITY_TYPES_OFFSET..ABILITY_TYPES_OFFSET + 4].copy_from_slice(&7_u32.to_le_bytes());
+        assert!(!item_ability(&gauge).expect("row").drive_is_switched());
     }
 
     #[test]
