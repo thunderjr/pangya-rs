@@ -45,6 +45,7 @@ mod audit;
 mod auth;
 mod catalog;
 mod inventory;
+mod live;
 mod preview;
 mod publish;
 mod server_status;
@@ -97,6 +98,8 @@ pub struct AdminState {
     metrics: Option<Arc<pangya_observability::M2Metrics>>,
     config: AdminApiConfig,
     logins: Arc<FixedWindowLimiter<SourceAddressPrefix>>,
+    /// Each player's current hole, published by the game service. Absent when `[game]` is off.
+    live_board: Option<pangya_domain::LiveBoard>,
 }
 
 impl AdminState {
@@ -125,7 +128,15 @@ impl AdminState {
             metrics,
             config,
             logins,
+            live_board: None,
         }
+    }
+
+    /// Reads players' current holes from the game service's live board.
+    #[must_use]
+    pub fn with_live_board(mut self, board: pangya_domain::LiveBoard) -> Self {
+        self.live_board = Some(board);
+        self
     }
 }
 
@@ -152,6 +163,7 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/accounts/{id}/ledger", get(accounts::ledger))
         .route("/accounts/{id}/matches", get(accounts::matches))
+        .route("/accounts/{id}/live", get(live::live))
         .route("/accounts/{id}/balance", post(accounts::balance))
         .route("/accounts/{id}/password", post(accounts::password))
         .route("/catalog", get(catalog::list))

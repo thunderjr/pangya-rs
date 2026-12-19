@@ -8598,3 +8598,58 @@ async fn system_mail_is_sent_once_and_a_pang_pouch_claims_as_pang(pool: PgPool) 
     .await;
     assert!(forged.is_err());
 }
+
+/// Issues #5/#90: a course's treasure point regrows 50 every 30 minutes up to 1,000 when read,
+/// and a game spends one from the regrown value while keeping the partial period.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn course_treasure_points_regrow_when_read_and_spend_one_per_game(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    sqlx::query(
+        "UPDATE course_treasure_points SET points = 900, \
+         updated_at = now() - interval '65 minutes' WHERE course = 3",
+    )
+    .execute(&pool)
+    .await
+    .expect("age course 3");
+    sqlx::query("UPDATE course_treasure_points SET points = 0 WHERE course = 4")
+        .execute(&pool)
+        .await
+        .expect("empty course 4");
+    let courses = repository.course_treasure_points().await.expect("courses");
+    assert_eq!(courses.len(), 21);
+    assert_eq!(
+        courses[3],
+        (3, 1_000),
+        "two periods regrew 100, capped at 1,000"
+    );
+    assert_eq!(courses[4], (4, 0));
+    repository
+        .spend_course_treasure_point(3)
+        .await
+        .expect("spend");
+    repository
+        .spend_course_treasure_point(4)
+        .await
+        .expect("spend at zero");
+    assert_eq!(repository.course_treasure_point(3).await.expect("3"), 999);
+    assert_eq!(
+        repository.course_treasure_point(4).await.expect("4"),
+        0,
+        "never below zero"
+    );
+    let anchor_minutes: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - updated_at)::float8 / 60 \
+         FROM course_treasure_points WHERE course = 3",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("anchor");
+    assert!(
+        (4.0..6.5).contains(&anchor_minutes),
+        "the anchor moved by the two whole periods: {anchor_minutes}"
+    );
+    assert_eq!(
+        repository.course_treasure_point(99).await.expect("absent"),
+        1_000
+    );
+}

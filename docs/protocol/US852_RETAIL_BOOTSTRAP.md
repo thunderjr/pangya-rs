@@ -64,6 +64,10 @@ The client expects this order. Each `write` is a separate packet.
 11. card inventory
 12. `0x004d` server channel list
 
+The `0x0131` Treasure Hunter course points follow the channel list, before the achievement
+lists (SuperSS `GAME/login_task.cpp:146`): one `{u8 course, u32 points}` entry for each of the 21
+U.S. courses. See [`US852_TREASURE_HUNTER.md`](US852_TREASURE_HUNTER.md).
+
 The Card Holic frames are sent after the channel list and the achievement lists, where both card-aware references put
 them: `0x0138` card inventory, the empty `0x0136` marker, then `0x0137` equipped cards (SuperSS
 `GAME/login_task.cpp:164-171`, K4T `Functions/LoginCoreSystem.cs:183-189`). Cards are listed

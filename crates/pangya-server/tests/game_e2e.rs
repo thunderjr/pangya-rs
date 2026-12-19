@@ -73,7 +73,7 @@ const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short
 /// product deadlines, so a missing expected packet fails deterministically instead of hanging.
 /// Frames the retail bootstrap emits before the client is in the lobby.
-const RETAIL_BOOTSTRAP_FRAMES: usize = 16;
+const RETAIL_BOOTSTRAP_FRAMES: usize = 17;
 
 const E2E_RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -6546,18 +6546,30 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(
         opcodes,
         vec![
-            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x021d, 0x021e,
-            0x0138, 0x0136, 0x0137, 0x0095, 0x0096
+            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x0131, 0x021d,
+            0x021e, 0x0138, 0x0136, 0x0137, 0x0095, 0x0096
         ]
+    );
+    // Every U.S. course's Treasure Hunter point, all full (issues #5/#90; PacketDoc
+    // `server/0131.ksy`).
+    let courses = &seen[9].1;
+    assert_eq!(courses[..2], [1, 21]);
+    assert_eq!(courses.len(), 2 + 21 * 5);
+    assert!(
+        courses[2..]
+            .chunks(5)
+            .enumerate()
+            .all(|(index, entry)| usize::from(entry[0]) == index
+                && entry[1..] == 1_000_u32.to_le_bytes())
     );
     // This catalog ships no Achievement.iff and the player has no quests yet: each list is one
     // packet with nothing pending (PacketDoc `server/021d.ksy`, `021e.ksy`).
-    assert_eq!(seen[9].1, vec![0; 12]);
     assert_eq!(seen[10].1, vec![0; 12]);
+    assert_eq!(seen[11].1, vec![0; 12]);
     // Card Holic (issue #5): no cards owned, so an empty inventory and an empty equipped list.
-    assert_eq!(seen[11].1, vec![0, 0, 0, 0, 0, 0]);
-    assert!(seen[12].1.is_empty());
-    assert_eq!(seen[13].1, vec![0, 0]);
+    assert_eq!(seen[12].1, vec![0, 0, 0, 0, 0, 0]);
+    assert!(seen[13].1.is_empty());
+    assert_eq!(seen[14].1, vec![0, 0]);
 
     // The three control frames are progress ticks 0..2.
     for (index, expected) in [0_u8, 1, 2].into_iter().enumerate() {
@@ -8543,11 +8555,13 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
         .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
         .expect("one-hole course");
     let account = create_account(&pool, "RetailGolfer", 1, 0x1000_0000).await;
-    // A running Pang % special card (effect 2, 50%) pays half the reward again (issues #5/#90).
+    // A running Pang % special card (effect 2, 50%) pays half the reward again, and a Treasure
+    // Hunt card (effect 18, +5) adds to every hole's treasure points (issues #5/#90).
     sqlx::query(
         "INSERT INTO special_card_effects \
          (account_id, effect, card_type_id, amount, started_at, expires_at) \
-         VALUES ($1, 2, 2088763395, 50, now(), now() + interval '1 hour')",
+         VALUES ($1, 2, 2088763395, 50, now(), now() + interval '1 hour'), \
+                ($1, 18, 2088763425, 5, now(), now() + interval '1 hour')",
     )
     .bind(account.account.id.get())
     .execute(&pool)
@@ -8770,8 +8784,15 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     send_packet(&mut stream, key, 20, 0x0019, &relief).await;
     assert_eq!(receive_packet(&mut stream, key).await, (0x0060, relief));
 
-    // Finishing marks that already-counted stroke as holed and settles durably.
+    // Finishing marks that already-counted stroke as holed and settles durably. The Treasure
+    // Hunter meter comes first: a hole in one earns 100 points, and the running Treasure Hunt
+    // card (special effect 18) adds 5 (issues #5/#90).
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0132, 105_u32.to_le_bytes().to_vec()),
+        "treasure meter"
+    );
     assert_eq!(
         receive_packet(&mut stream, key).await.0,
         0x0065,
@@ -9041,8 +9062,9 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
 
     // Finishing hole one answers 0x0065 alone: the next hole is introduced only once the
     // client reports it loaded (pangbox `game/room/room.go:767-777`, `:558-565`; SuperSS
-    // `GAME/tourney_base.cpp:242-276`).
+    // `GAME/tourney_base.cpp:242-276`). The Treasure Hunter meter precedes it.
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0132);
     assert_eq!(
         receive_packet(&mut stream, key).await.0,
         0x0065,
@@ -9127,6 +9149,11 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
         assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
         send_packet(&mut stream, key, salt, 0x0031, &[]).await;
         salt += 1;
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            0x0132,
+            "hole {hole} treasure meter"
+        );
         assert_eq!(
             receive_packet(&mut stream, key).await.0,
             0x0065,
@@ -9360,6 +9387,7 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0132);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0065);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0066, "settled");
     let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
@@ -9533,6 +9561,9 @@ struct RetailPair {
     guest_key: u8,
     guest_id: u32,
     guest_account: AccountId,
+    host_account: AccountId,
+    /// The service's live board, as the admin API would read it.
+    live: pangya_domain::LiveBoard,
 }
 
 async fn retail_two_player_match(pool: &PgPool, prefix: &str, loaded: bool) -> RetailPair {
@@ -9555,6 +9586,7 @@ async fn retail_two_player_match_with(
     let guest_name = format!("{prefix}Guest");
     let owner = create_account(pool, &host_name, 1, 0x1000_0000).await;
     let visitor = create_account(pool, &guest_name, 1, 0x1000_0000).await;
+    let live = pangya_domain::LiveBoard::default();
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -9587,7 +9619,8 @@ async fn retail_two_player_match_with(
             },
             Arc::new(M2Metrics::default()),
         )
-        .expect("retail pair service"),
+        .expect("retail pair service")
+        .with_live_board(live.clone()),
     );
     let (address, shutdown, task) = start_service(service).await;
     let (mut host, host_key, host_id) =
@@ -9664,7 +9697,74 @@ async fn retail_two_player_match_with(
         guest_key,
         guest_id,
         guest_account: visitor.account.id,
+        host_account: owner.account.id,
+        live,
     }
+}
+
+/// The live board a read-only admin view reads follows each player's hole: the hole's wind and
+/// course once it opens, the client's hole information (`0x001A`), the player's own ball from its
+/// shot sync (`0x001B`), and nothing once the player is out of the match.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
+    let mut pair = retail_two_player_match(&pool, "LiveBoard", true).await;
+    let opened = pair.live.get(pair.host_account).expect("host on the board");
+    // The room was opened on course ordinal 0, the first hole of its card.
+    assert_eq!((opened.course, opened.hole_index), (Some(0), Some(0)));
+    assert!(opened.wind.is_some() && opened.weather.is_some());
+    // Hole information: number, par, tee, pin.
+    let mut info = vec![3_u8];
+    info.extend_from_slice(&0_u32.to_le_bytes());
+    info.extend_from_slice(&0_u32.to_le_bytes());
+    info.push(4);
+    for value in [10.0_f32, 20.0, 40.0, 60.0] {
+        info.extend_from_slice(&value.to_le_bytes());
+    }
+    send_packet(&mut pair.host, pair.host_key, 6, 0x001a, &info).await;
+    // The host's own shot sync, then one naming another player, which is not the host's ball.
+    let sync = |connection_id: u32, x: f32| {
+        let mut body = connection_id.to_le_bytes().to_vec();
+        for value in [x, 2.5_f32, 50.0] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&[2, 0, 0]);
+        body.extend_from_slice(&[0; 12]);
+        body
+    };
+    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &[0; 8]).await;
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        8,
+        0x001b,
+        &sync(pair.host_id, 30.0),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let hole = loop {
+        let hole = pair.live.get(pair.host_account).expect("host on the board");
+        if hole.stroke == 1 || tokio::time::Instant::now() >= deadline {
+            break hole;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!((hole.hole, hole.par), (Some(3), Some(4)));
+    assert_eq!(hole.pin.map(|pin| (pin.x, pin.z)), Some((40.0, 60.0)));
+    assert_eq!(
+        hole.ball.map(|ball| (ball.x, ball.y, ball.z)),
+        Some((30.0, Some(2.5), 50.0))
+    );
+    assert_eq!((hole.lie, hole.stroke), (Some(2), 1));
+    // Leaving the room ends the host's entry.
+    drop(pair.host);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while pair.live.get(pair.host_account).is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pair.live.get(pair.host_account).is_none());
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    let _ = pair.task.await;
 }
 
 /// Issue #24: whichever way a player leaves a two-player match (room leave or dropped
@@ -9734,7 +9834,12 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
                 drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(2500)).await,
             );
         }
-        let opcodes: Vec<u16> = host.iter().map(|(opcode, _)| *opcode).collect();
+        // The treasure draw (`0x0133`) sits between the hole marker and the standings.
+        let opcodes: Vec<u16> = host
+            .iter()
+            .map(|(opcode, _)| *opcode)
+            .filter(|opcode| *opcode != 0x0133)
+            .collect();
         assert_eq!(
             &opcodes[opcodes.len() - 2..],
             &[0x0065, 0x0066],
@@ -10787,7 +10892,14 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         (&mut host, host_key, "host"),
         (&mut visitor, visitor_key, "visitor"),
     ] {
-        let received = drain_frames(stream, key, Duration::from_millis(1200)).await;
+        // The start sequence closes with this player's census update (`0x0048` kind 3); wait
+        // for it rather than a fixed window, as the shared pair setup does (#140).
+        let received = drain_frames_until_seen(stream, key, Duration::from_secs(15), |frames| {
+            frames
+                .iter()
+                .any(|(opcode, body)| *opcode == 0x0048 && body.first() == Some(&3))
+        })
+        .await;
         let frames: Vec<u16> = received.iter().map(|(opcode, _)| *opcode).collect();
         for expected in [
             0x0230_u16, 0x0231, 0x0077, 0x0076, 0x0045, 0x0052, 0x016a, 0x0048,
@@ -11139,9 +11251,10 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         // The first final-hole finisher also receives the ordinary nonterminal 0x0065 before the
         // opponent finishes. Identify the terminal marker by its required adjacent 0x0066 rather
         // than counting every 0x0065 in the final-hole trace.
+        // The treasure draw (`0x0133`) sits between the terminal marker and the standings.
         let terminal_pairs = history
-            .windows(2)
-            .filter(|pair| pair[0].0 == 0x0065 && pair[1].0 == 0x0066)
+            .windows(3)
+            .filter(|run| run[0].0 == 0x0065 && run[1].0 == 0x0133 && run[2].0 == 0x0066)
             .count();
         let match_finish_count = history
             .iter()
@@ -11149,13 +11262,62 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             .count();
         assert_eq!(
             terminal_pairs, 1,
-            "{who} receives exactly one terminal 0065/0066 pair: {history:04x?}"
+            "{who} receives exactly one terminal 0065/0133/0066 run: {history:04x?}"
         );
         assert_eq!(
             match_finish_count, 1,
             "{who} receives exactly one terminal 0066 for the final hole: {history:04x?}"
         );
+        // The room's one Treasure Hunter meter is shown to both once the last hole is done,
+        // before the results (issues #5/#90; SuperSS `GAME/versus_base.cpp:4716-4746`).
+        let treasure = history
+            .iter()
+            .position(|(opcode, _)| *opcode == 0x0132)
+            .unwrap_or_else(|| panic!("{who} sees the treasure meter: {history:04x?}"));
+        let finish = history
+            .iter()
+            .position(|(opcode, _)| *opcode == 0x0066)
+            .expect("results");
+        assert!(treasure < finish, "{who}: the meter precedes the results");
+        let points = u32::from_le_bytes(history[treasure].1[..4].try_into().expect("points"));
+        assert!(points > 0, "{who}: both finished holes earn points");
     }
+    // One draw from the shared meter: both see the same items, dealt in turn, and each
+    // player's share is filed once (`treasure_grants`).
+    let draw_of = |history: &[(u16, Vec<u8>)]| {
+        history
+            .iter()
+            .find(|(opcode, _)| *opcode == 0x0133)
+            .map(|(_, body)| body.clone())
+            .expect("treasure draw")
+    };
+    let host_draw = draw_of(&host_final_history);
+    assert_eq!(
+        host_draw,
+        draw_of(&visitor_final_history),
+        "one shared draw"
+    );
+    let boxes = i64::from(host_draw[0]);
+    assert!(boxes >= 1, "a finished card opens at least one box");
+    let (granted, settled): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM treasure_grants), \
+                (SELECT count(*) FROM treasure_grant_settlements)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("treasure grants");
+    assert_eq!(
+        (granted, settled),
+        (boxes, 2),
+        "every box filed once, to one of the two"
+    );
+    // The match cost its course exactly one treasure point (SuperSS `GAME/versus.cpp:43-57`).
+    let spent: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM course_treasure_points WHERE points = 999")
+            .fetch_one(&pool)
+            .await
+            .expect("course points");
+    assert_eq!(spent, 1, "one course lost one point");
 
     // Both accounts are participants of the same match, and both were paid exactly once.
     let (matches, players): (i64, i64) = sqlx::query_as(
@@ -16989,9 +17151,9 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
     let opcodes: Vec<u16> = finished.iter().map(|(opcode, _)| *opcode).collect();
     assert_eq!(
-        opcodes[..2],
-        [0x0065, 0x0066],
-        "hole finished, card settled"
+        opcodes[..3],
+        [0x0132, 0x0065, 0x0066],
+        "treasure meter, hole finished, card settled"
     );
     // Then the podium, the event's reward and the clear, in SuperSS's order.
     let tail: Vec<u16> = opcodes
