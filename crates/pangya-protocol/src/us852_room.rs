@@ -42,6 +42,8 @@ fn check_encode_profile(profile: &CompatibilityProfile) -> Result<(), PacketEnco
 pub enum RetailRoomType {
     /// Standard versus play.
     Versus = 0x00,
+    /// Two-team match play, Red against Blue (SuperSS-Dev `RoomInfo::TIPO::MATCH`).
+    Match = 0x01,
     /// Chat-only lounge room.
     Chat = 0x02,
     /// Tournament play.
@@ -58,6 +60,7 @@ impl RetailRoomType {
     pub const fn from_wire(value: u8) -> Option<Self> {
         match value {
             0x00 => Some(Self::Versus),
+            0x01 => Some(Self::Match),
             0x02 => Some(Self::Chat),
             0x04 => Some(Self::Tournament),
             0x0a => Some(Self::Battle),
@@ -391,6 +394,54 @@ impl DecodePacket for RetailRoomInvite {
             nickname: reader.pstring(ROOM_NAME_BYTES)?.to_vec(),
             account_id: reader.u32_le()?,
         })
+    }
+}
+
+/// Longest team chat message accepted or sent, in bytes.
+pub const TEAM_CHAT_BYTES: usize = 256;
+
+/// Team chat, client opcode `0x0054`: the message alone (SuperSS-Dev
+/// `Game Server/PACKET/packet_func_sv.cpp:1389-1397`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailTeamChat {
+    /// Message bytes as the client wrote them.
+    pub message: Vec<u8>,
+}
+
+impl DecodePacket for RetailTeamChat {
+    const OPCODE: u16 = 0x0054;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let message = reader.pstring(TEAM_CHAT_BYTES)?.to_vec();
+        Ok(Self { message })
+    }
+}
+
+/// Team chat delivered to the sender's team, server opcode `0x00b0`: nickname, then message
+/// (SuperSS-Dev `room::requestChatTeam`, `Game Server/GAME/room.cpp:1631-1640`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailTeamChatMessage {
+    /// Sender's nickname.
+    pub nickname: Vec<u8>,
+    /// Message bytes.
+    pub message: Vec<u8>,
+}
+
+impl EncodePacket for RetailTeamChatMessage {
+    const OPCODE: u16 = 0x00b0;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.pstring(&self.nickname, ROOM_NAME_BYTES)?;
+        writer.pstring(&self.message, TEAM_CHAT_BYTES)
     }
 }
 
@@ -3111,6 +3162,38 @@ mod tests {
     }
 
     #[test]
+    fn team_chat_round_trips_through_0054_and_00b0() {
+        let chat = decode_packet_payload::<RetailTeamChat>(
+            &[2, 0, b'g', b'o'],
+            &profile(),
+            ServiceKind::Game,
+        )
+        .expect("team chat");
+        assert_eq!(chat.message, b"go");
+        assert!(
+            decode_packet_payload::<RetailTeamChat>(
+                &[3, 0, b'g', b'o'],
+                &profile(),
+                ServiceKind::Game
+            )
+            .is_err()
+        );
+        let delivered = encode_packet_payload(
+            &RetailTeamChatMessage {
+                nickname: b"Ann".to_vec(),
+                message: b"go".to_vec(),
+            },
+            &profile(),
+        )
+        .expect("team chat message");
+        assert_eq!(
+            delivered.as_slice(),
+            [3, 0, b'A', b'n', b'n', 2, 0, b'g', b'o']
+        );
+        assert_eq!(RetailRoomType::from_wire(1), Some(RetailRoomType::Match));
+    }
+
+    #[test]
     fn room_management_responses_keep_reference_opcodes_and_widths() {
         let announce = encode_packet_payload(
             &RetailTeamChangeAnnounce {
@@ -3345,7 +3428,7 @@ mod tests {
             RetailRoomType::from_wire(0x13),
             Some(RetailRoomType::Practice)
         );
-        assert_eq!(RetailRoomType::from_wire(0x01), None);
+        assert_eq!(RetailRoomType::from_wire(0x03), None);
         assert_eq!(RetailRoomType::from_wire(0xff), None);
     }
 

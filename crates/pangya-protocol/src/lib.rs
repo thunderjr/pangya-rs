@@ -272,8 +272,8 @@ pub use us852_room::{
     RetailRoomKick, RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync,
     RetailRoomSettingChange, RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus,
     RetailRoomType, RetailShopJoin, RetailShopJoined, RetailSlotAssignItem, RetailTeam,
-    RetailTeamChange, RetailTeamChangeAnnounce, RetailUccUploadKeyRefusal, RoomCensusKind,
-    RoomJoinRejection, RoomListKind, RoomPlayerFlags,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat, RetailTeamChatMessage,
+    RetailUccUploadKeyRefusal, RoomCensusKind, RoomJoinRejection, RoomListKind, RoomPlayerFlags,
 };
 pub use us852_sale_shop::{
     RetailSaleShopBuy, RetailSaleShopCancelEdit, RetailSaleShopClose, RetailSaleShopClosed,
