@@ -113,6 +113,7 @@ impl PangTally {
             client_bonus_pang: self.bonus_pang,
             cleared: self.cleared,
             pang_clamped: self.clamped,
+            team_lost: false,
         }
     }
 }
