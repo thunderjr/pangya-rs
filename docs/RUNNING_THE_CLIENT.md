@@ -135,6 +135,8 @@ rejects that extension anywhere it scans, and `local-data/` is pruned from the s
 The client's `Course.iff` record is a presentation row: identifier, display and Korean
 names, map directory, short name, a length-prefixed property XML filename, and one float.
 **It carries no par.** Per-hole par lives in the course's own data inside the PAK series.
+When the catalog includes the PAK series' `Course.iff`, retail rooms score each hole against
+that per-hole par and the declared value below is only the fallback.
 
 So with a real-client catalog you must declare par yourself:
 

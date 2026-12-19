@@ -395,6 +395,10 @@ impl BallPosition {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the retained settlement is a plain value held once per match"
+)]
 #[derive(Clone, Debug, PartialEq)]
 enum ActivePhase {
     Starting,
