@@ -8500,6 +8500,16 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
         .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
         .expect("one-hole course");
     let account = create_account(&pool, "RetailGolfer", 1, 0x1000_0000).await;
+    // A running Pang % special card (effect 2, 50%) pays half the reward again (issues #5/#90).
+    sqlx::query(
+        "INSERT INTO special_card_effects \
+         (account_id, effect, card_type_id, amount, started_at, expires_at) \
+         VALUES ($1, 2, 2088763395, 50, now(), now() + interval '1 hour')",
+    )
+    .bind(account.account.id.get())
+    .execute(&pool)
+    .await
+    .expect("running special card");
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -8749,6 +8759,23 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert_eq!(strokes, 1, "one physical shot counted once");
     assert_eq!(currency_rows, 1, "exactly one immutable Pang ledger row");
     assert_eq!(progression_rows, 1, "exactly one immutable EXP ledger row");
+    let pang_reward: i64 =
+        sqlx::query_scalar("SELECT pang_reward FROM match_players WHERE account_id = $1")
+            .bind(account.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("reward");
+    let bonus: (i64, i64) =
+        sqlx::query_as("SELECT pang_bonus, experience_bonus FROM match_card_bonuses")
+            .fetch_one(&pool)
+            .await
+            .expect("card bonus row");
+    assert_eq!(bonus, (pang_reward / 2, 0), "the card pays half the reward");
+    assert_eq!(
+        u64::from_le_bytes(standings[18..26].try_into().expect("bonus")),
+        u64::try_from(pang_reward / 2).expect("bonus"),
+        "the standing shows the card bonus Pang"
+    );
 
     drop(stream);
     shutdown.cancel();

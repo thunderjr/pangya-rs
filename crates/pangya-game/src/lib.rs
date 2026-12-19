@@ -5610,6 +5610,30 @@ where
         }
     }
 
+    /// [`Self::with_card_bonuses`] for a single-player card: practice, a tournament card and a
+    /// Grand Prix card all settle through `commit_solo_hole`. SuperSS applies the same rates in
+    /// every mode (`GAME/practice.cpp:297`, `GAME/tourney.cpp:535-555`, `GAME/grand_prix.cpp:1466`).
+    async fn with_solo_card_bonus(&self, result: SoloMatchResult) -> SoloMatchResult {
+        let (pang, experience) = self
+            .card_rates(result.account_id())
+            .await
+            .bonus(result.pang_reward(), result.experience_reward());
+        let request = pangya_domain::MatchCardBonus {
+            match_id: result.match_id(),
+            account_id: result.account_id(),
+            pang,
+            experience,
+        };
+        match self.repository.grant_match_card_bonus(request).await {
+            Ok(Some(granted)) => result.with_card_bonus(granted),
+            Ok(None) => result,
+            Err(error) => {
+                tracing::warn!(?error, "match card bonus not paid");
+                result
+            }
+        }
+    }
+
     async fn persist_stroke_abort_by_room(
         &self,
         room_id: RoomId,
@@ -5817,6 +5841,7 @@ where
             return Err(GameRuntimeError::MatchPersistence);
         };
         self.observer.commit(GameCommitObservation::Committed);
+        let committed = self.with_solo_card_bonus(committed).await;
         match self
             .lobby
             .route_solo(connection_id, LobbySoloCommand::ApplyCommit(committed))
@@ -8720,10 +8745,14 @@ where
                                     i8::MAX
                                 },
                             ),
-                            experience: u16::try_from(committed.experience_reward())
-                                .unwrap_or(u16::MAX),
+                            experience: u16::try_from(
+                                committed
+                                    .experience_reward()
+                                    .saturating_add(committed.card_experience_bonus()),
+                            )
+                            .unwrap_or(u16::MAX),
                             pang: committed.pang_reward(),
-                            bonus_pang: 0,
+                            bonus_pang: committed.card_pang_bonus(),
                         }],
                     },
                 )
@@ -8737,7 +8766,9 @@ where
                 .await?;
                 self.send_retail_level_up(
                     framed,
-                    committed.experience_reward(),
+                    committed
+                        .experience_reward()
+                        .saturating_add(committed.card_experience_bonus()),
                     committed.experience_balance(),
                 )
                 .await?;
