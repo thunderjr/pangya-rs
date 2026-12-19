@@ -2952,6 +2952,7 @@ pub struct StrokePlayerCommit {
     strokes: u16,
     place: StrokePlace,
     completion: StrokeCompletion,
+    finished_card: bool,
 }
 
 impl StrokePlayerCommit {
@@ -2979,8 +2980,40 @@ impl StrokePlayerCommit {
                 strokes,
                 place,
                 completion,
+                finished_card: false,
             })
         }
+    }
+
+    /// Marks a player who walked away after finishing the whole card: still a quit, with no
+    /// Pang or experience, but the card's score stands.
+    ///
+    /// SuperSS-Dev counts leaving an unfinished versus as a quit even when the player already
+    /// holed the last hole (`Game Server/GAME/versus.cpp:98-160`), zeroes its Pang
+    /// (`GAME/game.cpp:1310-1313`) and still saves its score (`:1329`).
+    ///
+    /// # Errors
+    /// Returns [`MatchValueError::InvalidStrokeSettlement`] unless the completion is a direct
+    /// forfeit (give-up, disconnect or turn timeout) with at least one stroke.
+    pub const fn with_finished_card(mut self) -> Result<Self, MatchValueError> {
+        if self.strokes == 0
+            || !matches!(
+                self.completion,
+                StrokeCompletion::GiveUp
+                    | StrokeCompletion::Disconnect
+                    | StrokeCompletion::TurnTimeout
+            )
+        {
+            return Err(MatchValueError::InvalidStrokeSettlement);
+        }
+        self.finished_card = true;
+        Ok(self)
+    }
+
+    /// Whether this forfeiter had finished the whole card before leaving.
+    #[must_use]
+    pub const fn finished_card(self) -> bool {
+        self.finished_card
     }
     /// Captured participant authority.
     #[must_use]
@@ -3183,6 +3216,24 @@ pub fn synthetic_stroke_reward_v1(
         reward.pang(),
         reward.experience(),
     ))
+}
+
+/// The `stroke-two-v1` reward for one settled player.
+///
+/// As [`synthetic_stroke_reward_v1`], except that a forfeiter who had finished the whole card
+/// ([`StrokePlayerCommit::finished_card`]) keeps the card's score while still earning nothing.
+///
+/// # Errors
+/// Returns [`MatchValueError::ArithmeticOverflow`] from checked score math.
+pub fn synthetic_stroke_player_reward_v1(
+    config: MatchPlan,
+    player: StrokePlayerCommit,
+) -> Result<StrokeReward, MatchValueError> {
+    if player.finished_card() {
+        let score = synthetic_solo_reward_v1(config, StrokeCount::new(player.strokes())?)?.score();
+        return Ok(StrokeReward::from_persisted(Some(score), 0, 0));
+    }
+    synthetic_stroke_reward_v1(config, player.strokes(), player.completion())
 }
 
 /// Exact persisted result for one participant, including its own post-commit balances.
@@ -7534,6 +7585,44 @@ mod tests {
             ChatText::parse(&"é".repeat(65)),
             Err(RoomValueError::InvalidLength)
         );
+    }
+
+    #[test]
+    fn a_finished_card_quit_keeps_its_score_and_earns_nothing() {
+        let config = MatchPlan::with_holes(CourseId::new(7).expect("course"), 2, 0, 4)
+            .expect("configuration");
+        let participant = StrokeParticipant::new(
+            AccountId::new(1).expect("account"),
+            StrokeRosterOrder::First,
+            MatchResultKey::new(Uuid::from_u128(9)),
+        );
+        let quit = |strokes, completion| {
+            StrokePlayerCommit::new(participant, strokes, StrokePlace::Second, completion)
+                .expect("player")
+        };
+        let finished = quit(7, StrokeCompletion::GiveUp)
+            .with_finished_card()
+            .expect("finished card");
+        assert!(finished.finished_card());
+        assert_eq!(
+            synthetic_stroke_player_reward_v1(config, finished),
+            Ok(StrokeReward::from_persisted(Some(-1), 0, 0))
+        );
+        assert_eq!(
+            synthetic_stroke_player_reward_v1(config, quit(7, StrokeCompletion::GiveUp)),
+            Ok(StrokeReward::from_persisted(None, 0, 0))
+        );
+        for refused in [
+            quit(0, StrokeCompletion::Disconnect),
+            quit(7, StrokeCompletion::GameTimeout),
+            quit(7, StrokeCompletion::Holed),
+            quit(7, StrokeCompletion::WinnerByForfeit),
+        ] {
+            assert_eq!(
+                refused.with_finished_card(),
+                Err(MatchValueError::InvalidStrokeSettlement)
+            );
+        }
     }
 
     #[test]

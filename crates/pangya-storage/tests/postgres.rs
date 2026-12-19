@@ -3270,6 +3270,107 @@ async fn stroke_begin_rejects_player_key_reuse_and_schema_rejects_fifth_particip
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn a_quit_after_finishing_the_card_keeps_its_score_and_earns_nothing(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_account(account("FinishedQuitA", Some("FinishedQuitA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("FinishedQuitB", Some("FinishedQuitB")))
+        .await
+        .expect("second account");
+    let begin = stroke_begin(first.account.id, second.account.id);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let quitter = StrokePlayerCommit::new(
+        begin.participants()[1],
+        2,
+        StrokePlace::Second,
+        StrokeCompletion::Disconnect,
+    )
+    .and_then(StrokePlayerCommit::with_finished_card)
+    .expect("finished-card quit");
+    let commit = CommitStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        begin.config(),
+        [
+            StrokePlayerCommit::new(
+                begin.participants()[0],
+                4,
+                StrokePlace::First,
+                StrokeCompletion::WinnerByForfeit,
+            )
+            .expect("winner"),
+            quitter,
+        ],
+    )
+    .expect("commit");
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("commit");
+    let quit = result.players()[1];
+    // One hole of par 3 in two strokes, without Pang or experience.
+    assert_eq!(
+        (quit.score(), quit.pang_reward(), quit.experience_reward()),
+        (Some(-1), 0, 0)
+    );
+    let flags: (bool, Option<i16>) = sqlx::query_as(
+        "SELECT quit, score FROM match_players WHERE match_id = $1 AND account_id = $2",
+    )
+    .bind(begin.match_id().get())
+    .bind(second.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("quitter row");
+    assert_eq!(flags, (true, Some(-1)));
+    assert_eq!(
+        repository
+            .commit_stroke_match(commit)
+            .await
+            .expect("replay"),
+        result
+    );
+    let unflagged = CommitStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        begin.config(),
+        [
+            commit.players()[0],
+            StrokePlayerCommit::new(
+                begin.participants()[1],
+                2,
+                StrokePlace::Second,
+                StrokeCompletion::Disconnect,
+            )
+            .expect("plain quit"),
+        ],
+    )
+    .expect("unflagged commit");
+    assert_eq!(
+        repository.commit_stroke_match(unflagged).await,
+        Err(MatchRepositoryError::InputDrift)
+    );
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM course_records")
+        .fetch_one(&pool)
+        .await
+        .expect("record count");
+    assert_eq!(records, 0, "a quit never sets a course record");
+    let mutated =
+        sqlx::query("UPDATE match_players SET score = 0 WHERE match_id = $1 AND account_id = $2")
+            .bind(begin.match_id().get())
+            .bind(first.account.id.get())
+            .execute(&pool)
+            .await;
+    assert!(mutated.is_err(), "settled rows stay immutable");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn stroke_winner_and_forfeit_are_truthful_without_course_record(pool: PgPool) {
     let repository = PgRepository::new(pool.clone());
     let first = repository
