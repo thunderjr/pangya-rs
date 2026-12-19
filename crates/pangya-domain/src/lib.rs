@@ -3428,6 +3428,31 @@ pub struct MatchCardBonus {
     pub experience: u64,
 }
 
+/// Pang % and EXP % a player's cards add on top of a match reward.
+///
+/// This is a multiplier step applied after any reward contract: it takes the contract's settled
+/// Pang and EXP and returns only the bonus, so a reward model can change without touching it.
+/// SuperSS starts each rate at 100 and multiplies the reward by `rate / 100`
+/// (`TYPE/game_type.hpp:552-559`, `GAME/game.cpp:1251-1265`); the part above 100 is the bonus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CardRates {
+    /// Pang percentage added.
+    pub pang_percent: u64,
+    /// EXP percentage added.
+    pub experience_percent: u64,
+}
+
+impl CardRates {
+    /// Bonus `(pang, experience)` on top of a settled reward.
+    #[must_use]
+    pub const fn bonus(self, pang: u64, experience: u64) -> (u64, u64) {
+        (
+            pang.saturating_mul(self.pang_percent) / 100,
+            experience.saturating_mul(self.experience_percent) / 100,
+        )
+    }
+}
+
 /// A paid card bonus and the balances after it, or the stored one on replay.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MatchCardBonusGranted {
@@ -7622,6 +7647,21 @@ pub enum RoomError {
 #[must_use]
 pub const fn crate_boundary() -> &'static str {
     "domain"
+}
+
+#[cfg(test)]
+mod card_rate_tests {
+    use super::CardRates;
+
+    #[test]
+    fn card_rates_pay_only_the_part_above_the_reward() {
+        let rates = CardRates {
+            pang_percent: 10,
+            experience_percent: 50,
+        };
+        assert_eq!(rates.bonus(205, 9), (20, 4));
+        assert_eq!(CardRates::default().bonus(205, 9), (0, 0));
+    }
 }
 
 #[cfg(test)]

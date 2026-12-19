@@ -5534,7 +5534,7 @@ where
     /// Pang % and EXP % the account's cards add at settlement: an NPC card in slots 9–12 of
     /// the equipped character (effect 1 Pang, 2 EXP) and a running special card (effect 2 Pang,
     /// 3 EXP), as SuperSS adds them to the player's rates (`GAME/game.cpp:2003-2024`).
-    async fn card_rates(&self, account_id: AccountId) -> (u64, u64) {
+    async fn card_rates(&self, account_id: AccountId) -> pangya_domain::CardRates {
         let (mut pang, mut experience) = (0_u64, 0_u64);
         if let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await
             && let Some(character) = snapshot
@@ -5566,7 +5566,10 @@ where
                 }
             }
         }
-        (pang, experience)
+        pangya_domain::CardRates {
+            pang_percent: pang,
+            experience_percent: experience,
+        }
     }
 
     /// Pays each player's card bonus on top of a settled stroke match, and returns the result
@@ -5578,12 +5581,15 @@ where
         let mut players = Vec::with_capacity(result.players().len());
         for player in result.players() {
             let account_id = player.participant().account_id();
-            let (pang_rate, experience_rate) = self.card_rates(account_id).await;
+            let (pang, experience) = self
+                .card_rates(account_id)
+                .await
+                .bonus(player.pang_reward(), player.experience_reward());
             let request = pangya_domain::MatchCardBonus {
                 match_id: result.match_id(),
                 account_id,
-                pang: player.pang_reward().saturating_mul(pang_rate) / 100,
-                experience: player.experience_reward().saturating_mul(experience_rate) / 100,
+                pang,
+                experience,
             };
             match self.repository.grant_match_card_bonus(request).await {
                 Ok(Some(granted)) => players.push(player.with_card_bonus(granted)),
