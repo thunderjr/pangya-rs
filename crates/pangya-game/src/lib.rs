@@ -9412,12 +9412,22 @@ where
                 if !self.admit_retail_stroke_shot(shots) {
                     return Ok(true);
                 }
-                let Some(seed) = self
+                let Some((seed, entry)) = self
                     .debit_retail_item_use(identity, match_context, request.item_type_id)
                     .await?
                 else {
                     return Ok(true);
                 };
+                // The client's inventory and item bar follow the use at once, as K4T's
+                // `PlayerUseItem` sends its transaction (`Game/GameBase.cs:961-977`).
+                self.send(
+                    framed,
+                    &RetailClubItemsUpdate {
+                        unix_time: unix_seconds(self.clock.now()),
+                        entries: vec![entry],
+                    },
+                )
+                .await?;
                 RetailMatchRelay::ItemUse {
                     item_type_id: request.item_type_id,
                     seed,
@@ -9956,20 +9966,22 @@ where
         Ok(true)
     }
 
-    /// Validates and debits one in-match consumable use, returning the announcement seed.
+    /// Validates and debits one in-match consumable use, returning the announcement seed and the
+    /// item's `0x0216` line.
     ///
     /// SuperSS refuses an item the player does not own, has not equipped, or has already used as
     /// many times as it is equipped (`Game Server/GAME/versus_base.cpp:1914-1962`); pangbox debits
     /// the item before announcing it and announces nothing when the debit fails
     /// (`pangbox--server/game/server/conn.go:329-341`). Both are applied here: the use is
-    /// refused (`Ok(None)`, no relay) unless it is equipped, within the equipped count, owned,
-    /// and durably consumed.
+    /// refused (`Ok(None)`, no relay) unless it is equipped, owned, and durably consumed. A used
+    /// item leaves one of its item-bar slots, as SuperSS clears the slots its game used
+    /// (`GAME/game.cpp:1563-1595`) and K4T clears one on each use (`Game/GameBase.cs:976`).
     async fn debit_retail_item_use(
         &self,
         identity: &RoomIdentity,
         match_context: &mut ConnectionMatchContext,
         item_type_id: u32,
-    ) -> Result<Option<u32>, GameRuntimeError> {
+    ) -> Result<Option<(u32, RetailClubItemEntry)>, GameRuntimeError> {
         let Some(stroke) = match_context.stroke else {
             return Ok(None);
         };
@@ -9985,20 +9997,20 @@ where
         .await
         .map_err(|_| GameRuntimeError::Timeout)?
         .map_err(|_| GameRuntimeError::Snapshot)?;
-        let equipped = equipment
+        // Each use clears a slot, so a slot still holding the item is a use still available.
+        let Some(slot) = equipment
             .consumables
             .iter()
-            .filter(|slot| **slot == item_type_id)
-            .count();
-        let used = match_context.item_uses.used(stroke.match_id, item_type_id);
-        if usize::from(used) >= equipped {
+            .position(|slot| *slot == item_type_id)
+        else {
             tracing::debug!(
                 stage = "not_equipped",
                 item_type_id,
                 "retail item use refused"
             );
             return Ok(None);
-        }
+        };
+        let used = match_context.item_uses.used(stroke.match_id, item_type_id);
         let snapshot = timeout(
             economy.command_timeout,
             self.repository.load_player_snapshot(account_id),
@@ -10032,8 +10044,8 @@ where
             }),
         )
         .await;
-        match consumed {
-            Ok(Ok(EconomyCommit::Committed(_) | EconomyCommit::Replayed(_))) => {}
+        let result = match consumed {
+            Ok(Ok(EconomyCommit::Committed(result) | EconomyCommit::Replayed(result))) => result,
             Ok(Err(error)) => {
                 tracing::debug!(stage = "economy", %error, "retail item use refused");
                 return Ok(None);
@@ -10042,9 +10054,32 @@ where
                 tracing::debug!(stage = "timeout", "retail item use refused");
                 return Ok(None);
             }
-        }
+        };
         match_context.item_uses.record(item_type_id);
-        Ok(Some(OsRng.next_u32()))
+        let mut slots = equipment.consumables;
+        slots[slot] = 0;
+        let cleared = timeout(
+            economy.command_timeout,
+            self.repository.update_retail_equipment(
+                account_id,
+                retail_item_slot_operation_id(operation_id),
+                snapshot.equipment.version,
+                RetailEquipmentChange::Consumables(slots),
+            ),
+        )
+        .await;
+        if !matches!(cleared, Ok(Ok(_))) {
+            tracing::debug!(item_type_id, "used item's slot not cleared");
+        }
+        Ok(Some((
+            OsRng.next_u32(),
+            RetailClubItemEntry::Item {
+                type_id: item_type_id,
+                id: u32::try_from(result.inventory_id.get()).unwrap_or(0),
+                before: item.quantity,
+                after: result.quantity_after,
+            },
+        )))
     }
 
     /// Completes a hole after its ordinary accepted result, regardless of which side of that
@@ -16464,6 +16499,17 @@ fn character_stat_operation_id(
 ///
 /// A use is identified by match, account, type and how many of that type this connection had
 /// already used, so a replayed debit for the same use cannot consume a second item.
+/// The item-bar update that follows one in-match use, keyed by that use.
+fn retail_item_slot_operation_id(use_operation: EconomyOperationId) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-item-use-slot");
+    hasher.update(use_operation.get().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
 fn retail_item_use_operation_id(
     account_id: AccountId,
     match_id: MatchId,
