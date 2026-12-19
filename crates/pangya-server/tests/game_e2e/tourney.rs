@@ -44,6 +44,7 @@ fn tourney_service(pool: &PgPool) -> Arc<GameService<PgRepository>> {
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -87,8 +88,7 @@ async fn start_tourney(players: &mut [Player]) {
     send_packet(&mut host.stream, host.key, 4, 0x000e, &0_u32.to_le_bytes()).await;
     // Every member begins its own card: each one is introduced to the course.
     for player in players.iter_mut() {
-        let opcodes =
-            drain_available(&mut player.stream, player.key, Duration::from_millis(1500)).await;
+        let opcodes = receive_opcodes_with(&mut player.stream, player.key, &[0x0076, 0x0052]).await;
         assert!(
             opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
             "card {} introduced: {opcodes:04x?}",
@@ -97,8 +97,7 @@ async fn start_tourney(players: &mut [Player]) {
     }
     for player in players.iter_mut() {
         send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
-        let intro =
-            drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
+        let intro = receive_opcodes(&mut player.stream, player.key, 6).await;
         assert_eq!(
             intro,
             [0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115],
@@ -107,8 +106,9 @@ async fn start_tourney(players: &mut [Player]) {
     }
 }
 
-/// Plays the one hole in one shot and returns what the shooter was sent.
-async fn play_hole(player: &mut Player) -> Vec<u16> {
+/// Plays the one hole in one shot and returns what the shooter was sent after its finish: at
+/// least `expected` frames, plus any that followed them.
+async fn play_hole(player: &mut Player, expected: usize) -> Vec<u16> {
     let mut shot = vec![0, 0];
     shot.extend_from_slice(&[1; 77]);
     send_packet(&mut player.stream, player.key, 6, 0x0012, &shot).await;
@@ -166,7 +166,7 @@ async fn play_hole(player: &mut Player) -> Vec<u16> {
         0x0063
     );
     send_packet(&mut player.stream, player.key, 10, 0x0031, &[]).await;
-    drain_available(&mut player.stream, player.key, Duration::from_millis(1500)).await
+    receive_opcodes(&mut player.stream, player.key, expected).await
 }
 
 async fn join_players(pool: &PgPool, address: std::net::SocketAddr, names: &[&str]) -> Vec<Player> {
@@ -197,7 +197,7 @@ async fn game_retail_tournament_plays_every_card_at_once_and_ranks_the_field(poo
     start_tourney(&mut players).await;
 
     // The host finishes first: the guest follows its shot and its finish, then waits.
-    let host_frames = play_hole(&mut players[0]).await;
+    let host_frames = play_hole(&mut players[0], 5).await;
     assert_eq!(
         host_frames,
         [0x0132, 0x0065, 0x006d, 0x0040, 0x006c],
@@ -205,7 +205,7 @@ async fn game_retail_tournament_plays_every_card_at_once_and_ranks_the_field(poo
     );
     let host_id = players[0].id;
     let guest = &mut players[1];
-    let seen = drain_frames(&mut guest.stream, guest.key, Duration::from_millis(1200)).await;
+    let seen = receive_frames(&mut guest.stream, guest.key, 5).await;
     let opcodes: Vec<u16> = seen.iter().map(|(opcode, _)| *opcode).collect();
     assert_eq!(opcodes, [0x006e, 0x01f7, 0x006d, 0x0040, 0x006c]);
     assert!(
@@ -219,7 +219,7 @@ async fn game_retail_tournament_plays_every_card_at_once_and_ranks_the_field(poo
     );
 
     // The guest finishes last, which closes the tournament for both.
-    let guest_frames = play_hole(&mut players[1]).await;
+    let guest_frames = play_hole(&mut players[1], 9).await;
     assert_eq!(
         guest_frames[..5],
         [0x0132, 0x0065, 0x006d, 0x0040, 0x006c],
@@ -232,7 +232,7 @@ async fn game_retail_tournament_plays_every_card_at_once_and_ranks_the_field(poo
         "{guest_frames:04x?}"
     );
     let host = &mut players[0];
-    let seen = drain_frames(&mut host.stream, host.key, Duration::from_millis(1200)).await;
+    let seen = receive_frames(&mut host.stream, host.key, 8).await;
     let opcodes: Vec<u16> = seen.iter().map(|(opcode, _)| *opcode).collect();
     assert_eq!(
         opcodes[..8],
@@ -284,7 +284,7 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
     let leaver_id = players[1].id;
     let leaver = &mut players[1];
     send_packet(&mut leaver.stream, leaver.key, 6, 0x000f, &[]).await;
-    let left = drain_available(&mut leaver.stream, leaver.key, Duration::from_millis(1200)).await;
+    let left = receive_opcodes(&mut leaver.stream, leaver.key, 1).await;
     assert_eq!(
         left.first(),
         Some(&0x004c),
@@ -292,7 +292,7 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
     );
 
     let stays = &mut players[0];
-    let told = drain_frames(&mut stays.stream, stays.key, Duration::from_millis(1200)).await;
+    let told = receive_frames_with(&mut stays.stream, stays.key, &[0x0061, 0x006c]).await;
     let quit: Vec<_> = told
         .iter()
         .filter(|(opcode, _)| matches!(opcode, 0x0061 | 0x006c))
@@ -306,7 +306,7 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
         ]
     );
 
-    let frames = play_hole(&mut players[0]).await;
+    let frames = play_hole(&mut players[0], 9).await;
     assert_eq!(
         frames[..9],
         [

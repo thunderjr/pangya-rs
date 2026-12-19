@@ -10,6 +10,8 @@ use pangya_domain::{
     MatchResultKey, MatchSeed, SoloMatchResult, StrokeCount, Weather, WindConditions,
 };
 use pangya_protocol::{ShotAction, ShotResult};
+
+use crate::reward_tally::{PangTally, RetailRewardConfig, ShotPangSample};
 use rand::{RngCore as _, SeedableRng as _};
 use rand_chacha::ChaCha12Rng;
 use thiserror::Error;
@@ -229,12 +231,103 @@ pub fn retail_hole_wind(seed: MatchSeed, hole: u8, range: WindRange) -> HoleWind
     HoleWindDraw { strength, heading }
 }
 
+/// SuperSS-Dev's default server rain rate (`pangya_config.ChuvaRate DEFAULT 100`,
+/// `bk-squema-postgres.sql`).
+pub const SERVER_RAIN_RATE: u32 = 100;
+
+/// What decides a card's rain: the room's rain rate and whether rain carries to the next hole.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RainTerms {
+    /// Rain weight against four clear weights of `1000 − rate` (`GAME/course.cpp:432-439`):
+    /// the server rate plus every player's rain-rate effects (`GAME/game.cpp:650-745`).
+    pub rate: u32,
+    /// A rainy hole is followed by another rainy hole (`GAME/game.cpp:760-830`).
+    pub persist: bool,
+}
+
+impl Default for RainTerms {
+    fn default() -> Self {
+        Self {
+            rate: SERVER_RAIN_RATE,
+            persist: false,
+        }
+    }
+}
+
+/// Special card effect that adds its amount to the room's rain rate (`GAME/game.cpp:709-722`).
+pub const CARD_EFFECT_RAIN_RATE: u16 = 19;
+/// Special card effect that carries a hole's rain to the next (`GAME/game.cpp:817-830`).
+pub const CARD_EFFECT_RAIN_PERSISTS: u16 = 31;
+
+impl RainTerms {
+    /// Adds one player's running special cards: each rain-rate card adds its amount, and any
+    /// persisting card makes rain persist for the whole card.
+    pub fn add_cards(&mut self, cards: impl IntoIterator<Item = (u16, u16)>) {
+        for (effect, amount) in cards {
+            match effect {
+                CARD_EFFECT_RAIN_RATE => self.rate = self.rate.saturating_add(u32::from(amount)),
+                CARD_EFFECT_RAIN_PERSISTS => self.persist = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `ChaCha` stream used for a card's weather; distinct from stream zero and the wind streams.
+const RETAIL_WEATHER_STREAM: u64 = 0x5745_4154_4845_5200;
+
+/// Draws a whole card's weather, one entry per hole; holes past the card are clear.
+///
+/// A port of SuperSS-Dev `Course::init_hole` (`GAME/course.cpp:428-490`). Each hole spins a
+/// lottery of four clear entries weighted `1000 − rate` (one if the rate reaches 1000, all of
+/// it if the rate is zero) against one rain entry weighted `rate`. With rain persisting, a rainy
+/// hole makes the next one rainy too, after which the hole draws normally again. A clear hole
+/// right before a rainy one turns cloudy. Keyed by the match seed, so every player sees the
+/// same sky.
+#[must_use]
+pub fn retail_card_weather(seed: MatchSeed, hole_count: u8, rain: RainTerms) -> [Weather; 18] {
+    let mut rng = ChaCha12Rng::from_seed(*seed.as_bytes());
+    rng.set_stream(RETAIL_WEATHER_STREAM);
+    let clear = if rain.rate == 0 {
+        1000
+    } else if rain.rate < 1000 {
+        1000 - rain.rate
+    } else {
+        1
+    };
+    let total = u64::from(clear) * 4 + u64::from(rain.rate);
+    let mut card = [Weather::Clear; 18];
+    let mut persisting = false;
+    for hole in 0..usize::from(hole_count.min(18)) {
+        let spin = u64::from(rng.next_u32()) % total;
+        let mut weather = if spin < u64::from(clear) * 4 {
+            Weather::Clear
+        } else {
+            Weather::Rain
+        };
+        if persisting || weather == Weather::Rain {
+            if !persisting && weather == Weather::Rain && rain.persist {
+                persisting = true;
+            } else if persisting {
+                weather = Weather::Rain;
+                persisting = false;
+            }
+            if hole > 0 && card[hole - 1] == Weather::Clear {
+                card[hole - 1] = Weather::Cloudy;
+            }
+        }
+        card[hole] = weather;
+    }
+    card
+}
+
 /// Immutable, checked reservation used before calling `MatchRepository::begin_solo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SoloStartPlan {
     begin: BeginSoloMatch,
     loading_timeout: Duration,
     max_strokes: u8,
+    retail: Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)>,
 }
 
 impl SoloStartPlan {
@@ -266,7 +359,29 @@ impl SoloStartPlan {
             begin,
             loading_timeout,
             max_strokes,
+            retail: None,
         })
+    }
+
+    /// The same plan settled under `retail-v1`: the begin request records the formula, and the
+    /// card's shot-sync Pang is bounded by `config`.
+    #[must_use]
+    pub fn with_retail(
+        mut self,
+        context: pangya_domain::RetailRewardContext,
+        config: RetailRewardConfig,
+    ) -> Self {
+        self.begin = self
+            .begin
+            .with_reward_formula(pangya_domain::RewardFormula::RetailV1);
+        self.retail = Some((context, config));
+        self
+    }
+
+    /// The `retail-v1` terms, when the card settles under them.
+    #[must_use]
+    pub const fn retail(&self) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
+        self.retail
     }
 
     /// Immutable repository begin request.
@@ -397,6 +512,8 @@ struct ActiveMatch {
     current_hole: u8,
     last_action: Option<ShotAction>,
     last_result: Option<ShotResult>,
+    /// The card's bounded shot-sync Pang.
+    pang: PangTally,
 }
 
 /// Pure solo match aggregate owned exclusively by one room actor.
@@ -479,6 +596,7 @@ impl SoloMatchState {
             current_hole: 1,
             last_action: None,
             last_result: None,
+            pang: PangTally::default(),
         });
         Ok(begin)
     }
@@ -654,9 +772,26 @@ impl SoloMatchState {
                 begin.config(),
                 strokes,
             );
+            let commit = match active.plan.retail() {
+                Some((context, _)) => {
+                    commit.with_retail(context, active.pang.evidence(active.current_hole))
+                }
+                None => commit,
+            };
             active.phase = ActivePhase::ResultsPendingCommit;
             Ok(Some(commit))
         }
+    }
+
+    /// Takes one shot sync's Pang into the card's bounded tally, returning what the bounds
+    /// removed. A card not settled under `retail-v1` keeps no tally.
+    pub fn report_pang(&mut self, sample: ShotPangSample) -> Result<u32, SoloMatchError> {
+        let active = self.active.as_mut().ok_or(SoloMatchError::InvalidPhase)?;
+        let Some((_, config)) = active.plan.retail() else {
+            return Ok(0);
+        };
+        let hole_count = active.plan.begin().config().hole_count();
+        Ok(active.pang.report(sample, config, hole_count))
     }
 
     /// Builds the whole-card commit request for callers that only invoke this at card end.
@@ -925,6 +1060,110 @@ mod tests {
         );
     }
 
+    fn rainy_holes(card: &[Weather]) -> usize {
+        card.iter()
+            .filter(|weather| **weather == Weather::Rain)
+            .count()
+    }
+
+    #[test]
+    fn card_weather_is_stable_and_clear_past_the_card() {
+        let seed = MatchSeed::new([9; 32]);
+        let card = retail_card_weather(seed, 9, RainTerms::default());
+        assert_eq!(card, retail_card_weather(seed, 9, RainTerms::default()));
+        assert!(card[9..].iter().all(|weather| *weather == Weather::Clear));
+    }
+
+    /// At the default rate a hole rains `100 / (4 × 900 + 100)` ≈ 2.7% of the time.
+    #[test]
+    fn default_rain_rate_matches_the_reference_lottery() {
+        let holes: usize = (0..=u8::MAX)
+            .map(|byte| {
+                rainy_holes(&retail_card_weather(
+                    MatchSeed::new([byte; 32]),
+                    18,
+                    RainTerms::default(),
+                ))
+            })
+            .sum();
+        let share = holes as f64 / (256.0 * 18.0);
+        assert!((0.015..0.045).contains(&share), "rain share {share}");
+    }
+
+    #[test]
+    fn zero_rate_never_rains_and_a_full_rate_rains_far_more() {
+        let none = RainTerms {
+            rate: 0,
+            persist: false,
+        };
+        let heavy = RainTerms {
+            rate: 1000,
+            persist: false,
+        };
+        let mut heavy_holes = 0;
+        for byte in 0..64_u8 {
+            let seed = MatchSeed::new([byte; 32]);
+            assert_eq!(rainy_holes(&retail_card_weather(seed, 18, none)), 0);
+            heavy_holes += rainy_holes(&retail_card_weather(seed, 18, heavy));
+        }
+        // One rain weight of 1000 against four of 1: nearly every hole.
+        assert!(heavy_holes > 64 * 18 * 9 / 10, "{heavy_holes}");
+    }
+
+    #[test]
+    fn the_hole_before_rain_turns_cloudy() {
+        for byte in 0..=u8::MAX {
+            let card = retail_card_weather(MatchSeed::new([byte; 32]), 18, RainTerms::default());
+            for hole in 1..18 {
+                if card[hole] == Weather::Rain {
+                    assert_ne!(card[hole - 1], Weather::Clear, "{card:?}");
+                }
+            }
+            for hole in 0..17 {
+                if card[hole] == Weather::Cloudy {
+                    assert_eq!(card[hole + 1], Weather::Rain, "{card:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persisting_rain_carries_to_the_next_hole() {
+        let persist = RainTerms {
+            rate: 300,
+            persist: true,
+        };
+        let mut carried = 0;
+        for byte in 0..=u8::MAX {
+            let card = retail_card_weather(MatchSeed::new([byte; 32]), 18, persist);
+            let plain = retail_card_weather(
+                MatchSeed::new([byte; 32]),
+                18,
+                RainTerms {
+                    persist: false,
+                    ..persist
+                },
+            );
+            assert!(rainy_holes(&card) >= rainy_holes(&plain));
+            carried += rainy_holes(&card) - rainy_holes(&plain);
+        }
+        assert!(carried > 0);
+    }
+
+    #[test]
+    fn rain_cards_add_their_rate_and_one_persisting_card_is_enough() {
+        let mut rain = RainTerms::default();
+        rain.add_cards([(CARD_EFFECT_RAIN_RATE, 10), (2, 50)]);
+        rain.add_cards([(CARD_EFFECT_RAIN_RATE, 10), (CARD_EFFECT_RAIN_PERSISTS, 0)]);
+        assert_eq!(
+            rain,
+            RainTerms {
+                rate: 120,
+                persist: true
+            }
+        );
+    }
+
     #[test]
     fn retail_hole_wind_is_stable_for_one_hole() {
         let seed = MatchSeed::new([7; 32]);
@@ -1057,6 +1296,55 @@ mod tests {
             }
         }
         assert_eq!(state.finish_hole(), Err(SoloMatchError::InvalidPhase));
+    }
+
+    /// A `retail-v1` card begins under that formula and settles with its bounded shot-sync
+    /// Pang; a legacy card keeps no tally.
+    #[test]
+    fn retail_card_commits_its_bounded_pang_evidence() {
+        let context = pangya_domain::RetailRewardContext {
+            mode: pangya_domain::RetailRewardMode::Practice { hole_repeat: false },
+            course: pangya_domain::RetailCourseReward::plain(0),
+            shuffle: false,
+            rates: pangya_domain::RetailRewardRates::default(),
+            card_field: 1,
+        };
+        let plan = plan(5).with_retail(context, RetailRewardConfig::default());
+        assert_eq!(
+            plan.begin().reward_formula(),
+            pangya_domain::RewardFormula::RetailV1
+        );
+        let mut state = SoloMatchState::new();
+        begin_playing(&mut state, &plan);
+        let sample = |pang, bonus_pang| ShotPangSample {
+            pang,
+            bonus_pang,
+            display_state: pangya_protocol::SHOT_DISPLAY_HOLED,
+        };
+        assert_eq!(state.report_pang(sample(300, 20)), Ok(0));
+        // One hole caps the card at 1 500.
+        assert_eq!(state.report_pang(sample(1400, 200)), Ok(100));
+        assert!(state.accept_action(action(1, 10.0)).is_ok());
+        assert!(state.accept_result(result(1, 0.0, true)).is_ok());
+        let commit = state
+            .finish_hole()
+            .unwrap_or_else(|_| unreachable!())
+            .unwrap_or_else(|| unreachable!());
+        let (terms, evidence) = commit.retail().unwrap_or_else(|| unreachable!());
+        assert_eq!(terms, context);
+        assert_eq!(
+            (
+                evidence.holes_reached,
+                evidence.client_pang,
+                evidence.client_bonus_pang,
+                evidence.pang_clamped,
+            ),
+            (1, 1400, 100, 100)
+        );
+
+        let mut legacy = SoloMatchState::new();
+        begin_playing(&mut legacy, &self::plan(5));
+        assert_eq!(legacy.report_pang(sample(9000, 0)), Ok(0));
     }
 
     #[test]

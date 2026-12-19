@@ -47,6 +47,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("CharacterMastery.iff", "character_mastery"),
     ("PointShop.iff", "point_shop"),
     ("AuxPart.iff", "aux_part"),
+    ("Ability.iff", "ability"),
     ("GrandPrixData.iff", "grand_prix_data"),
     ("GrandPrixConditionEquip.iff", "grand_prix_condition_equip"),
     ("GrandPrixRankReward.iff", "grand_prix_rank_reward"),
@@ -131,6 +132,11 @@ fn the_shipped_client_tables_load() {
     for (filename, kind) in SHIPPED_TABLES {
         let bytes = zip_member(&archive, filename).unwrap_or_else(|| panic!("{filename} missing"));
         let count = u16_at(&bytes, 0);
+        // The U.S. PAK ships `TimeLimitItem.iff` empty; the publish leaves an empty optional
+        // table out of the manifest (`OPTIONAL_SERVER_TABLES` in `author-client-iff.py`).
+        if count == 0 && *filename == "TimeLimitItem.iff" {
+            continue;
+        }
         let binding = u16_at(&bytes, 2);
         let version = u32_at(&bytes, 4);
         let record_size = (bytes.len() - 8) / count;
@@ -182,6 +188,78 @@ fn the_shipped_client_tables_load() {
         .club_set(pangya_domain::ItemTypeId::new(0x1000_0005))
         .expect("SY Afterburner");
     assert_eq!((afterburner.rank_s_stat, afterburner.rank_exp_type), (3, 2));
+    // Equipment stats for loadout totals, anchored on rows whose descriptions state them.
+    let id = pangya_domain::ItemTypeId::new;
+    assert_eq!(
+        catalog.character_base_stats(id(0x0400_0000)),
+        Some([9, 11, 6, 2, 2])
+    );
+    assert_eq!(catalog.part_stats(id(0x0800_6007)), Some([1, 0, 0, 0, 0]));
+    assert_eq!(catalog.caddie_stats(id(0x1c00_0001)), Some([2, 0, 0, 0, 0]));
+    // Power Ring: +1 power; The Eon Ring: a slot in every stat; Crimson Ring: "drive 4y further".
+    let ring = |type_id| catalog.aux_part_stats(id(type_id)).expect("ring");
+    assert_eq!(ring(0x7000_0000).stats, [1, 0, 0, 0, 0]);
+    assert_eq!(ring(0x7001_0082).slots, [1, 1, 1, 1, 1]);
+    assert_eq!(ring(0x7001_0080).power_drive, 4);
+    // Ember: "+1 to all your stats"; Wikky (P): "increases your Drive by 2 yards".
+    let mascot = |type_id| catalog.mascot_stats(id(type_id)).expect("mascot");
+    assert_eq!(
+        mascot(0x4000_001e),
+        pangya_data::MascotStats {
+            stats: [1; 5],
+            power_drive: 0
+        }
+    );
+    assert_eq!(
+        mascot(0x4000_0014),
+        pangya_data::MascotStats {
+            stats: [0; 5],
+            power_drive: 2
+        }
+    );
+    // Pippin (N): +1 yard; Lolo (SC): +8 yards on a power shot; Nuri (SC): two control and one
+    // spin slot.
+    let card = |type_id| catalog.card_stats(id(type_id)).expect("card");
+    assert_eq!((card(0x7c40_0004).effect, card(0x7c40_0004).amount), (2, 1));
+    assert_eq!((card(0x7c40_0013).effect, card(0x7c40_0013).amount), (5, 8));
+    assert_eq!(card(0x7c00_0002).slots, [0, 2, 0, 1, 0]);
+    // Ability.iff: the diamond rings' drive bonus is one side of a switch; the Hybrid Ring's
+    // +2 yards sits beside a power-gauge ability and is not switched.
+    assert!(catalog.has_abilities());
+    let switched = |type_id| {
+        catalog
+            .item_ability(id(type_id))
+            .is_some_and(|ability| ability.drive_is_switched())
+    };
+    assert!(switched(0x7021_0000) && switched(0x7021_0001) && switched(0x7021_0005));
+    assert!(!switched(0x7001_0010));
+    assert_eq!(
+        catalog
+            .item_ability(id(0x7001_0084))
+            .expect("Link EX")
+            .types,
+        [9, 13, 13]
+    );
+    assert_eq!(
+        catalog.item_ability(id(0x7001_0080)),
+        None,
+        "the Crimson Ring has none"
+    );
+    // Issue #162: the shipped 360-byte Card.iff reads through `card()`. Lolo (SC) is a secret
+    // caddie card in book 4; Cocoa's Sweetness runs 120 minutes; packs are never drawable.
+    let lolo = catalog.card(id(0x7c40_0013)).expect("Lolo (SC)");
+    assert_eq!(
+        (lolo.rarity, lolo.volume, lolo.effect, lolo.effect_amount),
+        (pangya_data::CardRarity::Secret, 4, 5, 8)
+    );
+    assert_eq!(
+        catalog
+            .card(id(0x7c80_0003))
+            .expect("Cocoa's Sweetness")
+            .minutes,
+        120
+    );
+    assert!(catalog.drawable_cards().count() > 100);
     // Wingtross Evo-Knight's family: five sets, one per rank from slots adding to 35 to 55.
     let family = catalog.club_set_family(pangya_domain::ItemTypeId::new(0x1000_005d));
     assert_eq!(
@@ -358,20 +436,32 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
-    // Item buffs (#26): the Sweet Yam adds 5 % experience for two hours, the Golden one 50 %.
+    // Item buffs (#26): the Sweet Yam adds 5 % experience for two hours, the Golden one 50 %,
+    // when the archive carries the buff rows (the stock PAK's table is empty).
+    if let Some(sweet) = catalog.time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b3)) {
+        assert_eq!(
+            sweet,
+            pangya_data::TimeLimitItem {
+                kind: 1,
+                percent: 5,
+                minutes: 120
+            }
+        );
+        assert_eq!(
+            catalog
+                .time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b4))
+                .map(|row| row.percent),
+            Some(50)
+        );
+    }
+    // Rentals (#26): a part's seven-day rental price, zero for one that cannot be rented.
     assert_eq!(
-        catalog.time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b3)),
-        Some(pangya_data::TimeLimitItem {
-            kind: 1,
-            percent: 5,
-            minutes: 120
-        })
+        catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_0802)),
+        Some(15_400)
     );
     assert_eq!(
-        catalog
-            .time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b4))
-            .map(|row| row.percent),
-        Some(50)
+        catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_081a)),
+        None
     );
     assert_eq!(catalog.level_up_prizes(70)[0].quantity, 1_000_000);
     let golfers = catalog.grand_prix_golfers();

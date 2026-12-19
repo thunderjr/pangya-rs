@@ -575,6 +575,7 @@ mod tests {
                 quantity: 2,
                 class: crate::RetailInventoryClass::Consumable,
                 club: None,
+                rental: None,
             },
         }));
         assert_eq!(transfer.len(), 4 + 1 + 8 + 172 + 1 + 196);

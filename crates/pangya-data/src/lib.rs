@@ -28,6 +28,14 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use unicode_normalization::is_nfc;
 
+mod equipment_stats;
+pub use equipment_stats::{
+    ABILITY_SWITCH_TWO_EFFECT, AuxPartStats, CLIENT_ABILITY_RECORD_BYTES,
+    CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_EFFECT_OFFSET, CLIENT_PAK_CARD_RECORD_BYTES,
+    CLIENT_PAK_CHARACTER_RECORD_BYTES, CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, ItemAbility,
+    MascotStats, StatArray,
+};
+
 /// Original M3-M6 manifest schema version (kept byte/fingerprint compatible).
 pub const MANIFEST_VERSION: u32 = 1;
 /// Exact typed synthetic M7 manifest schema version.
@@ -761,6 +769,11 @@ pub enum CatalogKind {
     /// The items mailed for reaching each level (`LevelUpPrizeItem.iff`, issue #125). Keyed by
     /// level, not by type id, so kept by position.
     LevelUpPrize,
+    /// Ring and part ability rows (`Ability.iff`): which effects an item adds when worn, such as
+    /// a ring whose drive bonus only applies while its switch effect is set to yards. Its rows
+    /// start with the item's type id rather than the shared record header, so it is kept by
+    /// position. Optional; without it a ring's drive bonus cannot be resolved.
+    Ability,
     /// The buffs usable items start (`TimeLimitItem.iff`, issue #26). Not an item family; kept
     /// by position and searched by type id.
     TimeLimitItem,
@@ -973,6 +986,45 @@ pub const CLIENT_CARD_EFFECT_OFFSET: usize = 204;
 /// Minutes a timed special card lasts (`u16`) in a U.S. `Card.iff` record: SuperSS
 /// `Card::tempo`, just before the volume.
 pub const CLIENT_CARD_MINUTES_OFFSET: usize = 328;
+/// Rarity byte in a PAK `Card.iff` record (issue #162): the same field order after the PAK's
+/// 168-byte base, 16 bytes later than the U.S. table. Lolo (SC) (`0x7c400013`) reads 3.
+pub const CLIENT_PAK_CARD_RARITY_OFFSET: usize = CLIENT_CARD_RARITY_OFFSET + 16;
+/// Book volume (`u16`) in a PAK `Card.iff` record. Lolo (SC) reads 4.
+pub const CLIENT_PAK_CARD_VOLUME_OFFSET: usize = CLIENT_CARD_VOLUME_OFFSET + 16;
+/// Minutes a timed special card lasts (`u16`) in a PAK `Card.iff` record. Cocoa's Sweetness
+/// (`0x7c800003`) reads 120.
+pub const CLIENT_PAK_CARD_MINUTES_OFFSET: usize = CLIENT_CARD_MINUTES_OFFSET + 16;
+
+/// Where one `Card.iff` generation keeps the fields the server reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CardLayout {
+    rarity: usize,
+    volume: usize,
+    /// Effect type; its amount follows, and `c[5]` ends right before it.
+    effect: usize,
+    minutes: usize,
+}
+
+/// The layout of a `Card.iff` record of `width` bytes: the U.S. base table's 336-byte records
+/// or the PAK's 360-byte ones, which add 16 bytes of base and SuperSS's trailing `flag1`/`flag2`
+/// (`Projeto IOCP/TYPE/data_iff.h:680-705`). Any other width is unmeasured.
+const fn card_layout(width: usize) -> Option<CardLayout> {
+    match width {
+        CLIENT_CARD_RECORD_BYTES => Some(CardLayout {
+            rarity: CLIENT_CARD_RARITY_OFFSET,
+            volume: CLIENT_CARD_VOLUME_OFFSET,
+            effect: CLIENT_CARD_EFFECT_OFFSET,
+            minutes: CLIENT_CARD_MINUTES_OFFSET,
+        }),
+        CLIENT_PAK_CARD_RECORD_BYTES => Some(CardLayout {
+            rarity: CLIENT_PAK_CARD_RARITY_OFFSET,
+            volume: CLIENT_PAK_CARD_VOLUME_OFFSET,
+            effect: CLIENT_PAK_CARD_EFFECT_OFFSET,
+            minutes: CLIENT_PAK_CARD_MINUTES_OFFSET,
+        }),
+        _ => None,
+    }
+}
 
 /// What a card is, from the six bits under its group (SuperSS `Card::CARD_SUB_TYPE`,
 /// `Projeto IOCP/TYPE/data_iff.h:682-689`).
@@ -1046,11 +1098,9 @@ pub struct CardInfo {
 }
 
 fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
-    if record_width(record) != CLIENT_CARD_RECORD_BYTES {
-        return None;
-    }
+    let layout = card_layout(record_width(record))?;
     let base = CLIENT_TYPE_ID_OFFSET + 4;
-    let rarity = match *record.opaque.get(CLIENT_CARD_RARITY_OFFSET - base)? {
+    let rarity = match *record.opaque.get(layout.rarity - base)? {
         0 => CardRarity::Normal,
         1 => CardRarity::Rare,
         2 => CardRarity::SuperRare,
@@ -1064,10 +1114,10 @@ fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
     Some(CardInfo {
         kind: CardKind::from_type_id(type_id)?,
         rarity,
-        volume: word(CLIENT_CARD_VOLUME_OFFSET)?,
-        effect: word(CLIENT_CARD_EFFECT_OFFSET)?,
-        effect_amount: word(CLIENT_CARD_EFFECT_OFFSET + 2)?,
-        minutes: word(CLIENT_CARD_MINUTES_OFFSET)?,
+        volume: word(layout.volume)?,
+        effect: word(layout.effect)?,
+        effect_amount: word(layout.effect + 2)?,
+        minutes: word(layout.minutes)?,
     })
 }
 
@@ -1390,12 +1440,38 @@ impl Catalog {
         Some(slots)
     }
 
+    /// Pang one rental of a part costs, for seven days; `None` when the part is not rentable.
+    ///
+    /// `valor_rental` is the second-to-last `u32` of a `Part.iff` record in both client
+    /// generations: SuperSS-Dev `IFF::Part` ends `valor_rental, ul_unknown3`
+    /// (`Projeto IOCP/TYPE/data_iff.h:368-369`), K4T `RentPang, Un4` (`Data/Part.cs:46-47`).
+    /// Measured on the U.S. tables: offset 516 of 524 and 536 of 544; "Blue Cowboy Hat"
+    /// (`0x08000802`) rents for 15,400 in both.
+    #[must_use]
+    pub fn part_rental_price(&self, type_id: ItemTypeId) -> Option<u32> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::CharacterPart, type_id)?;
+        let width = record_width(record);
+        if !matches!(
+            width,
+            CLIENT_PART_RECORD_BYTES | CLIENT_PAK_PART_RECORD_BYTES
+        ) {
+            return None;
+        }
+        let price = le_u32(&record.opaque, width - 8 - (CLIENT_TYPE_ID_OFFSET + 4)).ok()?;
+        (price > 0).then_some(price)
+    }
+
     /// Returns what kind of card `type_id` is, its rarity and the book it belongs to.
     ///
-    /// Only the U.S. `Card.iff` layout is read (336-byte records, measured against the shipped
-    /// U.S. 851 table): the rarity byte sits right after the 152-byte shared base and the book
-    /// volume 330 bytes in, matching SuperSS-Dev's field order for `Card` (`Projeto IOCP/TYPE/
-    /// data_iff.h:680-705`) once its wider Japanese base and trailing flags are accounted for.
+    /// Both `Card.iff` generations are read (issue #162): the U.S. base table's 336-byte records
+    /// and the 360-byte records of the PAK tables the server deploys. In the U.S. table the
+    /// rarity byte sits right after the 152-byte shared base and the book volume 330 bytes in,
+    /// matching SuperSS-Dev's field order for `Card` (`Projeto IOCP/TYPE/data_iff.h:680-705`)
+    /// once its wider Japanese base and trailing flags are accounted for; the PAK keeps the same
+    /// order after a 168-byte base and adds the flags. Any other width reads as no card.
     /// The kind comes from the type id itself (`UTIL/iff.cpp:515-517`).
     #[must_use]
     pub fn card(&self, type_id: ItemTypeId) -> Option<CardInfo> {
@@ -2414,6 +2490,7 @@ fn client_definition(
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
         | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability
         | CatalogKind::TimeLimitItem => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
@@ -2552,6 +2629,7 @@ impl CatalogKind {
                 | Self::GrandPrixSpecialHole
                 | Self::GrandPrixAiOptionalData
                 | Self::LevelUpPrize
+                | Self::Ability
                 | Self::TimeLimitItem
         )
     }
@@ -2590,6 +2668,7 @@ impl CatalogKind {
             | Self::GrandPrixSpecialHole
             | Self::GrandPrixAiOptionalData
             | Self::LevelUpPrize
+            | Self::Ability
             | Self::TimeLimitItem => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
@@ -2657,6 +2736,7 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
         | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability
         | CatalogKind::TimeLimitItem => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
@@ -2823,6 +2903,7 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
         | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability
         | CatalogKind::TimeLimitItem => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
@@ -2906,6 +2987,7 @@ fn parse_v2_definition(
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
         | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability
         | CatalogKind::TimeLimitItem => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
@@ -3137,7 +3219,8 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::GrandPrixSpecialHole => 31,
         CatalogKind::GrandPrixAiOptionalData => 32,
         CatalogKind::LevelUpPrize => 33,
-        CatalogKind::TimeLimitItem => 34,
+        CatalogKind::Ability => 34,
+        CatalogKind::TimeLimitItem => 35,
     }
 }
 

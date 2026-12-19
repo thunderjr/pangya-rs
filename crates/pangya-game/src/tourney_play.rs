@@ -95,6 +95,28 @@ where
         );
         let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        // A tournament's experience scales with its field (`GAME/tourney.cpp:530`).
+        let (field, artifact_id) = match self
+            .lobby
+            .route(identity.connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => (
+                u8::try_from(snapshot.members().len()).unwrap_or(u8::MAX),
+                snapshot.summary().profile().artifact_id,
+            ),
+            _ => (1, 0),
+        };
+        let plan = match self.retail_reward_terms(
+            pangya_domain::RetailRewardMode::Tourney,
+            setup.course,
+            setup.course.hole_mode() == 3,
+            field,
+            artifact_id,
+        ) {
+            Some((context, config)) => plan.with_retail(context, config),
+            None => plan,
+        };
         let begin = match self
             .lobby
             .route_solo(identity.connection_id, LobbySoloCommand::PrepareStart(plan))
@@ -137,19 +159,42 @@ where
     /// `GAME/tourney_base.cpp:478-509`); anywhere else it is accepted without a reply.
     pub(crate) async fn handle_retail_shot_end_location(
         &self,
-        connection_id: PlayerConnectionId,
+        identity: &RoomIdentity,
         match_context: &ConnectionMatchContext,
         payload: &[u8],
     ) -> Result<(), GameRuntimeError> {
-        if match_context.tourney.is_none() {
-            return Ok(());
-        }
-        let location = decode_packet_payload::<RetailShotEndLocation>(
+        let connection_id = identity.connection_id;
+        let decoded = decode_packet_payload::<RetailShotEndLocation>(
             payload,
             &CompatibilityProfile::US_852,
             ServiceKind::Game,
-        )
-        .map_err(|_| GameRuntimeError::Protocol)?;
+        );
+        // The operator's live view keeps what the client computed for its own shot, in any mode
+        // the client sends it. Read-only: nothing here changes how the frame is handled.
+        if let Some(fields) = decoded
+            .as_ref()
+            .ok()
+            .and_then(RetailShotEndLocation::fields)
+        {
+            self.live_board.shot_ended(
+                identity.account_id,
+                self.clock.now(),
+                pangya_domain::LiveShotEnd {
+                    gauge_fraction: fields.gauge_fraction,
+                    club: fields.club,
+                    power_factor: fields.power_factor,
+                    power_club: fields.power_club,
+                    power_factor_shot: fields.power_factor_shot,
+                    special_shot: fields.special_shot,
+                    spin: fields.ball_point[1],
+                    curve: fields.ball_point[0],
+                },
+            );
+        }
+        if match_context.tourney.is_none() {
+            return Ok(());
+        }
+        let location = decoded.map_err(|_| GameRuntimeError::Protocol)?;
         let announce = RetailShotEndAnnounce {
             connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
             hole: match_context.solo_hole,

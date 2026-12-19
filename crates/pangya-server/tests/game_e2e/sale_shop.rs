@@ -50,6 +50,7 @@ async fn game_retail_sale_shop_opens_stocks_is_browsed_and_closes(pool: PgPool) 
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -91,7 +92,7 @@ async fn game_retail_sale_shop_opens_stocks_is_browsed_and_closes(pool: PgPool) 
     // Open for editing: both hear it.
     send_packet(&mut host, host_key, 4, 0x0076, &[]).await;
     for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
-        let frames = drain_frames(stream, key, Duration::from_millis(700)).await;
+        let frames = receive_frames(stream, key, 1).await;
         let (opcode, body) = &frames[0];
         assert_eq!((*opcode, &body[..4]), (0x00e5, &one[..]));
         assert_eq!(&body[body.len() - 4..], &seller_uid.to_le_bytes());
@@ -101,7 +102,7 @@ async fn game_retail_sale_shop_opens_stocks_is_browsed_and_closes(pool: PgPool) 
     name.extend_from_slice(b"Deals");
     send_packet(&mut host, host_key, 5, 0x0079, &name).await;
     for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
-        let frames = drain_frames(stream, key, Duration::from_millis(700)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!(frames[0].0, 0x00e8);
         assert_eq!(&frames[0].1[4..11], &name[..]);
     }
@@ -150,7 +151,7 @@ async fn game_retail_sale_shop_opens_stocks_is_browsed_and_closes(pool: PgPool) 
     // Close: both hear it, and the shop is gone.
     send_packet(&mut host, host_key, 10, 0x0075, &[]).await;
     for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
-        let frames = drain_frames(stream, key, Duration::from_millis(700)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!((frames[0].0, &frames[0].1[..4]), (0x00e4, &one[..]));
     }
     send_packet(&mut guest, guest_key, 6, 0x0077, &seller_uid.to_le_bytes()).await;
@@ -207,6 +208,7 @@ async fn game_retail_sale_shop_purchase_moves_pang_and_item_once(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -285,8 +287,8 @@ async fn game_retail_sale_shop_purchase_moves_pang_and_item_once(pool: PgPool) {
     let mut buy = seller_uid.to_le_bytes().to_vec();
     buy.extend_from_slice(&shop_item(0x1a00_0001, stock_wire, 1, 300));
     send_packet(&mut guest, guest_key, 5, 0x007d, &buy).await;
-    let guest_frames = drain_frames(&mut guest, guest_key, Duration::from_millis(900)).await;
-    let host_frames = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let guest_frames = receive_frames_with(&mut guest, guest_key, &[0x00ec, 0x00ed]).await;
+    let host_frames = receive_frames_with(&mut host, host_key, &[0x00ec, 0x00ed]).await;
     let bought = guest_frames
         .iter()
         .find(|(opcode, _)| *opcode == 0x00ec)
@@ -314,7 +316,7 @@ async fn game_retail_sale_shop_purchase_moves_pang_and_item_once(pool: PgPool) {
 
     // The same frame again: the buyer hears it again, nothing moves twice.
     send_packet(&mut guest, guest_key, 5, 0x007d, &buy).await;
-    let again = drain_frames(&mut guest, guest_key, Duration::from_millis(900)).await;
+    let again = receive_frames_with(&mut guest, guest_key, &[0x00ec]).await;
     assert_eq!(
         again.iter().filter(|(opcode, _)| *opcode == 0x00ec).count(),
         1

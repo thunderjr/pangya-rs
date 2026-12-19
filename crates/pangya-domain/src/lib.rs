@@ -19,8 +19,11 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod live;
 mod match_reward;
 mod player_level;
+
+pub use live::{LiveBoard, LiveHole, LivePoint, LiveShot, LiveShotEnd, LiveWeather, LiveWind};
 
 pub use match_reward::{
     LAST_LEVEL, NEUTRAL_RATE_PERCENT, RETAIL_REWARD_FORMULA, RetailCourseReward, RetailReward,
@@ -958,6 +961,45 @@ pub struct PurchaseRequest {
     pub definition: ItemDefinition,
     /// Client-selected positive quantity; unique definitions require one.
     pub quantity: u32,
+}
+
+/// Rent a part for a number of days, or extend a rental, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RentalChange {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// What to do.
+    pub kind: RentalChangeKind,
+    /// The part's rental price, from `Part.iff`.
+    pub pang_cost: u64,
+    /// Days the rental runs from now.
+    pub days: u16,
+}
+
+/// What a [`RentalChange`] does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RentalChangeKind {
+    /// Rent this part as a new row.
+    Rent(ItemTypeId),
+    /// Extend this owned rented row.
+    Extend(InventoryItemId),
+}
+
+/// Durable result of one rent or extend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RentalChanged {
+    /// The rented row.
+    pub inventory_id: InventoryItemId,
+    /// Its part.
+    pub item_type_id: ItemTypeId,
+    /// When the rental now ends.
+    pub expires_at: SystemTime,
+    /// Pang charged.
+    pub pang_cost: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
 }
 
 /// Use one item to start or extend its buff, once per operation.
@@ -3566,7 +3608,13 @@ pub fn retail_solo_reward_v1(
     level: u8,
 ) -> Result<(SoloReward, RetailSettlement), MatchValueError> {
     let score = synthetic_solo_reward_v1(config, strokes)?.score();
-    let input = context.input(config.hole_count(), 1, 0, level, evidence);
+    let input = context.input(
+        config.hole_count(),
+        context.card_field.max(1),
+        0,
+        level,
+        evidence,
+    );
     let reward = retail_reward_v1(input);
     Ok((
         SoloReward::from_persisted(score, reward.total_pang(), reward.experience),
@@ -5472,6 +5520,17 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: MatchCardBonus,
     ) -> RepositoryFuture<'_, Result<Option<MatchCardBonusGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Rents or extends a part, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn change_rental(
+        &self,
+        _request: RentalChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<RentalChanged>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))

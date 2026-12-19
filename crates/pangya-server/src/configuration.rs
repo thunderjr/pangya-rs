@@ -131,6 +131,16 @@ section_default!(EconomySection {
     page_size: usize = 50,
     max_purchase_quantity: u32 = 99
 });
+section_default!(RetailRewardsSection {
+    // Settle retail matches under retail-v1 (SuperSS's Pang and experience). Applies only with
+    // `game.retail_bootstrap`; the synthetic client keeps the synthetic contracts.
+    enabled: bool = true,
+    max_pang_per_sync: u32 = 4_000,
+    max_pang_per_hole: u32 = 1_500,
+    experience_rate: u32 = 100,
+    pang_rate: u32 = 100,
+    rain_rate: u32 = 100
+});
 section_default!(GameSection {
     enabled: bool = false,
     retail_bootstrap: bool = false,
@@ -154,7 +164,8 @@ section_default!(GameSection {
     command_timeout: String = "3s".to_owned(),
     solo_practice: SoloPracticeSection = SoloPracticeSection::default(),
     stroke_two: StrokeTwoSection = StrokeTwoSection::default(),
-    economy: EconomySection = EconomySection::default()
+    economy: EconomySection = EconomySection::default(),
+    rewards: RetailRewardsSection = RetailRewardsSection::default()
 });
 section_default!(MessageSection {
     bind: String = "127.0.0.1:30303".to_owned(),
@@ -174,7 +185,10 @@ section_default!(AdminApiSection {
     enabled: bool = false,
     session_lifetime: String = "12h".to_owned(),
     logins_per_window: u32 = 10,
-    rate_window: String = "60s".to_owned()
+    rate_window: String = "60s".to_owned(),
+    // The SHA-256 of the read-only machine token, as 64 hex characters. Unset, no token is
+    // accepted; the token itself is never configured.
+    reader_token_sha256: Option<String> = None
 });
 section_default!(ClientWebSection {
     // Off by default: it publishes an operator's client directory listing, and a server with no
@@ -392,6 +406,8 @@ pub struct AppConfig {
     pub economy: Option<ValidatedEconomy>,
     /// Emits the reference-derived retail bootstrap instead of the synthetic one.
     pub retail_bootstrap: bool,
+    /// The `retail-v1` reward bounds and rates, when retail matches settle under it.
+    pub retail_rewards: Option<pangya_game::RetailRewardConfig>,
     /// Admin HTTP listener.
     pub http_bind: SocketAddr,
     /// Optional validated client patch/theme web service.
@@ -525,6 +541,8 @@ pub struct ValidatedAdminApi {
     pub logins_per_window: u32,
     /// Sign-in rate window.
     pub rate_window: Duration,
+    /// The read-only machine token's digest, if one is configured.
+    pub reader_token: Option<pangya_admin::ReaderToken>,
 }
 
 /// Validated local-only synthetic economy policy.
@@ -1741,6 +1759,17 @@ fn validate(
         stroke_two,
         economy,
         retail_bootstrap: raw.game.retail_bootstrap,
+        retail_rewards: (raw.game.retail_bootstrap && raw.game.rewards.enabled).then_some(
+            pangya_game::RetailRewardConfig {
+                max_pang_per_sync: raw.game.rewards.max_pang_per_sync,
+                max_pang_per_hole: raw.game.rewards.max_pang_per_hole,
+                rates: pangya_domain::RetailRewardRates {
+                    experience_percent: raw.game.rewards.experience_rate,
+                    pang_percent: raw.game.rewards.pang_rate,
+                },
+                rain_rate: raw.game.rewards.rain_rate,
+            },
+        ),
         http_bind: required(http_bind)?,
         client_web,
         admin_api,
@@ -1878,10 +1907,25 @@ fn validated_admin_api(
             "must be nonzero, or no operator could ever sign in",
         );
     }
+    let reader_token = match raw.reader_token_sha256.as_deref() {
+        None => Some(None),
+        Some(hex) => match pangya_admin::ReaderToken::from_hex(hex) {
+            Some(token) => Some(Some(token)),
+            None => {
+                issue(
+                    issues,
+                    "http.admin_api.reader_token_sha256",
+                    "must be a SHA-256 digest as 64 hexadecimal characters",
+                );
+                None
+            }
+        },
+    };
     Some(ValidatedAdminApi {
         session_lifetime: session_lifetime?,
         logins_per_window: raw.logins_per_window,
         rate_window: rate_window?,
+        reader_token: reader_token?,
     })
 }
 
@@ -2766,6 +2810,39 @@ mod tests {
                 "{field}"
             );
         }
+        fs::remove_file(path).expect("remove");
+    }
+
+    #[test]
+    fn the_admin_reader_token_is_configured_only_as_a_sha256_digest() {
+        let digest = "a".repeat(64);
+        let path = file(&format!(
+            "[http.admin_api]\nenabled=true\nreader_token_sha256='{digest}'\n"
+        ));
+        let config = test_load(Some(&path), &CliOverrides::default()).expect("digest accepted");
+        let admin = config.admin_api.expect("admin api");
+        assert_eq!(
+            admin.reader_token,
+            pangya_admin::ReaderToken::from_hex(&digest)
+        );
+        assert!(
+            !format!("{admin:?}").contains(&digest),
+            "the digest is never printed"
+        );
+        fs::remove_file(path).expect("remove");
+
+        let path = file("[http.admin_api]\nenabled=true\nreader_token_sha256='calculator'\n");
+        let ConfigLoadError::Validation(error) =
+            test_load(Some(&path), &CliOverrides::default()).expect_err("plain token refused")
+        else {
+            panic!("expected a validation error");
+        };
+        assert!(
+            error
+                .issues
+                .iter()
+                .any(|issue| issue.field == "http.admin_api.reader_token_sha256")
+        );
         fs::remove_file(path).expect("remove");
     }
 

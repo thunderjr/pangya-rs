@@ -499,6 +499,8 @@ async fn load_scratchy_table(config: &AppConfig) -> Result<ScratchyTable, Server
 struct OperatorTables {
     boxes: BoxTables,
     scratchy: ScratchyTable,
+    /// Each player's current hole, shared with the admin API's read-only live view.
+    live_board: pangya_domain::LiveBoard,
 }
 
 fn compose_game_service<R>(
@@ -519,6 +521,7 @@ where
                 .with_message_server(message_server)
                 .with_box_tables(tables.boxes)
                 .with_scratchy_table(tables.scratchy)
+                .with_live_board(tables.live_board)
         })
         .map(|service| match shop_overlay {
             Some(overlay) => service.with_shop_overlay(overlay),
@@ -533,6 +536,8 @@ where
 
 async fn serve(config: AppConfig) -> Result<(), ServerError> {
     let pool = connect_and_migrate(&config).await?;
+    // Written by game connections as they play, read by the admin API's live view.
+    let live_board = pangya_domain::LiveBoard::default();
     // Built before the repository so that every classified storage fault, including any
     // raised during startup recovery and public-bind recording, reaches the exporter.
     let metrics = Arc::new(M2Metrics::default());
@@ -636,6 +641,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                     economy,
                     login_bonus,
                     retail_bootstrap: config.retail_bootstrap,
+                    retail_rewards: config.retail_rewards,
                 },
                 pangya_protocol::MessageServerEntry {
                     name: b"PangYa-RS Message".to_vec(),
@@ -654,6 +660,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                 OperatorTables {
                     boxes: box_tables,
                     scratchy: scratchy_table,
+                    live_board: live_board.clone(),
                 },
             )?)
         }
@@ -865,19 +872,24 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                 config.credential_operation_timeout,
             )
             .map_err(|_| ServerError::Credential)?;
-            Some(pangya_admin::router(pangya_admin::AdminState::new(
-                Arc::clone(&repository) as Arc<dyn pangya_admin::AdminSurface>,
-                Arc::new(executor),
-                admin_catalog,
-                shop_overlay.clone(),
-                Some(Arc::clone(&health)),
-                Some(Arc::clone(&metrics)),
-                pangya_admin::AdminApiConfig {
-                    session_lifetime: settings.session_lifetime,
-                    logins_per_window: settings.logins_per_window,
-                    rate_window: settings.rate_window,
-                },
-            )))
+            Some(pangya_admin::router(
+                pangya_admin::AdminState::new(
+                    Arc::clone(&repository) as Arc<dyn pangya_admin::AdminSurface>,
+                    Arc::new(executor),
+                    admin_catalog,
+                    shop_overlay.clone(),
+                    Some(Arc::clone(&health)),
+                    Some(Arc::clone(&metrics)),
+                    pangya_admin::AdminApiConfig {
+                        session_lifetime: settings.session_lifetime,
+                        logins_per_window: settings.logins_per_window,
+                        rate_window: settings.rate_window,
+                        reader_token: settings.reader_token,
+                    },
+                )
+                .with_live_board(live_board.clone())
+                .with_players(Arc::clone(&repository) as Arc<dyn pangya_admin::LoadoutRepository>),
+            ))
         }
         None => None,
     };
@@ -1217,6 +1229,7 @@ fn game_runtime_limits(config: &AppConfig) -> Result<GameRuntimeLimits, ServerEr
         idle_timeout: config.security.idle_timeout,
         command_timeout: config.game_command_timeout,
         shutdown_grace: config.shutdown_grace,
+        rental_sweep_interval: GameRuntimeLimits::default().rental_sweep_interval,
         codec: CodecLimits {
             max_client_frame_bytes: config.max_client_frame_bytes,
             max_server_plaintext_bytes: config.max_plaintext_bytes,

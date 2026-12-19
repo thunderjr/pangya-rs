@@ -240,6 +240,8 @@ pub enum LobbySoloCommand {
     ShotResult(ShotResult),
     /// Mark the already-counted retail shot as holed.
     HoleOut,
+    /// One shot sync's client Pang, for the card's bounded `retail-v1` tally.
+    ReportPang(crate::reward_tally::ShotPangSample),
     /// Prepare the server-owned commit request.
     PrepareFinish,
     /// Apply an exact trusted repository result.
@@ -267,6 +269,8 @@ pub enum LobbySoloRouteResult {
     Abort(Option<AbortMatch>),
     /// Command completed without a data payload.
     Applied,
+    /// Shot-sync Pang taken into the tally; the Pang its bounds removed.
+    Clamped(u32),
 }
 
 /// Typed stroke gameplay operation routed from authoritative room membership.
@@ -1790,6 +1794,10 @@ impl LobbyRegistry {
                 .solo_hole_out(connection_id)
                 .await
                 .map(LobbySoloRouteResult::Relay),
+            LobbySoloCommand::ReportPang(sample) => handle
+                .report_solo_pang(connection_id, sample)
+                .await
+                .map(LobbySoloRouteResult::Clamped),
             LobbySoloCommand::PrepareFinish => {
                 match handle.prepare_solo_finish(connection_id).await? {
                     Some(commit) => Ok(LobbySoloRouteResult::Commit(commit)),
