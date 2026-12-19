@@ -10047,6 +10047,18 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("fund purchase");
+    // The host has a Pang % card (effect 2) and an EXP % card (effect 3) running: each doubles
+    // its part of the reward at settlement (issues #5/#90).
+    sqlx::query(
+        "INSERT INTO special_card_effects \
+         (account_id, effect, card_type_id, amount, started_at, expires_at) \
+         VALUES ($1, 2, 2088763395, 100, now(), now() + interval '1 hour'), \
+                ($1, 3, 2088763398, 100, now(), now() + interval '1 hour')",
+    )
+    .bind(owner.account.id.get())
+    .execute(&pool)
+    .await
+    .expect("running special cards");
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -10722,6 +10734,59 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         "one immutable EXP ledger row per player"
     );
 
+    // Only the host's cards pay: the bonus equals its match reward, once, and it is the host's
+    // bonus Pang in both clients' standings and part of the experience shown.
+    let (pang_reward, experience_reward): (i64, i64) = sqlx::query_as(
+        "SELECT pang_reward, experience_reward FROM match_players WHERE account_id = $1",
+    )
+    .bind(owner.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("host reward");
+    let bonuses: Vec<(i64, i64, i64)> =
+        sqlx::query_as("SELECT account_id, pang_bonus, experience_bonus FROM match_card_bonuses")
+            .fetch_all(&pool)
+            .await
+            .expect("card bonuses");
+    assert_eq!(
+        bonuses,
+        vec![(owner.account.id.get(), pang_reward, experience_reward)]
+    );
+    for (who, history) in [
+        ("host", &host_final_history),
+        ("visitor", &visitor_final_history),
+    ] {
+        let finish = &history
+            .iter()
+            .find(|(opcode, _)| *opcode == 0x0066)
+            .expect("standings")
+            .1;
+        let mut shown: Vec<(u16, u64, u64)> = finish[1..]
+            .as_chunks::<33>()
+            .0
+            .iter()
+            .map(|line| {
+                (
+                    u16::from_le_bytes([line[7], line[8]]),
+                    u64::from_le_bytes(line[9..17].try_into().expect("pang")),
+                    u64::from_le_bytes(line[17..25].try_into().expect("bonus")),
+                )
+            })
+            .collect();
+        shown.sort_by_key(|line| line.2);
+        let host_line = shown[1];
+        assert_eq!(shown[0].2, 0, "{who}: the guest has no bonus");
+        assert_eq!(
+            host_line,
+            (
+                u16::try_from(experience_reward * 2).expect("experience"),
+                u64::try_from(pang_reward).expect("pang"),
+                u64::try_from(pang_reward).expect("bonus")
+            ),
+            "{who}: the host's line carries its card bonus"
+        );
+    }
+
     // Recent-player history is produced by the completed authenticated match, not by a fixture
     // insert. Both durable rows and the reference 260-byte response are pinned.
     let recent_rows: i64 = sqlx::query_scalar(
@@ -10757,6 +10822,11 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     send_packet(&mut host, host_key, salt.wrapping_add(1), 0x0031, &[]).await;
     send_packet(&mut visitor, visitor_key, salt.wrapping_add(1), 0x0031, &[]).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
+    let bonus_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM match_card_bonuses")
+        .fetch_one(&pool)
+        .await
+        .expect("bonus rows");
+    assert_eq!(bonus_rows, 1, "a replayed finish pays no second bonus");
 
     // SPEC 19.6 step 12: neither client's handover bearer may reach a log line.
     // The database commit key and both player payload keys prove that the settlement identity

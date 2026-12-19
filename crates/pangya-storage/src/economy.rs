@@ -1093,6 +1093,14 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.use_special_card_economy(request)))
     }
 
+    fn grant_match_card_bonus(
+        &self,
+        request: pangya_domain::MatchCardBonus,
+    ) -> RepositoryFuture<'_, Result<Option<pangya_domain::MatchCardBonusGranted>, EconomyError>>
+    {
+        Box::pin(self.observed(self.grant_match_card_bonus_economy(request)))
+    }
+
     fn active_special_cards(
         &self,
         account_id: AccountId,
