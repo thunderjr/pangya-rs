@@ -1015,7 +1015,8 @@ impl RetailItemUses {
 /// (see [`retail_hole_wind`]).
 #[derive(Clone, Copy, Debug)]
 struct RetailHoleAtmosphere {
-    weather: RetailWeather,
+    /// Every hole's weather, drawn once for the card ([`match_state::retail_card_weather`]).
+    card_weather: [RetailWeather; 18],
     seed: pangya_domain::MatchSeed,
     /// The strengths the room's artifact or Grand Prix rule allows.
     wind_range: WindRange,
@@ -1082,6 +1083,8 @@ struct ConnectionStrokeContext {
     match_id: MatchId,
     roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
+    /// Every hole's weather, for every later hole's introduction.
+    card_weather: [RetailWeather; 18],
     /// The strengths the room's artifact allows, for every later hole's wind.
     wind_range: WindRange,
     /// This player's caddie wind card, for every later hole's wind.
@@ -6466,7 +6469,6 @@ where
                                 course_id: begin.config().course_id().get(),
                                 hole_count: begin.config().hole_count(),
                                 hole_mode: begin.config().hole_mode(),
-                                weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
                                 wind_card: cards::WindCard::None,
@@ -6610,7 +6612,6 @@ where
                                 course_id: begin.config().course_id().get(),
                                 hole_count: begin.config().hole_count(),
                                 hole_mode: begin.config().hole_mode(),
-                                weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
                                 wind_card: cards::WindCard::None,
@@ -6630,6 +6631,7 @@ where
                         match_id: begin.match_id(),
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
+                        card_weather: atmosphere.card_weather,
                         wind_range: atmosphere.wind_range,
                         wind_card: atmosphere.wind_card,
                         hole: 1,
@@ -6669,12 +6671,10 @@ where
                     // Keep this check before the active-player comparison so every subsequent
                     // hole receives the required 0x0053 and never an early 0x0063.
                     if context.active.is_some() && hole != context.hole {
-                        let (weather, _) = deterministic_conditions(context.seed)
-                            .map_err(|_| GameRuntimeError::InvalidConfig)?;
                         self.send_retail_hole_atmosphere(
                             framed,
                             RetailHoleAtmosphere {
-                                weather: retail_weather(weather),
+                                card_weather: context.card_weather,
                                 seed: context.seed,
                                 wind_range: context.wind_range,
                                 wind_card: context.wind_card,
@@ -7268,7 +7268,8 @@ where
                     match_id: begin.match_id(),
                     roster,
                     seed: begin.seed(),
-                    // The synthetic M6 client never receives a retail `0x005B`.
+                    // The synthetic M6 client never receives a retail `0x005B` or `0x009E`.
+                    card_weather: [RetailWeather::Clear; 18],
                     wind_range: WindRange::RETAIL_DEFAULT,
                     wind_card: cards::WindCard::None,
                     hole: 1,
@@ -7984,7 +7985,6 @@ where
             course_id,
             hole_count,
             hole_mode,
-            weather,
             seed,
             wind_range,
             wind_card,
@@ -7995,7 +7995,20 @@ where
         let millis = |duration: Duration| {
             u32::try_from(duration.as_millis()).map_err(|_| GameRuntimeError::InvalidConfig)
         };
-        let weather = retail_weather(weather);
+        // The match's persisted weather stays its own record; the client is told each hole's
+        // own sky, drawn from the room's rain rate and every player's rain cards.
+        let mut rain = match_state::RainTerms::default();
+        for member in roster {
+            if let Ok(running) = self
+                .repository
+                .active_special_cards(member.account_id())
+                .await
+            {
+                rain.add_cards(running.iter().map(|card| (card.effect, card.amount)));
+            }
+        }
+        let card_weather =
+            match_state::retail_card_weather(seed, hole_count, rain).map(retail_weather);
         let course = u8::try_from(course_id.saturating_sub(1)).unwrap_or(0);
         if grand_prix.is_some() {
             // A Rookie instance's start is acknowledged before the framing pair
@@ -8083,7 +8096,7 @@ where
             .await?;
         }
         Ok(RetailHoleAtmosphere {
-            weather,
+            card_weather,
             seed,
             wind_range,
             wind_card,
@@ -8114,11 +8127,15 @@ where
         hole: u8,
     ) -> Result<(), GameRuntimeError> {
         let RetailHoleAtmosphere {
-            weather,
+            card_weather,
             seed,
             wind_range,
             wind_card,
         } = atmosphere;
+        let weather = card_weather
+            .get(usize::from(hole.saturating_sub(1)))
+            .copied()
+            .unwrap_or(RetailWeather::Clear);
         self.send(framed, &RetailHoleWeather { weather }).await?;
         let mut wind = retail_hole_wind_frame(seed, hole, wind_range);
         // The hole's wind is the room's, already inside its artifact range; a caddie wind card
@@ -16478,7 +16495,6 @@ struct RetailHoleIntro {
     course_id: u32,
     hole_count: u8,
     hole_mode: u8,
-    weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
     wind_range: WindRange,
     wind_card: cards::WindCard,
