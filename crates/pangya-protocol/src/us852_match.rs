@@ -456,6 +456,9 @@ impl EncodePacket for RetailHoleWeather {
 pub struct RetailHoleWind {
     /// Zero-based wind strength: the client shows `strength + 1` metres, so `0..=8` is 1–9 m.
     pub strength: u8,
+    /// Set when a caddie wind card lowered `strength`; the client then shows the "blue" wind
+    /// (SuperSS `GAME/versus_base.cpp:238`).
+    pub card_calmed: bool,
     /// Wind bearing in 255ths of a turn (`0..255`), not degrees.
     pub direction: u16,
 }
@@ -470,7 +473,7 @@ impl EncodePacket for RetailHoleWind {
     ) -> Result<(), PacketEncodeError> {
         check_encode_profile(profile)?;
         writer.u8(self.strength);
-        writer.u8(0); // silent-wind flag
+        writer.u8(u8::from(self.card_calmed));
         writer.u16_le(self.direction);
         // 1 sets the value outright; 0 would add to the current wind.
         writer.u8(1);
@@ -996,12 +999,27 @@ mod tests {
         let payload = encode_packet_payload(
             &RetailHoleWind {
                 strength: 7,
+                card_calmed: false,
                 direction: 180,
             },
             &profile(),
         )
         .expect("encode");
         assert_eq!(payload.as_slice(), &[7, 0, 180, 0, 1]);
+    }
+
+    #[test]
+    fn a_card_calmed_wind_sets_the_blue_wind_flag() {
+        let payload = encode_packet_payload(
+            &RetailHoleWind {
+                strength: 5,
+                card_calmed: true,
+                direction: 9,
+            },
+            &profile(),
+        )
+        .expect("encode");
+        assert_eq!(payload.as_slice(), &[5, 1, 9, 0, 1]);
     }
 
     #[test]

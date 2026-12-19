@@ -1000,6 +1000,8 @@ struct RetailHoleAtmosphere {
     seed: pangya_domain::MatchSeed,
     /// The strengths the room's artifact or Grand Prix rule allows.
     wind_range: WindRange,
+    /// This player's caddie wind card, read when the match starts.
+    wind_card: cards::WindCard,
 }
 
 /// Connection-local order state for a retail stroke's opaque wire phases.
@@ -1063,6 +1065,8 @@ struct ConnectionStrokeContext {
     seed: pangya_domain::MatchSeed,
     /// The strengths the room's artifact allows, for every later hole's wind.
     wind_range: WindRange,
+    /// This player's caddie wind card, for every later hole's wind.
+    wind_card: cards::WindCard,
     /// One-based hole whose opening frame was last emitted.
     hole: u8,
     /// The participant this connection was last told owns the turn, so a handover can name
@@ -6177,6 +6181,7 @@ where
                             framed,
                             &RetailHoleWind {
                                 strength: *strength,
+                                card_calmed: false,
                                 direction: u16::from(*direction),
                             },
                         )
@@ -6222,6 +6227,7 @@ where
                                 weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
+                                wind_card: self.retail_wind_card(connection_id).await,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6355,6 +6361,7 @@ where
                                 weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
+                                wind_card: self.retail_wind_card(connection_id).await,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
@@ -6367,6 +6374,7 @@ where
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
                         wind_range: atmosphere.wind_range,
+                        wind_card: atmosphere.wind_card,
                         hole: 1,
                         active: None,
                     });
@@ -6393,6 +6401,7 @@ where
                                 weather: retail_weather(weather),
                                 seed: context.seed,
                                 wind_range: context.wind_range,
+                                wind_card: context.wind_card,
                             },
                             hole,
                         )
@@ -6978,6 +6987,7 @@ where
                     seed: begin.seed(),
                     // The synthetic M6 client never receives a retail `0x005B`.
                     wind_range: WindRange::RETAIL_DEFAULT,
+                    wind_card: cards::WindCard::None,
                     hole: 1,
                     active: None,
                 });
@@ -7411,6 +7421,43 @@ where
     /// narrow the range. SuperSS-Dev also caps rooms in rookie channels at 1–5 m
     /// (`GAME/course.cpp:418-419`), but this server's channels carry no rookie restriction
     /// yet (#133), so that input is always off.
+    /// The caddie wind card this connection's player wears: the first caddie card in slots
+    /// 5–8 of the equipped character with a wind effect (SuperSS `Game::getPlayerWindFlag`,
+    /// `GAME/game.cpp:869-902`, read once as the game starts, `:3369`).
+    async fn retail_wind_card(&self, connection_id: PlayerConnectionId) -> cards::WindCard {
+        let account_id = match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => snapshot
+                .members()
+                .iter()
+                .find(|member| member.connection_id() == connection_id)
+                .map(MemberSnapshot::account_id),
+            _ => None,
+        };
+        let Some(account_id) = account_id else {
+            return cards::WindCard::None;
+        };
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return cards::WindCard::None;
+        };
+        let Some(character) = snapshot
+            .characters
+            .iter()
+            .find(|character| character.id == snapshot.equipment.character_id)
+        else {
+            return cards::WindCard::None;
+        };
+        cards::wind_card(&character.progress.cards, |card| {
+            self.catalog
+                .card(ItemTypeId::new(card))
+                .filter(|info| info.kind == pangya_data::CardKind::Caddie)
+                .map(|info| info.effect)
+        })
+    }
+
     async fn retail_wind_range(&self, connection_id: PlayerConnectionId) -> WindRange {
         match self
             .lobby
@@ -7502,6 +7549,7 @@ where
             weather,
             seed,
             wind_range,
+            wind_card,
             shot_timer,
             game_timer,
             grand_prix,
@@ -7600,6 +7648,7 @@ where
             weather,
             seed,
             wind_range,
+            wind_card,
         })
     }
 
@@ -7630,10 +7679,15 @@ where
             weather,
             seed,
             wind_range,
+            wind_card,
         } = atmosphere;
         self.send(framed, &RetailHoleWeather { weather }).await?;
-        self.send(framed, &retail_hole_wind_frame(seed, hole, wind_range))
-            .await
+        let mut wind = retail_hole_wind_frame(seed, hole, wind_range);
+        // The hole's wind is the room's; a caddie wind card only calms what this player is sent.
+        let cut = wind_card.reduction(wind.strength);
+        wind.strength -= cut;
+        wind.card_calmed = cut > 0;
+        self.send(framed, &wind).await
     }
 
     /// Puts the durable settlement of a two-player hole on a retail client's results screen.
@@ -15532,6 +15586,7 @@ fn retail_hole_wind_frame(
     let wind = retail_hole_wind(seed, hole, range);
     RetailHoleWind {
         strength: wind.strength(),
+        card_calmed: false,
         direction: u16::from(wind.heading()),
     }
 }
@@ -15640,6 +15695,7 @@ struct RetailHoleIntro {
     weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
     wind_range: WindRange,
+    wind_card: cards::WindCard,
     shot_timer: Duration,
     game_timer: Duration,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its

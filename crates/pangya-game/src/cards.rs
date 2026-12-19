@@ -255,3 +255,98 @@ mod special_card_tests {
         assert_eq!(special_card_effect(&card(17, 99, 0), &mut rng), None);
     }
 }
+
+/// A caddie card that calms the wind for the player who wears it, from SuperSS
+/// `Game::getPlayerWindFlag`/`initCardWindPlayer` (`GAME/game.cpp:869-930`). The flag is read
+/// from the first caddie card in slots 5–8 of the equipped character with effect 3, 12, 13 or
+/// 17, and lowers the zero-based strength the client is sent (`GAME/versus_base.cpp:235-240`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WindCard {
+    /// No wind card.
+    #[default]
+    None,
+    /// Effect 12: a 9 m wind blows 1 m less.
+    Normal,
+    /// Effect 3: every wind above 1 m blows 1 m less.
+    Rare,
+    /// Effect 17: a strong wind (6 m and up) blows 2 m less.
+    SuperRare,
+    /// Effect 13: a strong wind blows 2 m less, a weak one above 1 m 1 m less.
+    Secret,
+}
+
+impl WindCard {
+    /// The flag a caddie card's effect sets, if it is a wind effect.
+    #[must_use]
+    pub const fn from_caddie_effect(effect: u16) -> Self {
+        match effect {
+            3 => Self::Rare,
+            12 => Self::Normal,
+            13 => Self::Secret,
+            17 => Self::SuperRare,
+            _ => Self::None,
+        }
+    }
+
+    /// How much this card takes off a zero-based wind strength (`0` is 1 m, `8` is 9 m).
+    #[must_use]
+    pub const fn reduction(self, strength: u8) -> u8 {
+        match self {
+            Self::Normal if strength == 8 => 1,
+            Self::Rare if strength > 0 => 1,
+            Self::SuperRare | Self::Secret if strength >= 5 => 2,
+            Self::Secret if strength > 0 => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// The wind card a character's twelve card slots hold: the first card in the caddie slots
+/// 5–8 that `caddie_effect` names as a caddie card with a wind effect.
+pub fn wind_card(slots: &[u32], caddie_effect: impl Fn(u32) -> Option<u16>) -> WindCard {
+    slots
+        .iter()
+        .skip(4)
+        .take(4)
+        .filter_map(|card| caddie_effect(*card))
+        .map(WindCard::from_caddie_effect)
+        .find(|card| *card != WindCard::None)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod wind_card_tests {
+    use super::{WindCard, wind_card};
+
+    #[test]
+    fn only_a_caddie_slot_card_with_a_wind_effect_counts() {
+        let effect = |card: u32| {
+            card.checked_sub(100)
+                .and_then(|effect| u16::try_from(effect).ok())
+        };
+        let mut slots = [0_u32; 12];
+        slots[0] = 113; // character slot: ignored
+        slots[5] = 108; // caddie card, treasure effect
+        slots[6] = 117; // caddie card, wind effect 17
+        slots[9] = 103; // NPC slot: ignored
+        assert_eq!(wind_card(&slots, effect), WindCard::SuperRare);
+        slots[6] = 0;
+        assert_eq!(wind_card(&slots, effect), WindCard::None);
+    }
+
+    #[test]
+    fn each_wind_card_calms_the_winds_superss_names() {
+        let cut = |card: WindCard| (0..=8).map(|wind| card.reduction(wind)).collect::<Vec<_>>();
+        assert_eq!(cut(WindCard::None), [0; 9]);
+        assert_eq!(cut(WindCard::Normal), [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(cut(WindCard::Rare), [0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(cut(WindCard::SuperRare), [0, 0, 0, 0, 0, 2, 2, 2, 2]);
+        assert_eq!(cut(WindCard::Secret), [0, 1, 1, 1, 1, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn only_the_four_wind_effects_are_wind_cards() {
+        assert_eq!(WindCard::from_caddie_effect(13), WindCard::Secret);
+        assert_eq!(WindCard::from_caddie_effect(8), WindCard::None);
+    }
+}
