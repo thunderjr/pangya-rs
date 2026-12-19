@@ -9750,7 +9750,12 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
                 drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(2500)).await,
             );
         }
-        let opcodes: Vec<u16> = host.iter().map(|(opcode, _)| *opcode).collect();
+        // The treasure draw (`0x0133`) sits between the hole marker and the standings.
+        let opcodes: Vec<u16> = host
+            .iter()
+            .map(|(opcode, _)| *opcode)
+            .filter(|opcode| *opcode != 0x0133)
+            .collect();
         assert_eq!(
             &opcodes[opcodes.len() - 2..],
             &[0x0065, 0x0066],
@@ -10776,7 +10781,14 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         (&mut host, host_key, "host"),
         (&mut visitor, visitor_key, "visitor"),
     ] {
-        let received = drain_frames(stream, key, Duration::from_millis(1200)).await;
+        // The start sequence closes with this player's census update (`0x0048` kind 3); wait
+        // for it rather than a fixed window, as the shared pair setup does (#140).
+        let received = drain_frames_until_seen(stream, key, Duration::from_secs(15), |frames| {
+            frames
+                .iter()
+                .any(|(opcode, body)| *opcode == 0x0048 && body.first() == Some(&3))
+        })
+        .await;
         let frames: Vec<u16> = received.iter().map(|(opcode, _)| *opcode).collect();
         for expected in [
             0x0230_u16, 0x0231, 0x0077, 0x0076, 0x0045, 0x0052, 0x016a, 0x0048,
@@ -11128,9 +11140,10 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         // The first final-hole finisher also receives the ordinary nonterminal 0x0065 before the
         // opponent finishes. Identify the terminal marker by its required adjacent 0x0066 rather
         // than counting every 0x0065 in the final-hole trace.
+        // The treasure draw (`0x0133`) sits between the terminal marker and the standings.
         let terminal_pairs = history
-            .windows(2)
-            .filter(|pair| pair[0].0 == 0x0065 && pair[1].0 == 0x0066)
+            .windows(3)
+            .filter(|run| run[0].0 == 0x0065 && run[1].0 == 0x0133 && run[2].0 == 0x0066)
             .count();
         let match_finish_count = history
             .iter()
@@ -11138,7 +11151,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             .count();
         assert_eq!(
             terminal_pairs, 1,
-            "{who} receives exactly one terminal 0065/0066 pair: {history:04x?}"
+            "{who} receives exactly one terminal 0065/0133/0066 run: {history:04x?}"
         );
         assert_eq!(
             match_finish_count, 1,
@@ -11158,6 +11171,35 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         let points = u32::from_le_bytes(history[treasure].1[..4].try_into().expect("points"));
         assert!(points > 0, "{who}: both finished holes earn points");
     }
+    // One draw from the shared meter: both see the same items, dealt in turn, and each
+    // player's share is filed once (`treasure_grants`).
+    let draw_of = |history: &[(u16, Vec<u8>)]| {
+        history
+            .iter()
+            .find(|(opcode, _)| *opcode == 0x0133)
+            .map(|(_, body)| body.clone())
+            .expect("treasure draw")
+    };
+    let host_draw = draw_of(&host_final_history);
+    assert_eq!(
+        host_draw,
+        draw_of(&visitor_final_history),
+        "one shared draw"
+    );
+    let boxes = i64::from(host_draw[0]);
+    assert!(boxes >= 1, "a finished card opens at least one box");
+    let (granted, settled): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM treasure_grants), \
+                (SELECT count(*) FROM treasure_grant_settlements)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("treasure grants");
+    assert_eq!(
+        (granted, settled),
+        (boxes, 2),
+        "every box filed once, to one of the two"
+    );
 
     // Both accounts are participants of the same match, and both were paid exactly once.
     let (matches, players): (i64, i64) = sqlx::query_as(

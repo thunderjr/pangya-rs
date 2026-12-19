@@ -177,11 +177,117 @@ impl SharedTreasure {
     }
 }
 
+/// The Pang Pouch, whose quantity SuperSS never randomises (`treasure_hunter_system.cpp:395`).
+pub const PANG_POUCH_TYPE_ID: u32 = 0x1a00_0010;
+
+/// How many treasure boxes a meter opens: one per 100 points, scaled by the course's treasure
+/// point out of 1,000, and at least one (`TreasureHunterSystem::drawItem`,
+/// `treasure_hunter_system.cpp:352-386`, at the default server rate of 100).
+#[must_use]
+pub fn box_count(points: u32, course_point: u32) -> usize {
+    let scaled = u64::from(points) * u64::from(course_point.min(1_000)) / 1_000;
+    usize::try_from(scaled / 100).unwrap_or(usize::MAX).max(1)
+}
+
+/// Draws `boxes` items from the table, each with replacement and by weight (zero weighs 100).
+/// An item allowing more than one yields 1..=max, except the Pang Pouch, which always yields
+/// its full amount (`treasure_hunter_system.cpp:370-400`).
+pub fn draw<T: Copy>(
+    table: &[(T, u32, u32)],
+    boxes: usize,
+    rng: &mut impl rand::RngCore,
+    is_pang_pouch: impl Fn(T) -> bool,
+) -> Vec<(T, u32)> {
+    let weight = |raw: u32| if raw == 0 { 100 } else { u64::from(raw) };
+    let total: u64 = table.iter().map(|(_, _, raw)| weight(*raw)).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    (0..boxes)
+        .filter_map(|_| {
+            let mut ticket = rng.next_u64() % total;
+            let (item, max, _) = table.iter().copied().find(|(_, _, raw)| {
+                let weight = weight(*raw);
+                if ticket < weight {
+                    true
+                } else {
+                    ticket -= weight;
+                    false
+                }
+            })?;
+            let quantity = if max > 1 && !is_pang_pouch(item) {
+                1 + rng.next_u32() % max
+            } else {
+                max.max(1)
+            };
+            Some((item, quantity))
+        })
+        .collect()
+}
+
+/// Hands a shared draw out in turn, best place first, as SuperSS's versus does
+/// (`GAME/versus_base.cpp:4748-4788`).
+pub fn deal<P: Copy, T: Copy>(drawn: &[T], players: &[P]) -> Vec<(P, T)> {
+    if players.is_empty() {
+        return Vec::new();
+    }
+    drawn
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (players[index % players.len()], *item))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use pangya_domain::PlayerConnectionId;
 
-    use super::{SharedTreasure, TreasureBonus, TreasureMeter, hole_points};
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{SharedTreasure, TreasureBonus, TreasureMeter, box_count, deal, draw, hole_points};
+
+    #[test]
+    fn boxes_are_one_per_hundred_points_scaled_by_the_course_and_at_least_one() {
+        assert_eq!(box_count(0, 1_000), 1);
+        assert_eq!(box_count(250, 1_000), 2);
+        assert_eq!(box_count(1_000, 500), 5);
+        assert_eq!(
+            box_count(1_000, 5_000),
+            10,
+            "the course point caps at 1,000"
+        );
+    }
+
+    #[test]
+    fn draws_pick_by_weight_with_replacement_and_keep_the_pang_pouch_whole() {
+        let mut rng = ChaCha8Rng::seed_from_u64(9);
+        let table = [(1_u32, 3, 0), (2, 1, 100), (3, 5000, 100)];
+        let drawn = draw(&table, 300, &mut rng, |item| item == 3);
+        assert_eq!(drawn.len(), 300);
+        for (item, quantity) in &drawn {
+            match item {
+                1 => assert!((1..=3).contains(quantity)),
+                2 => assert_eq!(*quantity, 1),
+                _ => assert_eq!(*quantity, 5000, "the Pang Pouch is never split"),
+            }
+        }
+        assert!(
+            [1, 2, 3]
+                .iter()
+                .all(|item| drawn.iter().any(|(drawn, _)| drawn == item))
+        );
+        assert!(draw::<u32>(&[], 3, &mut rng, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_shared_draw_is_dealt_in_turn_from_the_best_place() {
+        assert_eq!(
+            deal(&[10, 11, 12], &['a', 'b']),
+            [('a', 10), ('b', 11), ('a', 12)]
+        );
+        assert!(deal::<char, u32>(&[1], &[]).is_empty());
+    }
 
     #[test]
     fn the_shared_meter_sums_every_players_holes_and_bonuses_once() {

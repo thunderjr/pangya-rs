@@ -65,6 +65,7 @@ mod sale_shop;
 mod shop_bundles;
 mod statistics;
 mod tiki;
+mod treasure;
 
 /// Embedded forward-only PostgreSQL migrations.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
