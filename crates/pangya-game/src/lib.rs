@@ -34,7 +34,7 @@ pub use lobby::{
 };
 pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
-    SoloMatchState, SoloStartPlan, deterministic_conditions, retail_hole_wind,
+    SoloMatchState, SoloStartPlan, WindRange, deterministic_conditions, retail_hole_wind,
 };
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
@@ -994,6 +994,8 @@ impl RetailItemUses {
 struct RetailHoleAtmosphere {
     weather: RetailWeather,
     seed: pangya_domain::MatchSeed,
+    /// The strengths the room's artifact or Grand Prix rule allows.
+    wind_range: WindRange,
 }
 
 /// Connection-local order state for a retail stroke's opaque wire phases.
@@ -1055,6 +1057,8 @@ struct ConnectionStrokeContext {
     match_id: MatchId,
     roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
+    /// The strengths the room's artifact allows, for every later hole's wind.
+    wind_range: WindRange,
     /// One-based hole whose opening frame was last emitted.
     hole: u8,
     /// The participant this connection was last told owns the turn, so a handover can name
@@ -6212,6 +6216,7 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
+                                wind_range: self.retail_wind_range(connection_id).await,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6344,6 +6349,7 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
+                                wind_range: self.retail_wind_range(connection_id).await,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
@@ -6355,6 +6361,7 @@ where
                         match_id: begin.match_id(),
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
+                        wind_range: atmosphere.wind_range,
                         hole: 1,
                         active: None,
                     });
@@ -6380,6 +6387,7 @@ where
                             RetailHoleAtmosphere {
                                 weather: retail_weather(weather),
                                 seed: context.seed,
+                                wind_range: context.wind_range,
                             },
                             hole,
                         )
@@ -6963,6 +6971,8 @@ where
                     match_id: begin.match_id(),
                     roster,
                     seed: begin.seed(),
+                    // The synthetic M6 client never receives a retail `0x005B`.
+                    wind_range: WindRange::RETAIL_DEFAULT,
                     hole: 1,
                     active: None,
                 });
@@ -7389,6 +7399,27 @@ where
         }
     }
 
+    /// The wind strengths this connection's room draws from: its artifact, or for a Grand
+    /// Prix room the event's rule, which the room stores in the same field.
+    ///
+    /// Ordinary rooms cannot select an artifact yet (#132), so today only Grand Prix rules
+    /// narrow the range. SuperSS-Dev also caps rooms in rookie channels at 1–5 m
+    /// (`GAME/course.cpp:418-419`), but this server's channels carry no rookie restriction
+    /// yet (#133), so that input is always off.
+    async fn retail_wind_range(&self, connection_id: PlayerConnectionId) -> WindRange {
+        match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => {
+                let profile = snapshot.summary().profile();
+                WindRange::for_room(profile.artifact_id, profile.grand_prix.is_some(), false)
+            }
+            _ => WindRange::RETAIL_DEFAULT,
+        }
+    }
+
     /// Builds a deterministic full-course hole order for the retail card.
     ///
     /// Front/back use the contiguous ranges from the retail UI. RandomStart is a deterministic
@@ -7465,6 +7496,7 @@ where
             hole_mode,
             weather,
             seed,
+            wind_range,
             shot_timer,
             game_timer,
             grand_prix,
@@ -7559,7 +7591,11 @@ where
             )
             .await?;
         }
-        Ok(RetailHoleAtmosphere { weather, seed })
+        Ok(RetailHoleAtmosphere {
+            weather,
+            seed,
+            wind_range,
+        })
     }
 
     /// Sends the three voice and effect rate tables that follow `0x0053`.
@@ -7585,9 +7621,14 @@ where
         atmosphere: RetailHoleAtmosphere,
         hole: u8,
     ) -> Result<(), GameRuntimeError> {
-        let RetailHoleAtmosphere { weather, seed } = atmosphere;
+        let RetailHoleAtmosphere {
+            weather,
+            seed,
+            wind_range,
+        } = atmosphere;
         self.send(framed, &RetailHoleWeather { weather }).await?;
-        self.send(framed, &retail_hole_wind_frame(seed, hole)).await
+        self.send(framed, &retail_hole_wind_frame(seed, hole, wind_range))
+            .await
     }
 
     /// Puts the durable settlement of a two-player hole on a retail client's results screen.
@@ -15334,8 +15375,12 @@ const fn retail_weather(weather: pangya_domain::Weather) -> RetailWeather {
 /// Strength and heading are already in the wire's units — zero-based strength (`0` is 1 m) and
 /// 255ths of a turn — exactly as SuperSS-Dev writes them (`GAME/versus_base.cpp:237-243`,
 /// `GAME/tourney_base.cpp:220-225`). No metre or degree conversion happens here.
-fn retail_hole_wind_frame(seed: pangya_domain::MatchSeed, hole: u8) -> RetailHoleWind {
-    let wind = retail_hole_wind(seed, hole);
+fn retail_hole_wind_frame(
+    seed: pangya_domain::MatchSeed,
+    hole: u8,
+    range: WindRange,
+) -> RetailHoleWind {
+    let wind = retail_hole_wind(seed, hole, range);
     RetailHoleWind {
         strength: wind.strength(),
         direction: u16::from(wind.heading()),
@@ -15445,6 +15490,7 @@ struct RetailHoleIntro {
     hole_mode: u8,
     weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
+    wind_range: WindRange,
     shot_timer: Duration,
     game_timer: Duration,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
@@ -16565,7 +16611,7 @@ mod tests {
 
     fn hole_wind_bytes(seed: pangya_domain::MatchSeed, hole: u8) -> Vec<u8> {
         encode_packet_payload(
-            &retail_hole_wind_frame(seed, hole),
+            &retail_hole_wind_frame(seed, hole, WindRange::RETAIL_DEFAULT),
             &CompatibilityProfile::US_852,
         )
         .expect("encode 0x005b")
@@ -16577,10 +16623,27 @@ mod tests {
     #[test]
     fn hole_wind_frame_matches_the_reference_layout_for_a_known_seed() {
         let seed = pangya_domain::MatchSeed::new([7; 32]);
-        let wind = retail_hole_wind(seed, 1);
+        let wind = retail_hole_wind(seed, 1, WindRange::RETAIL_DEFAULT);
         // Pinned so a change to the draw is a visible decision: 3 m, heading 95/255.
         assert_eq!((wind.strength(), wind.heading()), (2, 95));
         assert_eq!(hole_wind_bytes(seed, 1), [2, 0, 95, 0, 1]);
+    }
+
+    /// A Grand Prix super-wind rule reaches the wire as SuperSS's `{ 9, 15 }` range.
+    #[test]
+    fn hole_wind_frame_carries_a_grand_prix_super_wind() {
+        let range = WindRange::for_room(match_state::GRAND_PRIX_RULE_SUPER_WIND, true, false);
+        for byte in 0..32_u8 {
+            let seed = pangya_domain::MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                let bytes = encode_packet_payload(
+                    &retail_hole_wind_frame(seed, hole, range),
+                    &CompatibilityProfile::US_852,
+                )
+                .expect("encode 0x005b");
+                assert!((9..15).contains(&bytes[0]), "{:?}", bytes.as_slice());
+            }
+        }
     }
 
     #[test]
