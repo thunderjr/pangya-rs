@@ -110,10 +110,15 @@ pub struct RetailEquippedCard {
     pub character_id: u32,
     /// Card catalog id.
     pub card_type_id: u32,
-    /// Slot 1–12.
+    /// Slot 1–12; zero for a special card.
     pub slot: u32,
-    /// Card kind number: 0 character, 1 caddie, 5 NPC.
+    /// Card kind number: 0 character, 1 caddie, 2 special, 5 NPC.
     pub kind: u32,
+    /// Effect type and amount; zero for a slotted card, as the official server sends them.
+    pub effect: (u32, u32),
+    /// When a special card's effect started and runs out, Unix seconds; `None` for a slotted
+    /// card, which writes both `SYSTEMTIME`s as zero.
+    pub window: Option<(i64, i64)>,
 }
 
 /// Equipped and timed cards, server opcode `0x0137`.
@@ -151,10 +156,16 @@ impl EncodePacket for RetailEquippedCards {
             writer.u32_le(card.card_type_id);
             writer.u32_le(card.character_type_id);
             writer.u32_le(card.character_id);
-            writer.u32_le(0);
-            writer.u32_le(0);
+            writer.u32_le(card.effect.0);
+            writer.u32_le(card.effect.1);
             writer.u32_le(card.slot);
-            writer.bytes(&[0; 32]);
+            match card.window {
+                Some((started, expires)) => {
+                    writer.bytes(&crate::packed_system_time(started, 0));
+                    writer.bytes(&crate::packed_system_time(expires, 0));
+                }
+                None => writer.bytes(&[0; 32]),
+            }
             writer.u32_le(card.kind);
             writer.u8(1);
         }
@@ -343,6 +354,142 @@ impl EncodePacket for RetailCardItemsUpdate {
         for item in &self.items {
             item.encode(writer);
         }
+        Ok(())
+    }
+}
+
+/// Use a special card, client opcode `0x00BD`: the card's catalog id.
+///
+/// # Provenance
+///
+/// SuperSS `channel::requestUseCardSpecial` reads one `u32` (`GAME/channel.cpp:13063`); K4T
+/// `CardSystem.PlayerCardSpecial` reads the same (`Functions/CardCoreSystem.cs:370-379`).
+/// PacketDoc has no entry for it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailSpecialCardUse {
+    /// Card catalog id.
+    pub card_type_id: u32,
+}
+
+impl DecodePacket for RetailSpecialCardUse {
+    const OPCODE: u16 = 0x00bd;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        let card_type_id = reader.u32_le()?;
+        if reader.remaining() != 0 {
+            return Err(reader.invalid("special card use has trailing bytes"));
+        }
+        Ok(Self { card_type_id })
+    }
+}
+
+/// SuperSS's refusal when the card id is zero (`GAME/channel.cpp:13073`).
+pub const RETAIL_SPECIAL_CARD_ZERO: u32 = 0x0550_0351;
+/// SuperSS's refusal when the player has no such card (`GAME/channel.cpp:13079-13083`).
+pub const RETAIL_SPECIAL_CARD_NOT_OWNED: u32 = 0x0550_0352;
+/// SuperSS's refusal when the server's `Card.iff` has no such card (`GAME/channel.cpp:13089`).
+pub const RETAIL_SPECIAL_CARD_UNKNOWN: u32 = 0x0550_0353;
+/// SuperSS's refusal when the card is not a special card (`GAME/channel.cpp:13093`).
+pub const RETAIL_SPECIAL_CARD_NOT_SPECIAL: u32 = 0x0550_0354;
+/// SuperSS's refusal for an effect it does not know (`GAME/channel.cpp:13286-13289`).
+pub const RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT: u32 = 0x0550_0355;
+/// SuperSS's generic refusal (`GAME/channel.cpp:13317-13320`).
+pub const RETAIL_SPECIAL_CARD_FAILED: u32 = 0x0550_0350;
+
+/// Result of using a special card, server opcode `0x0160`.
+///
+/// # Provenance
+///
+/// SuperSS (`GAME/channel.cpp:13295-13309`): `u32` status, then on success the used
+/// `CardEquipInfo` head: card id, card type id, the wearing character's type id and id and the
+/// slot (all zero for a special card), `u32 1`, the two `SYSTEMTIME`s and two zero bytes; a
+/// refusal is the status alone. K4T writes the same 62 bytes
+/// (`Functions/CardCoreSystem.cs:413-421`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetailSpecialCardUseResult {
+    /// The card was used.
+    Used {
+        /// Inventory id of the card row used.
+        inventory_id: u32,
+        /// Card catalog id.
+        card_type_id: u32,
+        /// When the timed effect started and runs out, Unix seconds; `None` for a card that
+        /// paid out at once, whose dates SuperSS leaves zero.
+        window: Option<(i64, i64)>,
+    },
+    /// Refused with this status.
+    Refused(u32),
+}
+
+impl EncodePacket for RetailSpecialCardUseResult {
+    const OPCODE: u16 = 0x0160;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        match *self {
+            Self::Used {
+                inventory_id,
+                card_type_id,
+                window,
+            } => {
+                writer.u32_le(0);
+                writer.u32_le(inventory_id);
+                writer.u32_le(card_type_id);
+                writer.u32_le(0);
+                writer.u32_le(0);
+                writer.u32_le(0);
+                writer.u32_le(1);
+                match window {
+                    Some((started, expires)) => {
+                        writer.bytes(&crate::packed_system_time(started, 0));
+                        writer.bytes(&crate::packed_system_time(expires, 0));
+                    }
+                    None => writer.bytes(&[0; 32]),
+                }
+                writer.u16_le(0);
+            }
+            Self::Refused(status) => writer.u32_le(status),
+        }
+        Ok(())
+    }
+}
+
+/// The player's level and experience, server opcode `0x01D9`.
+///
+/// # Provenance
+///
+/// SuperSS `player::addExp` sends it after experience from outside a match: `u32` level, `u32`
+/// experience (`SESSION/player.cpp:192-198`); K4T `SendExp` writes the same
+/// (`Client/GPlayerPackets.cs:375-385`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailExperienceUpdate {
+    /// Level.
+    pub level: u32,
+    /// Experience.
+    pub experience: u32,
+}
+
+impl EncodePacket for RetailExperienceUpdate {
+    const OPCODE: u16 = 0x01d9;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.level);
+        writer.u32_le(self.experience);
         Ok(())
     }
 }
@@ -673,5 +820,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn special_card_use_reads_one_card_id() {
+        let request = decode_packet_payload::<RetailSpecialCardUse>(
+            &0x7c80_0003_u32.to_le_bytes(),
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .expect("decode");
+        assert_eq!(request.card_type_id, 0x7c80_0003);
+        assert!(
+            decode_packet_payload::<RetailSpecialCardUse>(
+                &[0; 5],
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn special_card_result_is_62_bytes_used_and_4_refused() {
+        let used = encode(&RetailSpecialCardUseResult::Used {
+            inventory_id: 9,
+            card_type_id: 0x7c80_0003,
+            window: Some((1_700_000_000, 1_700_007_200)),
+        });
+        assert_eq!(used.len(), 62);
+        assert_eq!(&used[4..8], &9_u32.to_le_bytes());
+        assert_eq!(&used[24..28], &1_u32.to_le_bytes());
+        assert_eq!(&used[28..44], &crate::packed_system_time(1_700_000_000, 0));
+        assert_eq!(&used[44..60], &crate::packed_system_time(1_700_007_200, 0));
+        assert_eq!(
+            encode(&RetailSpecialCardUseResult::Refused(
+                RETAIL_SPECIAL_CARD_NOT_OWNED
+            )),
+            RETAIL_SPECIAL_CARD_NOT_OWNED.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn running_special_card_lists_its_effect_and_dates() {
+        let listed = encode(&RetailEquippedCards {
+            cards: vec![RetailEquippedCard {
+                character_type_id: 0,
+                character_id: 0,
+                card_type_id: 0x7c80_0003,
+                slot: 0,
+                kind: 2,
+                effect: (2, 10),
+                window: Some((1_700_000_000, 1_700_007_200)),
+            }],
+        });
+        assert_eq!(listed.len(), 2 + 65);
+        let entry = &listed[2..];
+        assert_eq!(&entry[16..24], &[2, 0, 0, 0, 10, 0, 0, 0]);
+        assert_eq!(&entry[28..44], &crate::packed_system_time(1_700_000_000, 0));
+        assert_eq!(&entry[60..64], &2_u32.to_le_bytes());
     }
 }

@@ -27,25 +27,14 @@ pub const MAX_SOLO_STROKES: u8 = 30;
 /// 151, and 360 for weather, speed tenths, and angle degrees respectively. The small modulo bias
 /// is intentional and must not be replaced by distribution helpers whose extraction may change.
 ///
+/// These persisted conditions are not what a retail client is shown: its per-hole wind comes
+/// from [`retail_hole_wind`].
+///
 /// # Errors
 /// Returns [`SoloMatchError::DeterministicConditionsInvariant`] if the fixed reductions no longer
 /// satisfy the checked wind domain bounds.
 pub fn deterministic_conditions(
     seed: MatchSeed,
-) -> Result<(Weather, WindConditions), SoloMatchError> {
-    deterministic_conditions_for_gameplay(seed, false, 1)
-}
-
-/// Derives the wind sent for a retail hole.
-///
-/// PacketDoc/pangbox establish the room's natural-wind flag and the retail capture contract
-/// reports wind strength in `1..=8`; the gameplay references describe natural wind as changing
-/// power while keeping the bearing. Keep the persisted base bearing and derive only the strength
-/// when the room enables the option. The hole ordinal makes the result stable across retries.
-pub fn deterministic_conditions_for_gameplay(
-    seed: MatchSeed,
-    natural_wind: bool,
-    hole: u8,
 ) -> Result<(Weather, WindConditions), SoloMatchError> {
     let mut rng = ChaCha12Rng::from_seed(*seed.as_bytes());
     let weather = match rng.next_u32() % 3 {
@@ -53,22 +42,191 @@ pub fn deterministic_conditions_for_gameplay(
         1 => Weather::Cloudy,
         _ => Weather::Rain,
     };
-    let mut speed_tenths = (rng.next_u32() % 151) as u16;
+    let speed_tenths = (rng.next_u32() % 151) as u16;
     let angle_degrees = (rng.next_u32() % 360) as u16;
-    if natural_wind {
-        // Reference gameplay reports natural wind as a power change, not a bearing change.
-        // Consume a hole-specific value so each card entry is deterministic and distinct.
-        for _ in 1..hole {
-            let _ = rng.next_u32();
-        }
-        speed_tenths = (((rng.next_u32() % 8) + 1) * 10) as u16;
-    }
     // Both modulo ranges are subsets of the current domain constructor bounds. Propagate an
     // explicit invariant failure rather than silently substituting different persisted input if
     // those bounds ever change.
     let wind = WindConditions::new(speed_tenths, angle_degrees)
         .map_err(|_| SoloMatchError::DeterministicConditionsInvariant)?;
     Ok((weather, wind))
+}
+
+/// Number of retail wind strengths a hole is drawn from: wire `0..=8`, shown as 1–9 m.
+///
+/// SuperSS-Dev `GAME/course.cpp:35` defaults `m_wind_range` to `{ 0, 9 }` and
+/// `Course::shuffleWind` (`GAME/course.cpp:128-151`) draws `range[0] + rand % (range[1] -
+/// range[0])`. The value is zero-based: `GAME/versus_base.cpp:360` logs it as `wind + 1` metres,
+/// and the Grand Prix "only 1 m" rule (`GAME/course.cpp:391`) narrows the range to `{ 0, 1 }`.
+pub const RETAIL_WIND_STRENGTHS: u8 = 9;
+/// Number of retail wind headings: wire `0..=254`, a fraction of a full turn, not degrees.
+///
+/// SuperSS-Dev `TYPE/hole_type.hpp:22` sets `LIMIT_DEGREE = 255` and `Course::shuffleWind`
+/// draws `rand % LIMIT_DEGREE` (`GAME/course.cpp:148`); pangbox draws `rand.Intn(256)`
+/// (`game/room/room.go:905`). Both put the value straight into `0x005B`'s `u16`.
+pub const RETAIL_WIND_HEADINGS: u8 = 255;
+
+/// Orchid Blossom artifact: wind of 1–8 m (SuperSS-Dev `GAME/course.cpp:20`, `:365-367`).
+pub const ARTIFACT_ORCHID_BLOSSOM: u32 = 0x1A00_01A4;
+/// Penne Abacus artifact: odd wind only (`GAME/course.cpp:21`, `:368-370`).
+pub const ARTIFACT_PENNE_ABACUS: u32 = 0x1A00_01A6;
+/// Titan Windmill artifact: even wind only (`GAME/course.cpp:22`, `:371-373`).
+pub const ARTIFACT_TITAN_WINDMILL: u32 = 0x1A00_01A8;
+/// Grand Prix rule: every hole blows 1 m (`GAME/course.cpp:24`, `:390-392`).
+pub const GRAND_PRIX_RULE_ONLY_1M: u32 = 0x1A00_0265;
+/// Grand Prix rule: super wind of 10–15 m (`GAME/course.cpp:25`, `:393-396`).
+pub const GRAND_PRIX_RULE_SUPER_WIND: u32 = 0x1A00_0266;
+/// Grand Prix rule: wind of 3–5 m (`GAME/course.cpp:28`, `:400-403`).
+pub const GRAND_PRIX_RULE_WIND_3M_TO_5M: u32 = 0x1A00_028F;
+/// Grand Prix rule: wind of 7–9 m (`GAME/course.cpp:29`, `:404-406`).
+pub const GRAND_PRIX_RULE_WIND_7M_TO_9M: u32 = 0x1A00_0290;
+
+/// Which displayed wind strengths (`strength + 1` metres) a range keeps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum WindParity {
+    #[default]
+    Any,
+    /// Odd metres only (`m_wind_flag == 1`).
+    Odd,
+    /// Even metres only (`m_wind_flag == 2`).
+    Even,
+}
+
+/// The zero-based wind strengths one room's holes are drawn from.
+///
+/// A port of SuperSS-Dev `Course::init_hole` (`GAME/course.cpp:364-418`) and
+/// `Course::shuffleWind` (`:128-151`). Strengths run from `low` up to, not including, `high`,
+/// optionally restricted to odd or even metres.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindRange {
+    low: u8,
+    high: u8,
+    parity: WindParity,
+}
+
+impl Default for WindRange {
+    fn default() -> Self {
+        Self::RETAIL_DEFAULT
+    }
+}
+
+impl WindRange {
+    /// 1–9 m, any strength: SuperSS-Dev `m_wind_range{ 0, 9 }` (`GAME/course.cpp:35`).
+    pub const RETAIL_DEFAULT: Self = Self {
+        low: 0,
+        high: RETAIL_WIND_STRENGTHS,
+        parity: WindParity::Any,
+    };
+
+    /// The range a room's holes are drawn from.
+    ///
+    /// `artifact_id` is the room's artifact, which for a Grand Prix room is the event's rule
+    /// (SuperSS-Dev `GAME/channel.cpp:4491` stores `gp->rule` as the room's artifact, and so
+    /// does this server). The artifact applies first; a Grand Prix rule then overrides it; a
+    /// room outside a Grand Prix in a rookie channel is capped at 1–5 m instead
+    /// (`GAME/course.cpp:418-419`, fed from `GAME/channel.cpp:981-983`).
+    #[must_use]
+    pub const fn for_room(artifact_id: u32, grand_prix: bool, rookie_channel: bool) -> Self {
+        let mut range = Self::RETAIL_DEFAULT;
+        match artifact_id {
+            ARTIFACT_ORCHID_BLOSSOM => range.high = 8,
+            ARTIFACT_PENNE_ABACUS => range.parity = WindParity::Odd,
+            ARTIFACT_TITAN_WINDMILL => range.parity = WindParity::Even,
+            _ => {}
+        }
+        if grand_prix {
+            match artifact_id {
+                GRAND_PRIX_RULE_ONLY_1M => range.high = 1,
+                GRAND_PRIX_RULE_SUPER_WIND => {
+                    range.low = 9;
+                    range.high = 15;
+                }
+                GRAND_PRIX_RULE_WIND_3M_TO_5M => {
+                    range.low = 2;
+                    range.high = 5;
+                }
+                GRAND_PRIX_RULE_WIND_7M_TO_9M => range.low = 6,
+                _ => {}
+            }
+        } else if rookie_channel {
+            range.high = 5;
+        }
+        range
+    }
+
+    /// Whether `strength` (zero-based) can be drawn from this range.
+    #[must_use]
+    pub const fn contains(self, strength: u8) -> bool {
+        if strength < self.low || strength >= self.high {
+            return false;
+        }
+        // The client shows `strength + 1` metres; `shuffleWind` redraws until that is odd or
+        // even (`GAME/course.cpp:134-139`).
+        match self.parity {
+            WindParity::Any => true,
+            WindParity::Odd => strength.is_multiple_of(2),
+            WindParity::Even => !strength.is_multiple_of(2),
+        }
+    }
+
+    /// Picks the `index % count`-th allowed strength, which is uniform over the allowed set
+    /// just as SuperSS's redraw loop is. Falls back to the lowest strength if the range is
+    /// ever empty, which no reference combination produces.
+    fn pick(self, index: u32) -> u8 {
+        let allowed = || (self.low..self.high).filter(|strength| self.contains(*strength));
+        let count = allowed().count();
+        let Ok(count) = u32::try_from(count) else {
+            return self.low;
+        };
+        if count == 0 {
+            return self.low;
+        }
+        allowed().nth((index % count) as usize).unwrap_or(self.low)
+    }
+}
+
+/// The wind one hole of a retail card is played under, in `0x005B`'s own units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HoleWindDraw {
+    strength: u8,
+    heading: u8,
+}
+
+impl HoleWindDraw {
+    /// Zero-based wind strength; the client shows `strength + 1` metres.
+    #[must_use]
+    pub const fn strength(self) -> u8 {
+        self.strength
+    }
+
+    /// Bearing in 255ths of a turn.
+    #[must_use]
+    pub const fn heading(self) -> u8 {
+        self.heading
+    }
+}
+
+/// First `ChaCha` stream used for per-hole wind; stream zero belongs to
+/// [`deterministic_conditions`] and must stay untouched.
+const RETAIL_WIND_STREAM_BASE: u64 = 0x5749_4e44_0000_0000;
+
+/// Draws the wind for one hole of a retail card.
+///
+/// Every reference server draws a fresh strength and bearing for each hole
+/// (SuperSS-Dev `GAME/course.cpp:520-526` calls `shuffleWind` once per hole; pangbox draws in
+/// every `startHole`, `game/room/room.go:901-906`). The draw is keyed by the match seed and the
+/// one-based hole, so every player in a match — and a hole re-sent after a reconnect — sees the
+/// same wind, while different holes are independent. Natural wind does not change the draw:
+/// SuperSS only uses that room flag for the client's wind-rose display and map statistics
+/// (`GAME/channel.cpp:1478-1481`, `GAME/game.cpp:1811-1824`). `range` narrows the strength as
+/// the room's artifact, Grand Prix rule or channel requires.
+#[must_use]
+pub fn retail_hole_wind(seed: MatchSeed, hole: u8, range: WindRange) -> HoleWindDraw {
+    let mut rng = ChaCha12Rng::from_seed(*seed.as_bytes());
+    rng.set_stream(RETAIL_WIND_STREAM_BASE | u64::from(hole));
+    let strength = range.pick(rng.next_u32());
+    let heading = (rng.next_u32() % u32::from(RETAIL_WIND_HEADINGS)) as u8;
+    HoleWindDraw { strength, heading }
 }
 
 /// Immutable, checked reservation used before calling `MatchRepository::begin_solo`.
@@ -633,19 +791,189 @@ mod tests {
         CatalogFingerprint, CourseId, MatchPlan, MatchResultKey, ServerBalances, SoloReward,
     };
 
-    #[test]
-    fn natural_wind_changes_power_but_keeps_reference_bearing() {
-        let seed = MatchSeed::new([7; 32]);
-        let (_, fixed) = deterministic_conditions_for_gameplay(seed, false, 1).expect("fixed");
-        let (_, natural) = deterministic_conditions_for_gameplay(seed, true, 1).expect("natural");
-        assert_ne!(natural.speed_tenths(), fixed.speed_tenths());
-        assert_eq!(natural.angle_degrees(), fixed.angle_degrees());
-        assert!((10..=80).contains(&natural.speed_tenths()));
-    }
     use pangya_protocol::Lie;
     use uuid::Uuid;
 
     use super::*;
+
+    /// Every strength (shown in metres) a range can draw over many holes.
+    fn drawn_metres(range: WindRange) -> std::collections::BTreeSet<u8> {
+        let mut metres = std::collections::BTreeSet::new();
+        for byte in 0..16_u8 {
+            let seed = MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                metres.insert(retail_hole_wind(seed, hole, range).strength() + 1);
+            }
+        }
+        metres
+    }
+
+    fn metres(values: &[u8]) -> std::collections::BTreeSet<u8> {
+        values.iter().copied().collect()
+    }
+
+    #[test]
+    fn default_room_draws_1_to_9_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(0, false, false)),
+            metres(&[1, 2, 3, 4, 5, 6, 7, 8, 9])
+        );
+    }
+
+    #[test]
+    fn orchid_blossom_draws_1_to_8_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(ARTIFACT_ORCHID_BLOSSOM, false, false)),
+            metres(&[1, 2, 3, 4, 5, 6, 7, 8])
+        );
+    }
+
+    #[test]
+    fn penne_abacus_draws_odd_metres() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(ARTIFACT_PENNE_ABACUS, false, false)),
+            metres(&[1, 3, 5, 7, 9])
+        );
+    }
+
+    #[test]
+    fn titan_windmill_draws_even_metres() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(ARTIFACT_TITAN_WINDMILL, false, false)),
+            metres(&[2, 4, 6, 8])
+        );
+    }
+
+    #[test]
+    fn grand_prix_only_1m_rule_draws_1_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(GRAND_PRIX_RULE_ONLY_1M, true, false)),
+            metres(&[1])
+        );
+    }
+
+    #[test]
+    fn grand_prix_super_wind_rule_draws_10_to_15_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(GRAND_PRIX_RULE_SUPER_WIND, true, false)),
+            metres(&[10, 11, 12, 13, 14, 15])
+        );
+    }
+
+    #[test]
+    fn grand_prix_3m_to_5m_rule_draws_3_to_5_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(
+                GRAND_PRIX_RULE_WIND_3M_TO_5M,
+                true,
+                false
+            )),
+            metres(&[3, 4, 5])
+        );
+    }
+
+    #[test]
+    fn grand_prix_7m_to_9m_rule_draws_7_to_9_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(
+                GRAND_PRIX_RULE_WIND_7M_TO_9M,
+                true,
+                false
+            )),
+            metres(&[7, 8, 9])
+        );
+    }
+
+    #[test]
+    fn grand_prix_without_a_wind_rule_keeps_the_default_range() {
+        assert_eq!(
+            WindRange::for_room(0x1A00_0269, true, false),
+            WindRange::RETAIL_DEFAULT
+        );
+    }
+
+    #[test]
+    fn grand_prix_rule_ids_do_nothing_outside_a_grand_prix() {
+        assert_eq!(
+            WindRange::for_room(GRAND_PRIX_RULE_SUPER_WIND, false, false),
+            WindRange::RETAIL_DEFAULT
+        );
+    }
+
+    #[test]
+    fn rookie_channel_draws_1_to_5_m() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(0, false, true)),
+            metres(&[1, 2, 3, 4, 5])
+        );
+    }
+
+    /// SuperSS applies the rookie cap only in the `else` of the Grand Prix branch.
+    #[test]
+    fn grand_prix_ignores_the_rookie_channel_cap() {
+        assert_eq!(
+            WindRange::for_room(GRAND_PRIX_RULE_SUPER_WIND, true, true),
+            WindRange::for_room(GRAND_PRIX_RULE_SUPER_WIND, true, false)
+        );
+    }
+
+    #[test]
+    fn rookie_channel_with_odd_artifact_draws_odd_metres_up_to_5() {
+        assert_eq!(
+            drawn_metres(WindRange::for_room(ARTIFACT_PENNE_ABACUS, false, true)),
+            metres(&[1, 3, 5])
+        );
+    }
+
+    #[test]
+    fn retail_hole_wind_is_stable_for_one_hole() {
+        let seed = MatchSeed::new([7; 32]);
+        assert_eq!(
+            retail_hole_wind(seed, 3, WindRange::RETAIL_DEFAULT),
+            retail_hole_wind(seed, 3, WindRange::RETAIL_DEFAULT)
+        );
+    }
+
+    #[test]
+    fn retail_hole_wind_stays_in_the_reference_wire_ranges() {
+        for byte in 0..=u8::MAX {
+            let seed = MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                let wind = retail_hole_wind(seed, hole, WindRange::RETAIL_DEFAULT);
+                assert!(wind.strength() < RETAIL_WIND_STRENGTHS, "{wind:?}");
+                assert!(wind.heading() < RETAIL_WIND_HEADINGS, "{wind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn retail_hole_wind_covers_every_strength_and_many_headings_across_holes() {
+        let mut strengths = [false; RETAIL_WIND_STRENGTHS as usize];
+        let mut headings = [false; RETAIL_WIND_HEADINGS as usize];
+        for byte in 0..16_u8 {
+            let seed = MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                let wind = retail_hole_wind(seed, hole, WindRange::RETAIL_DEFAULT);
+                strengths[usize::from(wind.strength())] = true;
+                headings[usize::from(wind.heading())] = true;
+            }
+        }
+        assert!(strengths.iter().all(|seen| *seen), "{strengths:?}");
+        let seen = headings.iter().filter(|seen| **seen).count();
+        assert!(seen > 150, "only {seen} headings in 288 holes");
+    }
+
+    #[test]
+    fn retail_hole_wind_differs_between_the_holes_of_one_card() {
+        let seed = MatchSeed::new([42; 32]);
+        let card: Vec<_> = (1..=18)
+            .map(|hole| retail_hole_wind(seed, hole, WindRange::RETAIL_DEFAULT))
+            .collect();
+        let strengths: std::collections::BTreeSet<_> = card.iter().map(|w| w.strength()).collect();
+        let headings: std::collections::BTreeSet<_> = card.iter().map(|w| w.heading()).collect();
+        assert!(strengths.len() >= 5, "{card:?}");
+        assert!(headings.len() >= 15, "{card:?}");
+    }
 
     fn account() -> AccountId {
         AccountId::new(7).unwrap_or_else(|_| unreachable!())

@@ -19,6 +19,10 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod player_level;
+
+pub use player_level::{MAX_PLAYER_LEVEL, PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
+
 /// Failure converting a database or external identifier into a domain ID.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum IdError {
@@ -548,8 +552,16 @@ pub struct Profile {
     pub pang: u64,
     /// Nonnegative point balance.
     pub points: u64,
-    /// Nonnegative experience.
+    /// Nonnegative lifetime experience total.
     pub experience: u64,
+}
+
+impl Profile {
+    /// The level this profile's experience reaches.
+    #[must_use]
+    pub fn level(&self) -> PlayerLevel {
+        PlayerLevel::from_total_experience(self.experience)
+    }
 }
 
 /// Authentication projection loaded by normalized username.
@@ -1144,6 +1156,65 @@ pub struct CardSlotChanged {
     pub card: CardStack,
     /// The tool row after one unit was used, when one was.
     pub tool: Option<CardStack>,
+}
+
+/// What using one special card does, decided by the server from `Card.iff`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecialCardEffect {
+    /// Adds experience now (effect 1).
+    Experience(u32),
+    /// Adds Pang now (effect 4, or the server's draw for effect 17).
+    Pang(u32),
+    /// Starts, renews or extends a timed effect.
+    Timed {
+        /// Effect type, one active card per type.
+        effect: u16,
+        /// Effect amount.
+        amount: u16,
+        /// Minutes it lasts.
+        minutes: u16,
+    },
+}
+
+/// Use one owned special card (client `0x00BD`), once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialCardUse {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The card used.
+    pub card_type_id: ItemTypeId,
+    /// Its effect.
+    pub effect: SpecialCardEffect,
+}
+
+/// A special card's timed effect that is running.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveSpecialCard {
+    /// Card catalog id.
+    pub card_type_id: ItemTypeId,
+    /// Effect type.
+    pub effect: u16,
+    /// Effect amount.
+    pub amount: u16,
+    /// When it was last started, Unix seconds.
+    pub started_at: i64,
+    /// When it runs out, Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Durable result of using one special card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialCardUsed {
+    /// The card row after one unit was used.
+    pub card: CardStack,
+    /// The timed effect as it now runs, for a timed card.
+    pub timed: Option<ActiveSpecialCard>,
+    /// Pang balance afterwards.
+    pub pang: u64,
+    /// Experience total afterwards.
+    pub experience: u64,
 }
 
 /// Exchange three owned cards and a Pang fee for one new card, once per operation.
@@ -3006,6 +3077,7 @@ pub struct StrokePlayerCommit {
     strokes: u16,
     place: StrokePlace,
     completion: StrokeCompletion,
+    finished_card: bool,
 }
 
 impl StrokePlayerCommit {
@@ -3033,8 +3105,40 @@ impl StrokePlayerCommit {
                 strokes,
                 place,
                 completion,
+                finished_card: false,
             })
         }
+    }
+
+    /// Marks a player who walked away after finishing the whole card: still a quit, with no
+    /// Pang or experience, but the card's score stands.
+    ///
+    /// SuperSS-Dev counts leaving an unfinished versus as a quit even when the player already
+    /// holed the last hole (`Game Server/GAME/versus.cpp:98-160`), zeroes its Pang
+    /// (`GAME/game.cpp:1310-1313`) and still saves its score (`:1329`).
+    ///
+    /// # Errors
+    /// Returns [`MatchValueError::InvalidStrokeSettlement`] unless the completion is a direct
+    /// forfeit (give-up, disconnect or turn timeout) with at least one stroke.
+    pub const fn with_finished_card(mut self) -> Result<Self, MatchValueError> {
+        if self.strokes == 0
+            || !matches!(
+                self.completion,
+                StrokeCompletion::GiveUp
+                    | StrokeCompletion::Disconnect
+                    | StrokeCompletion::TurnTimeout
+            )
+        {
+            return Err(MatchValueError::InvalidStrokeSettlement);
+        }
+        self.finished_card = true;
+        Ok(self)
+    }
+
+    /// Whether this forfeiter had finished the whole card before leaving.
+    #[must_use]
+    pub const fn finished_card(self) -> bool {
+        self.finished_card
     }
     /// Captured participant authority.
     #[must_use]
@@ -3237,6 +3341,24 @@ pub fn synthetic_stroke_reward_v1(
         reward.pang(),
         reward.experience(),
     ))
+}
+
+/// The `stroke-two-v1` reward for one settled player.
+///
+/// As [`synthetic_stroke_reward_v1`], except that a forfeiter who had finished the whole card
+/// ([`StrokePlayerCommit::finished_card`]) keeps the card's score while still earning nothing.
+///
+/// # Errors
+/// Returns [`MatchValueError::ArithmeticOverflow`] from checked score math.
+pub fn synthetic_stroke_player_reward_v1(
+    config: MatchPlan,
+    player: StrokePlayerCommit,
+) -> Result<StrokeReward, MatchValueError> {
+    if player.finished_card() {
+        let score = synthetic_solo_reward_v1(config, StrokeCount::new(player.strokes())?)?.score();
+        return Ok(StrokeReward::from_persisted(Some(score), 0, 0));
+    }
+    synthetic_stroke_reward_v1(config, player.strokes(), player.completion())
 }
 
 /// Exact persisted result for one participant, including its own post-commit balances.
@@ -4228,7 +4350,8 @@ pub struct AdminAccountSummary {
     pub role: AccountRole,
     /// Progress through first-login setup.
     pub setup_state: SetupState,
-    /// Rank. There is no separate level column; the retail wire hardcodes level 1.
+    /// Persisted player level (`profiles.rank`), kept equal to the level [`PlayerLevel`]
+    /// derives from `experience`.
     pub rank: u32,
     /// Accumulated experience.
     pub experience: u64,
@@ -4939,6 +5062,26 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))
+    }
+
+    /// Uses one special card, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn use_special_card(
+        &self,
+        _request: SpecialCardUse,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<SpecialCardUsed>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// The account's special-card effects that have not run out. Repositories without durable
+    /// inventory have none.
+    fn active_special_cards(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<ActiveSpecialCard>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     /// Plays Papel once, or exactly replays the committed result. Repositories without durable
@@ -7148,12 +7291,20 @@ pub struct MemberCard {
     pub club_set_iff_id: u32,
     /// Equipped ball's catalog id.
     pub comet_iff_id: u32,
-    /// Accumulated experience.
+    /// Lifetime experience total.
     pub experience: u32,
     /// Pang balance.
     pub pang: u64,
     /// Equipped character's durable stat levels and mastery.
     pub character_progress: CharacterProgress,
+}
+
+impl MemberCard {
+    /// The level this member's experience reaches.
+    #[must_use]
+    pub fn level(&self) -> PlayerLevel {
+        PlayerLevel::from_total_experience(u64::from(self.experience))
+    }
 }
 
 /// Immutable public member projection.
@@ -7619,6 +7770,44 @@ mod tests {
             ChatText::parse(&"é".repeat(65)),
             Err(RoomValueError::InvalidLength)
         );
+    }
+
+    #[test]
+    fn a_finished_card_quit_keeps_its_score_and_earns_nothing() {
+        let config = MatchPlan::with_holes(CourseId::new(7).expect("course"), 2, 0, 4)
+            .expect("configuration");
+        let participant = StrokeParticipant::new(
+            AccountId::new(1).expect("account"),
+            StrokeRosterOrder::First,
+            MatchResultKey::new(Uuid::from_u128(9)),
+        );
+        let quit = |strokes, completion| {
+            StrokePlayerCommit::new(participant, strokes, StrokePlace::Second, completion)
+                .expect("player")
+        };
+        let finished = quit(7, StrokeCompletion::GiveUp)
+            .with_finished_card()
+            .expect("finished card");
+        assert!(finished.finished_card());
+        assert_eq!(
+            synthetic_stroke_player_reward_v1(config, finished),
+            Ok(StrokeReward::from_persisted(Some(-1), 0, 0))
+        );
+        assert_eq!(
+            synthetic_stroke_player_reward_v1(config, quit(7, StrokeCompletion::GiveUp)),
+            Ok(StrokeReward::from_persisted(None, 0, 0))
+        );
+        for refused in [
+            quit(0, StrokeCompletion::Disconnect),
+            quit(7, StrokeCompletion::GameTimeout),
+            quit(7, StrokeCompletion::Holed),
+            quit(7, StrokeCompletion::WinnerByForfeit),
+        ] {
+            assert_eq!(
+                refused.with_finished_card(),
+                Err(MatchValueError::InvalidStrokeSettlement)
+            );
+        }
     }
 
     #[test]

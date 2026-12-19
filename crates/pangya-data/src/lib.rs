@@ -924,6 +924,12 @@ pub const CLIENT_CARD_RECORD_BYTES: usize = 336;
 pub const CLIENT_CARD_RARITY_OFFSET: usize = 0x98;
 /// Book volume (`u16`) in a U.S. `Card.iff` record.
 pub const CLIENT_CARD_VOLUME_OFFSET: usize = 330;
+/// Effect type (`u16`) in a U.S. `Card.iff` record, followed by its amount (`u16`): SuperSS
+/// `Card::Efeito` after `tipo`, `mpet[41]` and `c[5]` (`Projeto IOCP/TYPE/data_iff.h`).
+pub const CLIENT_CARD_EFFECT_OFFSET: usize = 204;
+/// Minutes a timed special card lasts (`u16`) in a U.S. `Card.iff` record: SuperSS
+/// `Card::tempo`, just before the volume.
+pub const CLIENT_CARD_MINUTES_OFFSET: usize = 328;
 
 /// What a card is, from the six bits under its group (SuperSS `Card::CARD_SUB_TYPE`,
 /// `Projeto IOCP/TYPE/data_iff.h:682-689`).
@@ -987,6 +993,13 @@ pub struct CardInfo {
     pub rarity: CardRarity,
     /// Book (pack volume) the card belongs to; 0 for packs and tickets.
     pub volume: u16,
+    /// Effect type, numbered as SuperSS's `requestUseCardSpecial` switch for special cards
+    /// (`GAME/channel.cpp:13125-13227`) and its settlement code for NPC and caddie cards.
+    pub effect: u16,
+    /// Effect amount: a percentage, a stat step or a flat value, depending on the effect.
+    pub effect_amount: u16,
+    /// Minutes a timed special card lasts once used; zero for the rest.
+    pub minutes: u16,
 }
 
 fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
@@ -1001,13 +1014,17 @@ fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
         3 => CardRarity::Secret,
         _ => return None,
     };
-    let volume = record
-        .opaque
-        .get(CLIENT_CARD_VOLUME_OFFSET - base..CLIENT_CARD_VOLUME_OFFSET - base + 2)?;
+    let word = |offset: usize| -> Option<u16> {
+        let bytes = record.opaque.get(offset - base..offset - base + 2)?;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    };
     Some(CardInfo {
         kind: CardKind::from_type_id(type_id)?,
         rarity,
-        volume: u16::from_le_bytes([volume[0], volume[1]]),
+        volume: word(CLIENT_CARD_VOLUME_OFFSET)?,
+        effect: word(CLIENT_CARD_EFFECT_OFFSET)?,
+        effect_amount: word(CLIENT_CARD_EFFECT_OFFSET + 2)?,
+        minutes: word(CLIENT_CARD_MINUTES_OFFSET)?,
     })
 }
 
