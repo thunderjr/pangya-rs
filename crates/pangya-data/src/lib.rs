@@ -593,6 +593,23 @@ pub struct LevelUpPrize {
     pub time: u32,
 }
 
+/// Record width of `TimeLimitItem.iff`: `active:u32, typeid:u32, name[40], icon[40], type:u32,
+/// percent:u32, time:u32` (SuperSS-Dev `IFF::TimeLimitItem`, `Projeto IOCP/TYPE/data_iff.h:
+/// 1652-1661`); the U.S. table holds six such rows.
+pub const CLIENT_TIME_LIMIT_ITEM_RECORD_BYTES: usize = 100;
+
+/// One item buff an item starts when used (`0x00D8`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeLimitItem {
+    /// Buff type: 1 experience %, 2 and 3 experience and Pang %, 4 experience +100 %, 5 Pang
+    /// +100 % (SuperSS `ItemBuff::eTYPE`).
+    pub kind: u32,
+    /// Percentage, for the types that read one.
+    pub percent: u32,
+    /// Minutes the buff lasts.
+    pub minutes: u32,
+}
+
 /// Record width of `ClubSetWorkShopLevelUpLimit.iff`: `tipo, rank, c[5]:u16, option:u16`.
 pub const CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES: usize = 20;
 /// Record width of `ClubSetWorkShopLevelUpProb.iff`: `tipo, c[5]:u32`.
@@ -744,6 +761,9 @@ pub enum CatalogKind {
     /// The items mailed for reaching each level (`LevelUpPrizeItem.iff`, issue #125). Keyed by
     /// level, not by type id, so kept by position.
     LevelUpPrize,
+    /// The buffs usable items start (`TimeLimitItem.iff`, issue #26). Not an item family; kept
+    /// by position and searched by type id.
+    TimeLimitItem,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1586,6 +1606,23 @@ impl Catalog {
         .collect()
     }
 
+    /// The buff `type_id` starts when used (`TimeLimitItem.iff`). SuperSS reads the row whatever
+    /// its `active` field holds (`GAME/channel.cpp:13363-13367`); every U.S. row is zero there.
+    #[must_use]
+    pub fn time_limit_item(&self, type_id: ItemTypeId) -> Option<TimeLimitItem> {
+        let row = self
+            .positional_rows(
+                CatalogKind::TimeLimitItem,
+                CLIENT_TIME_LIMIT_ITEM_RECORD_BYTES,
+            )
+            .find(|row| le_u32(row, 4).ok() == Some(type_id.get()))?;
+        Some(TimeLimitItem {
+            kind: le_u32(row, 88).ok()?,
+            percent: le_u32(row, 92).ok()?,
+            minutes: le_u32(row, 96).ok()?,
+        })
+    }
+
     /// The items mailed for reaching `level` (`LevelUpPrizeItem.iff`): the non-zero entries of
     /// the level's active row, in table order. SuperSS-Dev mails them from `player::addExp`
     /// (`SESSION/player.cpp:128-176`). Empty when the level has no row or no prize.
@@ -2376,7 +2413,8 @@ fn client_definition(
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => return Ok(None),
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::TimeLimitItem => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -2514,6 +2552,7 @@ impl CatalogKind {
                 | Self::GrandPrixSpecialHole
                 | Self::GrandPrixAiOptionalData
                 | Self::LevelUpPrize
+                | Self::TimeLimitItem
         )
     }
 
@@ -2550,7 +2589,8 @@ impl CatalogKind {
             | Self::GrandPrixRankReward
             | Self::GrandPrixSpecialHole
             | Self::GrandPrixAiOptionalData
-            | Self::LevelUpPrize => None,
+            | Self::LevelUpPrize
+            | Self::TimeLimitItem => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -2616,7 +2656,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => &[],
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::TimeLimitItem => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2781,7 +2822,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => return Err(CatalogError::Manifest),
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::TimeLimitItem => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2863,7 +2905,8 @@ fn parse_v2_definition(
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => return Err(CatalogError::Manifest),
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::TimeLimitItem => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -3094,6 +3137,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::GrandPrixSpecialHole => 31,
         CatalogKind::GrandPrixAiOptionalData => 32,
         CatalogKind::LevelUpPrize => 33,
+        CatalogKind::TimeLimitItem => 34,
     }
 }
 

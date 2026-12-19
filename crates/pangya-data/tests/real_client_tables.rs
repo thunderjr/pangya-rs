@@ -53,6 +53,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("GrandPrixSpecialHole.iff", "grand_prix_special_hole"),
     ("GrandPrixAIOptionalData.sff", "grand_prix_ai_optional_data"),
     ("LevelUpPrizeItem.iff", "level_up_prize"),
+    ("TimeLimitItem.iff", "time_limit_item"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -357,6 +358,21 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // Item buffs (#26): the Sweet Yam adds 5 % experience for two hours, the Golden one 50 %.
+    assert_eq!(
+        catalog.time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b3)),
+        Some(pangya_data::TimeLimitItem {
+            kind: 1,
+            percent: 5,
+            minutes: 120
+        })
+    );
+    assert_eq!(
+        catalog
+            .time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b4))
+            .map(|row| row.percent),
+        Some(50)
+    );
     assert_eq!(catalog.level_up_prizes(70)[0].quantity, 1_000_000);
     let golfers = catalog.grand_prix_golfers();
     assert_eq!(golfers.len(), 990);

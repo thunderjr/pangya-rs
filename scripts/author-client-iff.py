@@ -175,8 +175,11 @@ SERVER_TABLE_KINDS = {
     "GrandPrixAIOptionalData.sff": "grand_prix_ai_optional_data",
     # Level-up prizes (issue #125): the items mailed for each level reached (SuperSS-Dev
     # `player::addExp`, `SESSION/player.cpp:128-176`). Keyed by level, kept by position.
-    # Thirty-three tables in all, under the server's 48-file bound.
     "LevelUpPrizeItem.iff": "level_up_prize",
+    # Item buffs (issue #26): what a usable item starts and for how long (SuperSS-Dev
+    # `channel::requestUseItemBuff`). Kept by position, searched by type id. Thirty-four tables
+    # in all, under the server's 48-file bound.
+    "TimeLimitItem.iff": "time_limit_item",
 }
 
 
