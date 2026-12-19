@@ -38,7 +38,7 @@ use pangya_domain::{
     SetupState, SoloMatchResult, StarterGrant, StarterKey, StorageFault, StorageFaulted,
     StorageObserver, StrokeCompletion, StrokeCount, StrokeMatchResult, StrokePlace,
     StrokePlayerCommit, StrokePlayerResult, StrokeReward, StrokeRosterOrder, StrokeSeats, Weather,
-    WindConditions, synthetic_solo_reward_v1, synthetic_stroke_reward_v1,
+    WindConditions, synthetic_solo_reward_v1, synthetic_stroke_player_reward_v1,
 };
 use sqlx::{
     FromRow, PgPool, Postgres, Row, Transaction,
@@ -1587,9 +1587,8 @@ impl PgRepository {
                 .get(&account_id)
                 .copied()
                 .ok_or(MatchRepositoryError::CorruptData)?;
-            let reward =
-                synthetic_stroke_reward_v1(request.config(), player.strokes(), player.completion())
-                    .map_err(|_| MatchRepositoryError::CorruptData)?;
+            let reward = synthetic_stroke_player_reward_v1(request.config(), *player)
+                .map_err(|_| MatchRepositoryError::CorruptData)?;
             let new_pang = checked_balance_add(old_pang, reward.pang())?;
             let new_experience = checked_balance_add(old_experience, reward.experience())?;
             let pang_delta =
@@ -3755,7 +3754,7 @@ struct CharacterRow {
 /// level beside the experience (SuperSS-Dev `CmdUpdateLevelAndExp`, `player_info.cpp:2130`;
 /// K4T `EXPCoreSystem.cs:69`); here it is kept equal to what the total derives, so readers
 /// may use either.
-fn persisted_level(experience: i64) -> i32 {
+pub(crate) fn persisted_level(experience: i64) -> i32 {
     i32::from(PlayerLevel::from_total_experience(u64::try_from(experience).unwrap_or(0)).level)
 }
 
@@ -4129,6 +4128,14 @@ fn persisted_stroke_result(
             completion,
         )
         .map_err(|_| MatchRepositoryError::CorruptData)?;
+        // A forfeit with a score is a player who finished the card before leaving.
+        let input = if completion.is_forfeit() && persisted.score.is_some() {
+            input
+                .with_finished_card()
+                .map_err(|_| MatchRepositoryError::CorruptData)?
+        } else {
+            input
+        };
         if persisted.quit != completion.is_forfeit() {
             return Err(MatchRepositoryError::CorruptData);
         }
@@ -4146,7 +4153,7 @@ fn persisted_stroke_result(
             )?,
         );
         if reward
-            != synthetic_stroke_reward_v1(config, input.strokes(), completion)
+            != synthetic_stroke_player_reward_v1(config, input)
                 .map_err(|_| MatchRepositoryError::CorruptData)?
         {
             return Err(MatchRepositoryError::CorruptData);
@@ -4188,6 +4195,8 @@ fn validate_stroke_replay(
                     || persisted.strokes() != input.strokes()
                     || persisted.place() != input.place()
                     || persisted.completion() != input.completion()
+                    || (input.completion().is_forfeit()
+                        && persisted.score().is_some() != input.finished_card())
             })
     {
         return Err(MatchRepositoryError::InputDrift);

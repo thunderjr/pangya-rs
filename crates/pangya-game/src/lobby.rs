@@ -2305,7 +2305,7 @@ mod tests {
     use pangya_domain::{
         AccountId, CatalogFingerprint, CourseId, MatchPlan, MatchSeed, MemberSnapshot, Nickname,
         ServerBalances, StrokeParticipant, StrokePlayerResult, StrokeRosterOrder,
-        synthetic_stroke_reward_v1,
+        synthetic_stroke_player_reward_v1,
     };
     use uuid::Uuid;
 
@@ -3113,9 +3113,8 @@ mod tests {
         );
         let results = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward =
-                synthetic_stroke_reward_v1(commit.config(), input.strokes(), input.completion())
-                    .unwrap_or_else(|_| unreachable!());
+            let reward = synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             StrokePlayerResult::new(input, reward, ServerBalances::from_persisted(100, 100))
         });
         let result = StrokeMatchResult::new(commit.match_id(), commit.result_key(), results);

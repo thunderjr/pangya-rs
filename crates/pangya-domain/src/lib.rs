@@ -1158,6 +1158,65 @@ pub struct CardSlotChanged {
     pub tool: Option<CardStack>,
 }
 
+/// What using one special card does, decided by the server from `Card.iff`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecialCardEffect {
+    /// Adds experience now (effect 1).
+    Experience(u32),
+    /// Adds Pang now (effect 4, or the server's draw for effect 17).
+    Pang(u32),
+    /// Starts, renews or extends a timed effect.
+    Timed {
+        /// Effect type, one active card per type.
+        effect: u16,
+        /// Effect amount.
+        amount: u16,
+        /// Minutes it lasts.
+        minutes: u16,
+    },
+}
+
+/// Use one owned special card (client `0x00BD`), once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialCardUse {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The card used.
+    pub card_type_id: ItemTypeId,
+    /// Its effect.
+    pub effect: SpecialCardEffect,
+}
+
+/// A special card's timed effect that is running.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveSpecialCard {
+    /// Card catalog id.
+    pub card_type_id: ItemTypeId,
+    /// Effect type.
+    pub effect: u16,
+    /// Effect amount.
+    pub amount: u16,
+    /// When it was last started, Unix seconds.
+    pub started_at: i64,
+    /// When it runs out, Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Durable result of using one special card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialCardUsed {
+    /// The card row after one unit was used.
+    pub card: CardStack,
+    /// The timed effect as it now runs, for a timed card.
+    pub timed: Option<ActiveSpecialCard>,
+    /// Pang balance afterwards.
+    pub pang: u64,
+    /// Experience total afterwards.
+    pub experience: u64,
+}
+
 /// Exchange three owned cards and a Pang fee for one new card, once per operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CardExchange {
@@ -2404,6 +2463,7 @@ pub struct SoloMatchResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl SoloMatchResult {
@@ -2427,7 +2487,29 @@ impl SoloMatchResult {
             experience_reward: reward.experience(),
             pang_balance: balances.pang(),
             experience_balance: balances.experience(),
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Match ID.
     #[must_use]
@@ -2964,6 +3046,7 @@ pub struct StrokePlayerCommit {
     strokes: u16,
     place: StrokePlace,
     completion: StrokeCompletion,
+    finished_card: bool,
 }
 
 impl StrokePlayerCommit {
@@ -2991,8 +3074,40 @@ impl StrokePlayerCommit {
                 strokes,
                 place,
                 completion,
+                finished_card: false,
             })
         }
+    }
+
+    /// Marks a player who walked away after finishing the whole card: still a quit, with no
+    /// Pang or experience, but the card's score stands.
+    ///
+    /// SuperSS-Dev counts leaving an unfinished versus as a quit even when the player already
+    /// holed the last hole (`Game Server/GAME/versus.cpp:98-160`), zeroes its Pang
+    /// (`GAME/game.cpp:1310-1313`) and still saves its score (`:1329`).
+    ///
+    /// # Errors
+    /// Returns [`MatchValueError::InvalidStrokeSettlement`] unless the completion is a direct
+    /// forfeit (give-up, disconnect or turn timeout) with at least one stroke.
+    pub const fn with_finished_card(mut self) -> Result<Self, MatchValueError> {
+        if self.strokes == 0
+            || !matches!(
+                self.completion,
+                StrokeCompletion::GiveUp
+                    | StrokeCompletion::Disconnect
+                    | StrokeCompletion::TurnTimeout
+            )
+        {
+            return Err(MatchValueError::InvalidStrokeSettlement);
+        }
+        self.finished_card = true;
+        Ok(self)
+    }
+
+    /// Whether this forfeiter had finished the whole card before leaving.
+    #[must_use]
+    pub const fn finished_card(self) -> bool {
+        self.finished_card
     }
     /// Captured participant authority.
     #[must_use]
@@ -3197,6 +3312,24 @@ pub fn synthetic_stroke_reward_v1(
     ))
 }
 
+/// The `stroke-two-v1` reward for one settled player.
+///
+/// As [`synthetic_stroke_reward_v1`], except that a forfeiter who had finished the whole card
+/// ([`StrokePlayerCommit::finished_card`]) keeps the card's score while still earning nothing.
+///
+/// # Errors
+/// Returns [`MatchValueError::ArithmeticOverflow`] from checked score math.
+pub fn synthetic_stroke_player_reward_v1(
+    config: MatchPlan,
+    player: StrokePlayerCommit,
+) -> Result<StrokeReward, MatchValueError> {
+    if player.finished_card() {
+        let score = synthetic_solo_reward_v1(config, StrokeCount::new(player.strokes())?)?.score();
+        return Ok(StrokeReward::from_persisted(Some(score), 0, 0));
+    }
+    synthetic_stroke_reward_v1(config, player.strokes(), player.completion())
+}
+
 /// Exact persisted result for one participant, including its own post-commit balances.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StrokePlayerResult {
@@ -3209,6 +3342,7 @@ pub struct StrokePlayerResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl StrokePlayerResult {
@@ -3229,7 +3363,29 @@ impl StrokePlayerResult {
             experience_reward: reward.experience,
             pang_balance: balances.pang,
             experience_balance: balances.experience,
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Participant authority.
     #[must_use]
@@ -3276,6 +3432,71 @@ impl StrokePlayerResult {
     pub const fn experience_balance(self) -> u64 {
         self.experience_balance
     }
+}
+
+/// Pang and experience a player's cards add to one settled match, once per match and player.
+///
+/// SuperSS raises the player's rates by an NPC card on the equipped character and by a running
+/// special card (`GAME/game.cpp:2003-2024`) and pays the Pang part as the result's bonus Pang
+/// (`Game::requestCalculePang`, `:1251-1265`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MatchCardBonus {
+    /// Settled match.
+    pub match_id: MatchId,
+    /// The player paid.
+    pub account_id: AccountId,
+    /// Bonus Pang.
+    pub pang: u64,
+    /// Bonus experience.
+    pub experience: u64,
+}
+
+/// Pang % and EXP % a player's cards add on top of a match reward.
+///
+/// This is a multiplier step applied after any reward contract: it takes the contract's settled
+/// Pang and EXP and returns only the bonus, so a reward model can change without touching it.
+/// SuperSS starts each rate at 100 and multiplies the reward by `rate / 100`
+/// (`TYPE/game_type.hpp:552-559`, `GAME/game.cpp:1251-1265`); the part above 100 is the bonus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CardRates {
+    /// Pang percentage added.
+    pub pang_percent: u64,
+    /// EXP percentage added.
+    pub experience_percent: u64,
+}
+
+impl CardRates {
+    /// Bonus `(pang, experience)` on top of a settled reward.
+    #[must_use]
+    pub const fn bonus(self, pang: u64, experience: u64) -> (u64, u64) {
+        (
+            pang.saturating_mul(self.pang_percent) / 100,
+            experience.saturating_mul(self.experience_percent) / 100,
+        )
+    }
+}
+
+/// A paid card bonus and the balances after it, or the stored one on replay.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MatchCardBonusGranted {
+    /// Bonus Pang.
+    pub pang: u64,
+    /// Bonus experience.
+    pub experience: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+    /// Experience total afterwards.
+    pub experience_balance: u64,
+}
+
+impl MatchCardBonusGranted {
+    /// No bonus.
+    pub const NONE: Self = Self {
+        pang: 0,
+        experience: 0,
+        pang_balance: 0,
+        experience_balance: 0,
+    };
 }
 
 /// Exact persisted exactly-two aggregate result in captured roster order.
@@ -4895,6 +5116,38 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: CardSlotChange,
     ) -> RepositoryFuture<'_, Result<EconomyCommit<CardSlotChanged>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Uses one special card, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn use_special_card(
+        &self,
+        _request: SpecialCardUse,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<SpecialCardUsed>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// The account's special-card effects that have not run out. Repositories without durable
+    /// inventory have none.
+    fn active_special_cards(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<ActiveSpecialCard>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Pays one match card bonus, or returns the one already paid for that match and player
+    /// whatever the request now asks; `None` when nothing was or is paid. Repositories without
+    /// durable balances refuse it without mutating.
+    fn grant_match_card_bonus(
+        &self,
+        _request: MatchCardBonus,
+    ) -> RepositoryFuture<'_, Result<Option<MatchCardBonusGranted>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))
@@ -7420,6 +7673,21 @@ pub const fn crate_boundary() -> &'static str {
 }
 
 #[cfg(test)]
+mod card_rate_tests {
+    use super::CardRates;
+
+    #[test]
+    fn card_rates_pay_only_the_part_above_the_reward() {
+        let rates = CardRates {
+            pang_percent: 10,
+            experience_percent: 50,
+        };
+        assert_eq!(rates.bonus(205, 9), (20, 4));
+        assert_eq!(CardRates::default().bonus(205, 9), (0, 0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -7555,6 +7823,44 @@ mod tests {
             ChatText::parse(&"é".repeat(65)),
             Err(RoomValueError::InvalidLength)
         );
+    }
+
+    #[test]
+    fn a_finished_card_quit_keeps_its_score_and_earns_nothing() {
+        let config = MatchPlan::with_holes(CourseId::new(7).expect("course"), 2, 0, 4)
+            .expect("configuration");
+        let participant = StrokeParticipant::new(
+            AccountId::new(1).expect("account"),
+            StrokeRosterOrder::First,
+            MatchResultKey::new(Uuid::from_u128(9)),
+        );
+        let quit = |strokes, completion| {
+            StrokePlayerCommit::new(participant, strokes, StrokePlace::Second, completion)
+                .expect("player")
+        };
+        let finished = quit(7, StrokeCompletion::GiveUp)
+            .with_finished_card()
+            .expect("finished card");
+        assert!(finished.finished_card());
+        assert_eq!(
+            synthetic_stroke_player_reward_v1(config, finished),
+            Ok(StrokeReward::from_persisted(Some(-1), 0, 0))
+        );
+        assert_eq!(
+            synthetic_stroke_player_reward_v1(config, quit(7, StrokeCompletion::GiveUp)),
+            Ok(StrokeReward::from_persisted(None, 0, 0))
+        );
+        for refused in [
+            quit(0, StrokeCompletion::Disconnect),
+            quit(7, StrokeCompletion::GameTimeout),
+            quit(7, StrokeCompletion::Holed),
+            quit(7, StrokeCompletion::WinnerByForfeit),
+        ] {
+            assert_eq!(
+                refused.with_finished_card(),
+                Err(MatchValueError::InvalidStrokeSettlement)
+            );
+        }
     }
 
     #[test]

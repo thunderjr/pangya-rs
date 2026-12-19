@@ -35,7 +35,7 @@ pub use lobby::{
 };
 pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
-    SoloMatchState, SoloStartPlan, deterministic_conditions, retail_hole_wind,
+    SoloMatchState, SoloStartPlan, WindRange, deterministic_conditions, retail_hole_wind,
 };
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
@@ -76,8 +76,9 @@ use pangya_domain::{
     PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
     RetailEquipmentState, RoomError, RoomGrandPrix, RoomId, RoomName, RoomPassword, RoomProfile,
     RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind, ShopOverlay,
-    SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
-    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
+    SoloMatchResult, SourceAddressPrefix, SpecialCardEffect, SpecialCardUse,
+    StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
+    StrokeRosterOrder,
 };
 use pangya_domain::{BoxOpen, MailAttachment};
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
@@ -104,27 +105,29 @@ use pangya_protocol::{
     PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
-    RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailBigPapelPlay, RetailBigPapelPlayed, RetailBoxBalances, RetailBoxOpen, RetailBoxOpened,
-    RetailBoxSpent, RetailBoxSpentItems, RetailCaddie, RetailCard, RetailCardExchange,
-    RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
-    RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
-    RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
-    RetailCardSlotRequest, RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice,
-    RetailChannelJoined, RetailCharacter, RetailCharacterMasteryCardApply,
-    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
-    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
-    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
-    RetailCharacterStatusUpdate, RetailClientException, RetailClubChangeAnnounce,
-    RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
-    RetailContinueAloneAnswer, RetailContinueAloneOffer, RetailCookieBalanceRequest,
-    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
-    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
-    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
-    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
-    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLevelUp,
-    RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RETAIL_RECENT_PLAYERS, RETAIL_SPECIAL_CARD_FAILED, RETAIL_SPECIAL_CARD_NOT_OWNED,
+    RETAIL_SPECIAL_CARD_NOT_SPECIAL, RETAIL_SPECIAL_CARD_UNKNOWN,
+    RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT, RETAIL_SPECIAL_CARD_ZERO, RepairCommitted, RepairRequest,
+    RetailAimRotate, RetailAimRotateRequest, RetailBigPapelPlay, RetailBigPapelPlayed,
+    RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,
+    RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
+    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
+    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
+    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
+    RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
+    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
+    RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
+    RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
+    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCometReliefAnnounce,
+    RetailCometReliefRequest, RetailContinueAloneAnswer, RetailContinueAloneOffer,
+    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
+    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
+    RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
+    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
+    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
     RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
     RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
     RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
@@ -159,29 +162,29 @@ use pangya_protocol::{
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailStanding,
-    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailTeamChat, RetailTeamChatMessage, RetailTurnEnd, RetailTurnStart,
-    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
-    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
-    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
+    RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat, RetailTeamChatMessage,
+    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
+    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
+    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
+    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -996,6 +999,8 @@ impl RetailItemUses {
 struct RetailHoleAtmosphere {
     weather: RetailWeather,
     seed: pangya_domain::MatchSeed,
+    /// The strengths the room's artifact or Grand Prix rule allows.
+    wind_range: WindRange,
 }
 
 /// Connection-local order state for a retail stroke's opaque wire phases.
@@ -1057,6 +1062,8 @@ struct ConnectionStrokeContext {
     match_id: MatchId,
     roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
+    /// The strengths the room's artifact allows, for every later hole's wind.
+    wind_range: WindRange,
     /// One-based hole whose opening frame was last emitted.
     hole: u8,
     /// The participant this connection was last told owns the turn, so a handover can name
@@ -2964,6 +2971,7 @@ where
                                         | <RetailScratchyPlay as DecodePacket>::OPCODE
                                         | <RetailBoxOpen as DecodePacket>::OPCODE
                                         | <RetailCardExchange as DecodePacket>::OPCODE
+                                        | <RetailSpecialCardUse as DecodePacket>::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -5540,6 +5548,7 @@ where
             .stroke_commit(GameCommitObservation::Committed);
         self.observer
             .stroke_commit_identity(committed.match_id(), committed.result_key());
+        let committed = self.with_card_bonuses(committed).await;
         self.lobby
             .apply_stroke_commit_by_room(room_id, committed)
             .await
@@ -5547,6 +5556,105 @@ where
         self.observer
             .stroke_match_event(GameMatchObservation::Finished);
         Ok(())
+    }
+
+    /// Pang % and EXP % the account's cards add at settlement: an NPC card in slots 9–12 of
+    /// the equipped character (effect 1 Pang, 2 EXP) and a running special card (effect 2 Pang,
+    /// 3 EXP), as SuperSS adds them to the player's rates (`GAME/game.cpp:2003-2024`).
+    async fn card_rates(&self, account_id: AccountId) -> pangya_domain::CardRates {
+        let (mut pang, mut experience) = (0_u64, 0_u64);
+        if let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await
+            && let Some(character) = snapshot
+                .characters
+                .iter()
+                .find(|character| character.id == snapshot.equipment.character_id)
+        {
+            for card in character.progress.cards.iter().skip(8) {
+                let Some(info) = self
+                    .catalog
+                    .card(ItemTypeId::new(*card))
+                    .filter(|info| info.kind == pangya_data::CardKind::Npc)
+                else {
+                    continue;
+                };
+                match info.effect {
+                    1 => pang += u64::from(info.effect_amount),
+                    2 => experience += u64::from(info.effect_amount),
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(running) = self.repository.active_special_cards(account_id).await {
+            for card in running {
+                match card.effect {
+                    2 => pang += u64::from(card.amount),
+                    3 => experience += u64::from(card.amount),
+                    _ => {}
+                }
+            }
+        }
+        pangya_domain::CardRates {
+            pang_percent: pang,
+            experience_percent: experience,
+        }
+    }
+
+    /// Pays each player's card bonus on top of a settled stroke match, and returns the result
+    /// with those bonuses and the balances after them. A settlement seen again reports the
+    /// bonus already paid. SuperSS's bonus is the match reward times the rate above 100%
+    /// (`Game::requestCalculePang`, `GAME/game.cpp:1251-1265`; the EXP step in
+    /// `GAME/match.cpp:1156`).
+    async fn with_card_bonuses(&self, result: StrokeMatchResult) -> StrokeMatchResult {
+        let mut players = Vec::with_capacity(result.players().len());
+        for player in result.players() {
+            let account_id = player.participant().account_id();
+            let (pang, experience) = self
+                .card_rates(account_id)
+                .await
+                .bonus(player.pang_reward(), player.experience_reward());
+            let request = pangya_domain::MatchCardBonus {
+                match_id: result.match_id(),
+                account_id,
+                pang,
+                experience,
+            };
+            match self.repository.grant_match_card_bonus(request).await {
+                Ok(Some(granted)) => players.push(player.with_card_bonus(granted)),
+                Ok(None) => players.push(*player),
+                Err(error) => {
+                    tracing::warn!(?error, "match card bonus not paid");
+                    players.push(*player);
+                }
+            }
+        }
+        match pangya_domain::StrokeSeats::from_slice(&players) {
+            Ok(players) => StrokeMatchResult::new(result.match_id(), result.result_key(), players),
+            Err(_) => result,
+        }
+    }
+
+    /// [`Self::with_card_bonuses`] for a single-player card: practice, a tournament card and a
+    /// Grand Prix card all settle through `commit_solo_hole`. SuperSS applies the same rates in
+    /// every mode (`GAME/practice.cpp:297`, `GAME/tourney.cpp:535-555`, `GAME/grand_prix.cpp:1466`).
+    async fn with_solo_card_bonus(&self, result: SoloMatchResult) -> SoloMatchResult {
+        let (pang, experience) = self
+            .card_rates(result.account_id())
+            .await
+            .bonus(result.pang_reward(), result.experience_reward());
+        let request = pangya_domain::MatchCardBonus {
+            match_id: result.match_id(),
+            account_id: result.account_id(),
+            pang,
+            experience,
+        };
+        match self.repository.grant_match_card_bonus(request).await {
+            Ok(Some(granted)) => result.with_card_bonus(granted),
+            Ok(None) => result,
+            Err(error) => {
+                tracing::warn!(?error, "match card bonus not paid");
+                result
+            }
+        }
     }
 
     async fn persist_stroke_abort_by_room(
@@ -5577,6 +5685,7 @@ where
             Ok(AbortStrokeMatchOutcome::AlreadyCommitted(result)) => {
                 self.observer
                     .stroke_commit(GameCommitObservation::Idempotent);
+                let result = self.with_card_bonuses(result).await;
                 self.lobby
                     .apply_stroke_commit_by_room(room_id, result)
                     .await
@@ -5755,6 +5864,7 @@ where
             return Err(GameRuntimeError::MatchPersistence);
         };
         self.observer.commit(GameCommitObservation::Committed);
+        let committed = self.with_solo_card_bonus(committed).await;
         match self
             .lobby
             .route_solo(connection_id, LobbySoloCommand::ApplyCommit(committed))
@@ -6247,6 +6357,7 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
+                                wind_range: self.retail_wind_range(connection_id).await,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6379,6 +6490,7 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
+                                wind_range: self.retail_wind_range(connection_id).await,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
@@ -6390,6 +6502,7 @@ where
                         match_id: begin.match_id(),
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
+                        wind_range: atmosphere.wind_range,
                         hole: 1,
                         active: None,
                     });
@@ -6415,6 +6528,7 @@ where
                             RetailHoleAtmosphere {
                                 weather: retail_weather(weather),
                                 seed: context.seed,
+                                wind_range: context.wind_range,
                             },
                             hole,
                         )
@@ -6715,7 +6829,8 @@ where
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
-                            own.experience_reward(),
+                            own.experience_reward()
+                                .saturating_add(own.card_experience_bonus()),
                             own.experience_balance(),
                         )
                         .await?;
@@ -6999,6 +7114,8 @@ where
                     match_id: begin.match_id(),
                     roster,
                     seed: begin.seed(),
+                    // The synthetic M6 client never receives a retail `0x005B`.
+                    wind_range: WindRange::RETAIL_DEFAULT,
                     hole: 1,
                     active: None,
                 });
@@ -7425,6 +7542,27 @@ where
         }
     }
 
+    /// The wind strengths this connection's room draws from: its artifact, or for a Grand
+    /// Prix room the event's rule, which the room stores in the same field.
+    ///
+    /// Ordinary rooms cannot select an artifact yet (#132), so today only Grand Prix rules
+    /// narrow the range. SuperSS-Dev also caps rooms in rookie channels at 1–5 m
+    /// (`GAME/course.cpp:418-419`), but this server's channels carry no rookie restriction
+    /// yet (#133), so that input is always off.
+    async fn retail_wind_range(&self, connection_id: PlayerConnectionId) -> WindRange {
+        match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => {
+                let profile = snapshot.summary().profile();
+                WindRange::for_room(profile.artifact_id, profile.grand_prix.is_some(), false)
+            }
+            _ => WindRange::RETAIL_DEFAULT,
+        }
+    }
+
     /// Builds a deterministic full-course hole order for the retail card.
     ///
     /// Front/back use the contiguous ranges from the retail UI. RandomStart is a deterministic
@@ -7501,6 +7639,7 @@ where
             hole_mode,
             weather,
             seed,
+            wind_range,
             shot_timer,
             game_timer,
             grand_prix,
@@ -7595,7 +7734,11 @@ where
             )
             .await?;
         }
-        Ok(RetailHoleAtmosphere { weather, seed })
+        Ok(RetailHoleAtmosphere {
+            weather,
+            seed,
+            wind_range,
+        })
     }
 
     /// Sends the three voice and effect rate tables that follow `0x0053`.
@@ -7621,9 +7764,14 @@ where
         atmosphere: RetailHoleAtmosphere,
         hole: u8,
     ) -> Result<(), GameRuntimeError> {
-        let RetailHoleAtmosphere { weather, seed } = atmosphere;
+        let RetailHoleAtmosphere {
+            weather,
+            seed,
+            wind_range,
+        } = atmosphere;
         self.send(framed, &RetailHoleWeather { weather }).await?;
-        self.send(framed, &retail_hole_wind_frame(seed, hole)).await
+        self.send(framed, &retail_hole_wind_frame(seed, hole, wind_range))
+            .await
     }
 
     /// Puts the durable settlement of a two-player hole on a retail client's results screen.
@@ -7860,9 +8008,16 @@ where
                     .score()
                     .and_then(|score| i8::try_from(score).ok())
                     .unwrap_or(0),
-                experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
+                experience: u16::try_from(
+                    player
+                        .experience_reward()
+                        .saturating_add(player.card_experience_bonus()),
+                )
+                .unwrap_or(u16::MAX),
                 pang: player.pang_reward(),
-                bonus_pang: 0,
+                // SuperSS's `bonus_pang` is the rate bonus on top of the match Pang
+                // (`GAME/game.cpp:1264`); cards are the only rate this server applies.
+                bonus_pang: player.card_pang_bonus(),
             })
             .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
@@ -8625,10 +8780,14 @@ where
                                     i8::MAX
                                 },
                             ),
-                            experience: u16::try_from(committed.experience_reward())
-                                .unwrap_or(u16::MAX),
+                            experience: u16::try_from(
+                                committed
+                                    .experience_reward()
+                                    .saturating_add(committed.card_experience_bonus()),
+                            )
+                            .unwrap_or(u16::MAX),
                             pang: committed.pang_reward(),
-                            bonus_pang: 0,
+                            bonus_pang: committed.card_pang_bonus(),
                         }],
                     },
                 )
@@ -8642,7 +8801,9 @@ where
                 .await?;
                 self.send_retail_level_up(
                     framed,
-                    committed.experience_reward(),
+                    committed
+                        .experience_reward()
+                        .saturating_add(committed.card_experience_bonus()),
                     committed.experience_balance(),
                 )
                 .await?;
@@ -11834,6 +11995,110 @@ where
     /// SuperSS requires (`GAME/channel.cpp:12930-12935`). On success the replies follow SuperSS's
     /// order (`:12999-13037`): `0x00C8` Pang, `0x0216` items, `0x0229` rarity, `0x022A` card.
     /// Any refusal is `0x022A` with SuperSS's fallback code.
+    /// Uses one special card (client `0x00BD`) and answers `0x0160`, as SuperSS
+    /// `channel::requestUseCardSpecial` does (`GAME/channel.cpp:13054-13320`). Experience and
+    /// Pang cards then report the new balance, `0x01D9` (`SESSION/player.cpp:192-198`) or
+    /// `0x00C8` (K4T `Functions/CardCoreSystem.cs:424-436`); a timed card's effect runs until
+    /// its end date and is listed in the next login's `0x0137`.
+    async fn use_retail_special_card(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        request: RetailSpecialCardUse,
+    ) -> Result<(), GameRuntimeError> {
+        let refuse = |status| RetailSpecialCardUseResult::Refused(status);
+        if request.card_type_id == 0 {
+            return self.send(framed, &refuse(RETAIL_SPECIAL_CARD_ZERO)).await;
+        }
+        let card_type = ItemTypeId::new(request.card_type_id);
+        let Some(info) = self.catalog.card(card_type) else {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_UNKNOWN))
+                .await;
+        };
+        if info.kind != pangya_data::CardKind::Special {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_NOT_SPECIAL))
+                .await;
+        }
+        let Some(effect) = cards::special_card_effect(&info, &mut OsRng) else {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT))
+                .await;
+        };
+        let used = match self
+            .repository
+            .use_special_card(SpecialCardUse {
+                account_id,
+                operation_id,
+                card_type_id: card_type,
+                effect,
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(used) | EconomyCommit::Replayed(used)) => used,
+            Err(EconomyError::NotOwned | EconomyError::Depleted) => {
+                return self
+                    .send(framed, &refuse(RETAIL_SPECIAL_CARD_NOT_OWNED))
+                    .await;
+            }
+            Err(error) => {
+                tracing::debug!(?error, "special card use refused");
+                return self.send(framed, &refuse(RETAIL_SPECIAL_CARD_FAILED)).await;
+            }
+        };
+        self.send(
+            framed,
+            &RetailSpecialCardUseResult::Used {
+                inventory_id: u32::try_from(used.card.inventory_id.get()).unwrap_or(0),
+                card_type_id: request.card_type_id,
+                window: used.timed.map(|timed| (timed.started_at, timed.expires_at)),
+            },
+        )
+        .await?;
+        match effect {
+            SpecialCardEffect::Experience(amount) => {
+                // SuperSS announces a level-up first, then the level and the experience within
+                // it (`SESSION/player.cpp:182-198`).
+                let before = PlayerLevel::from_total_experience(
+                    used.experience.saturating_sub(amount.into()),
+                );
+                let after = PlayerLevel::from_total_experience(used.experience);
+                let gained = before.levels_gained(after);
+                if gained > 0 {
+                    self.send(
+                        framed,
+                        &RetailLevelUp {
+                            gained,
+                            level: after.level,
+                        },
+                    )
+                    .await?;
+                }
+                self.send(
+                    framed,
+                    &RetailExperienceUpdate {
+                        level: u32::from(after.level),
+                        experience: after.experience,
+                    },
+                )
+                .await
+            }
+            SpecialCardEffect::Pang(_) => {
+                self.send(
+                    framed,
+                    &RetailPangSpent {
+                        remaining: used.pang,
+                        spent: 0,
+                    },
+                )
+                .await
+            }
+            SpecialCardEffect::Timed { .. } => Ok(()),
+        }
+    }
+
     async fn exchange_retail_cards(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -13286,6 +13551,25 @@ where
                             &RetailCardExchangeResult::Failed {
                                 status: RETAIL_CARD_EXCHANGE_FAILED,
                             },
+                        )
+                        .await
+                    }
+                }
+            }
+            <RetailSpecialCardUse as DecodePacket>::OPCODE => {
+                match decode_packet_payload::<RetailSpecialCardUse>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.use_retail_special_card(framed, account_id, operation_id, request)
+                            .await
+                    }
+                    Err(_) => {
+                        self.send(
+                            framed,
+                            &RetailSpecialCardUseResult::Refused(RETAIL_SPECIAL_CARD_FAILED),
                         )
                         .await
                     }
@@ -15024,9 +15308,30 @@ where
                     card_type_id: card,
                     slot,
                     kind: card_slot_kind(slot),
+                    effect: (0, 0),
+                    window: None,
                 })
             })
             .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        // Running special cards follow, with no character or slot, their effect and dates, as
+        // SuperSS keeps them in the same list (`GAME/channel.cpp:13253-13270`).
+        let mut equipped = equipped;
+        equipped.extend(
+            self.repository
+                .active_special_cards(snapshot.account.id)
+                .await
+                .map_err(|_| GameRuntimeError::Snapshot)?
+                .into_iter()
+                .map(|card| RetailEquippedCard {
+                    character_type_id: 0,
+                    character_id: 0,
+                    card_type_id: card.card_type_id.get(),
+                    slot: 0,
+                    kind: 2,
+                    effect: (u32::from(card.effect), u32::from(card.amount)),
+                    window: Some((card.started_at, card.expires_at)),
+                }),
+        );
         self.send(framed, &RetailEquippedCards { cards: equipped })
             .await?;
 
@@ -15391,8 +15696,12 @@ const fn retail_weather(weather: pangya_domain::Weather) -> RetailWeather {
 /// Strength and heading are already in the wire's units — zero-based strength (`0` is 1 m) and
 /// 255ths of a turn — exactly as SuperSS-Dev writes them (`GAME/versus_base.cpp:237-243`,
 /// `GAME/tourney_base.cpp:220-225`). No metre or degree conversion happens here.
-fn retail_hole_wind_frame(seed: pangya_domain::MatchSeed, hole: u8) -> RetailHoleWind {
-    let wind = retail_hole_wind(seed, hole);
+fn retail_hole_wind_frame(
+    seed: pangya_domain::MatchSeed,
+    hole: u8,
+    range: WindRange,
+) -> RetailHoleWind {
+    let wind = retail_hole_wind(seed, hole, range);
     RetailHoleWind {
         strength: wind.strength(),
         direction: u16::from(wind.heading()),
@@ -15502,6 +15811,7 @@ struct RetailHoleIntro {
     hole_mode: u8,
     weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
+    wind_range: WindRange,
     shot_timer: Duration,
     game_timer: Duration,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
@@ -16627,7 +16937,7 @@ mod tests {
 
     fn hole_wind_bytes(seed: pangya_domain::MatchSeed, hole: u8) -> Vec<u8> {
         encode_packet_payload(
-            &retail_hole_wind_frame(seed, hole),
+            &retail_hole_wind_frame(seed, hole, WindRange::RETAIL_DEFAULT),
             &CompatibilityProfile::US_852,
         )
         .expect("encode 0x005b")
@@ -16639,10 +16949,27 @@ mod tests {
     #[test]
     fn hole_wind_frame_matches_the_reference_layout_for_a_known_seed() {
         let seed = pangya_domain::MatchSeed::new([7; 32]);
-        let wind = retail_hole_wind(seed, 1);
+        let wind = retail_hole_wind(seed, 1, WindRange::RETAIL_DEFAULT);
         // Pinned so a change to the draw is a visible decision: 3 m, heading 95/255.
         assert_eq!((wind.strength(), wind.heading()), (2, 95));
         assert_eq!(hole_wind_bytes(seed, 1), [2, 0, 95, 0, 1]);
+    }
+
+    /// A Grand Prix super-wind rule reaches the wire as SuperSS's `{ 9, 15 }` range.
+    #[test]
+    fn hole_wind_frame_carries_a_grand_prix_super_wind() {
+        let range = WindRange::for_room(match_state::GRAND_PRIX_RULE_SUPER_WIND, true, false);
+        for byte in 0..32_u8 {
+            let seed = pangya_domain::MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                let bytes = encode_packet_payload(
+                    &retail_hole_wind_frame(seed, hole, range),
+                    &CompatibilityProfile::US_852,
+                )
+                .expect("encode 0x005b");
+                assert!((9..15).contains(&bytes[0]), "{:?}", bytes.as_slice());
+            }
+        }
     }
 
     #[test]
@@ -18509,12 +18836,8 @@ mod tests {
         );
         let players = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward = pangya_domain::synthetic_stroke_reward_v1(
-                commit.config(),
-                input.strokes(),
-                input.completion(),
-            )
-            .unwrap_or_else(|_| unreachable!());
+            let reward = pangya_domain::synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             pangya_domain::StrokePlayerResult::new(
                 input,
                 reward,
@@ -18629,12 +18952,8 @@ mod tests {
         let commit = commits[0];
         let players = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward = pangya_domain::synthetic_stroke_reward_v1(
-                commit.config(),
-                input.strokes(),
-                input.completion(),
-            )
-            .unwrap_or_else(|_| unreachable!());
+            let reward = pangya_domain::synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             pangya_domain::StrokePlayerResult::new(
                 input,
                 reward,

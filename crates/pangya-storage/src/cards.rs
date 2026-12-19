@@ -1,8 +1,9 @@
 //! Card Holic inventory changes (issue #5).
 
 use pangya_domain::{
-    CardExchange, CardExchanged, CardPackOpen, CardPackOpened, CardSlotChange, CardSlotChangeKind,
-    CardSlotChanged, CardStack, EconomyCommit, EconomyError,
+    ActiveSpecialCard, CardExchange, CardExchanged, CardPackOpen, CardPackOpened, CardSlotChange,
+    CardSlotChangeKind, CardSlotChanged, CardStack, EconomyCommit, EconomyError, MatchCardBonus,
+    MatchCardBonusGranted, SpecialCardEffect, SpecialCardUse, SpecialCardUsed,
 };
 
 use super::*;
@@ -539,6 +540,343 @@ fn exchange_removed(ids: &[i64], types: &[i64]) -> Result<[CardStack; 3], Econom
 }
 
 /// Uses up one unit of a locked inventory row, deleting it at zero.
+impl PgRepository {
+    /// Uses one owned special card for client `0x00BD`, or replays the committed result for the
+    /// same operation key.
+    ///
+    /// Follows SuperSS `channel::requestUseCardSpecial` (`GAME/channel.cpp:13054-13320`): one
+    /// card of that type leaves the inventory; experience and Pang are paid at once; a timed
+    /// card extends a running effect of the same card from its end, and otherwise starts its
+    /// effect now, replacing whatever card held that effect type.
+    pub(crate) async fn use_special_card_economy(
+        &self,
+        request: SpecialCardUse,
+    ) -> Result<EconomyCommit<SpecialCardUsed>, EconomyError> {
+        validate_operation_id(request.operation_id)?;
+        if let SpecialCardEffect::Timed { minutes: 0, .. } = request.effect {
+            return Err(EconomyError::Invalid);
+        }
+        let card_type = i64::from(request.card_type_id.get());
+        let mut transaction = self.pool.begin().await.map_err(economy_db_error)?;
+        lock_operation(&mut transaction, request.operation_id).await?;
+        if let Some(row) = sqlx::query(
+            "SELECT account_id, card_inventory_id, card_type_id, card_quantity_after, effect, \
+                    amount, started_at, expires_at, pang_after, experience_after \
+             FROM special_card_uses WHERE operation_id = $1",
+        )
+        .bind(request.operation_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        {
+            let get_i64 = |name: &str| row.try_get::<i64, _>(name).map_err(economy_db_error);
+            if get_i64("account_id")? != request.account_id.get()
+                || get_i64("card_type_id")? != card_type
+            {
+                return Err(EconomyError::IdempotencyDrift);
+            }
+            let effect: Option<i32> = row.try_get("effect").map_err(economy_db_error)?;
+            let amount: Option<i32> = row.try_get("amount").map_err(economy_db_error)?;
+            let started: Option<DateTime<Utc>> =
+                row.try_get("started_at").map_err(economy_db_error)?;
+            let expires: Option<DateTime<Utc>> =
+                row.try_get("expires_at").map_err(economy_db_error)?;
+            let timed = match (effect, amount, started, expires) {
+                (Some(effect), Some(amount), Some(started), Some(expires)) => {
+                    Some(active_card(card_type, effect, amount, started, expires)?)
+                }
+                _ => None,
+            };
+            let result = SpecialCardUsed {
+                card: stack(
+                    get_i64("card_inventory_id")?,
+                    card_type,
+                    get_i64("card_quantity_after")?,
+                )?,
+                timed,
+                pang: balance(get_i64("pang_after")?)?,
+                experience: balance(get_i64("experience_after")?)?,
+            };
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(EconomyCommit::Replayed(result));
+        }
+        lock_economy_account(&mut transaction, request.account_id).await?;
+        let card_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM inventory_items \
+             WHERE account_id = $1 AND item_type_id = $2 AND inventory_class = 'card' \
+             ORDER BY id LIMIT 1 FOR UPDATE",
+        )
+        .bind(request.account_id.get())
+        .bind(card_type)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        .ok_or(EconomyError::NotOwned)?;
+        let card = use_one(&mut transaction, card_id, request.card_type_id).await?;
+        let profile =
+            sqlx::query("SELECT pang, experience FROM profiles WHERE account_id = $1 FOR UPDATE")
+                .bind(request.account_id.get())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?
+                .ok_or(EconomyError::CorruptData)?;
+        let mut pang: i64 = profile.try_get("pang").map_err(economy_db_error)?;
+        let mut experience: i64 = profile.try_get("experience").map_err(economy_db_error)?;
+        let mut timed = None;
+        match request.effect {
+            SpecialCardEffect::Experience(amount) => {
+                experience = experience
+                    .checked_add(i64::from(amount))
+                    .ok_or(EconomyError::Invalid)?;
+            }
+            SpecialCardEffect::Pang(amount) => {
+                pang = pang
+                    .checked_add(i64::from(amount))
+                    .ok_or(EconomyError::Invalid)?;
+            }
+            SpecialCardEffect::Timed {
+                effect,
+                amount,
+                minutes,
+            } => {
+                let running = sqlx::query(
+                    "SELECT card_type_id, started_at, expires_at FROM special_card_effects \
+                     WHERE account_id = $1 AND effect = $2 AND expires_at > now() FOR UPDATE",
+                )
+                .bind(request.account_id.get())
+                .bind(i32::from(effect))
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?;
+                let extend = match &running {
+                    Some(row) => {
+                        let running_type: i64 =
+                            row.try_get("card_type_id").map_err(economy_db_error)?;
+                        if running_type == card_type {
+                            let started: DateTime<Utc> =
+                                row.try_get("started_at").map_err(economy_db_error)?;
+                            let expires: DateTime<Utc> =
+                                row.try_get("expires_at").map_err(economy_db_error)?;
+                            Some((started, expires))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let row = sqlx::query(
+                    "INSERT INTO special_card_effects \
+                     (account_id, effect, card_type_id, amount, started_at, expires_at) \
+                     VALUES ($1, $2, $3, $4, COALESCE($5, now()), \
+                             COALESCE($6, now()) + make_interval(mins => $7)) \
+                     ON CONFLICT (account_id, effect) DO UPDATE SET \
+                       card_type_id = EXCLUDED.card_type_id, amount = EXCLUDED.amount, \
+                       started_at = EXCLUDED.started_at, expires_at = EXCLUDED.expires_at \
+                     RETURNING started_at, expires_at",
+                )
+                .bind(request.account_id.get())
+                .bind(i32::from(effect))
+                .bind(card_type)
+                .bind(i32::from(amount))
+                .bind(extend.map(|(started, _)| started))
+                .bind(extend.map(|(_, expires)| expires))
+                .bind(i32::from(minutes))
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?;
+                let started: DateTime<Utc> = row.try_get("started_at").map_err(economy_db_error)?;
+                let expires: DateTime<Utc> = row.try_get("expires_at").map_err(economy_db_error)?;
+                timed = Some(active_card(
+                    card_type,
+                    i32::from(effect),
+                    i32::from(amount),
+                    started,
+                    expires,
+                )?);
+            }
+        }
+        sqlx::query(
+            "UPDATE profiles SET pang = $2, experience = $3, rank = $4, updated_at = now() \
+             WHERE account_id = $1",
+        )
+        .bind(request.account_id.get())
+        .bind(pang)
+        .bind(experience)
+        .bind(persisted_level(experience))
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        let window = timed.map(|card| {
+            (
+                DateTime::<Utc>::from_timestamp(card.started_at, 0),
+                DateTime::<Utc>::from_timestamp(card.expires_at, 0),
+            )
+        });
+        sqlx::query(
+            "INSERT INTO special_card_uses \
+             (operation_id, account_id, card_inventory_id, card_type_id, card_quantity_after, \
+              effect, amount, started_at, expires_at, pang_after, experience_after) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(request.operation_id.get())
+        .bind(request.account_id.get())
+        .bind(card.inventory_id.get())
+        .bind(card_type)
+        .bind(i64::from(card.quantity))
+        .bind(timed.map(|card| i32::from(card.effect)))
+        .bind(timed.map(|card| i32::from(card.amount)))
+        .bind(window.and_then(|(started, _)| started))
+        .bind(window.and_then(|(_, expires)| expires))
+        .bind(pang)
+        .bind(experience)
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        transaction.commit().await.map_err(economy_db_error)?;
+        Ok(EconomyCommit::Committed(SpecialCardUsed {
+            card,
+            timed,
+            pang: balance(pang)?,
+            experience: balance(experience)?,
+        }))
+    }
+
+    /// The account's special-card effects that have not run out.
+    pub(crate) async fn active_special_cards_economy(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Vec<ActiveSpecialCard>, EconomyError> {
+        let rows = sqlx::query(
+            "SELECT effect, card_type_id, amount, started_at, expires_at \
+             FROM special_card_effects WHERE account_id = $1 AND expires_at > now() \
+             ORDER BY effect",
+        )
+        .bind(account_id.get())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(economy_db_error)?;
+        rows.iter()
+            .map(|row| {
+                active_card(
+                    row.try_get("card_type_id").map_err(economy_db_error)?,
+                    row.try_get("effect").map_err(economy_db_error)?,
+                    row.try_get("amount").map_err(economy_db_error)?,
+                    row.try_get("started_at").map_err(economy_db_error)?,
+                    row.try_get("expires_at").map_err(economy_db_error)?,
+                )
+            })
+            .collect()
+    }
+}
+
+impl PgRepository {
+    /// Pays one match card bonus on top of a settled match, or returns the one already paid for
+    /// that match and player. The profile row is locked first, so two settlements of one match
+    /// pay once.
+    pub(crate) async fn grant_match_card_bonus_economy(
+        &self,
+        request: MatchCardBonus,
+    ) -> Result<Option<MatchCardBonusGranted>, EconomyError> {
+        let mut transaction = self.pool.begin().await.map_err(economy_db_error)?;
+        let profile =
+            sqlx::query("SELECT pang, experience FROM profiles WHERE account_id = $1 FOR UPDATE")
+                .bind(request.account_id.get())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?
+                .ok_or(EconomyError::NotOwned)?;
+        if let Some(row) = sqlx::query(
+            "SELECT pang_bonus, experience_bonus, pang_after, experience_after \
+             FROM match_card_bonuses WHERE match_id = $1 AND account_id = $2",
+        )
+        .bind(request.match_id.get())
+        .bind(request.account_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        {
+            let get = |name: &str| {
+                row.try_get::<i64, _>(name)
+                    .map_err(economy_db_error)
+                    .and_then(balance)
+            };
+            let granted = MatchCardBonusGranted {
+                pang: get("pang_bonus")?,
+                experience: get("experience_bonus")?,
+                pang_balance: get("pang_after")?,
+                experience_balance: get("experience_after")?,
+            };
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(Some(granted));
+        }
+        if request.pang == 0 && request.experience == 0 {
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(None);
+        }
+        let pang_bonus = i64::try_from(request.pang).map_err(|_| EconomyError::Invalid)?;
+        let experience_bonus =
+            i64::try_from(request.experience).map_err(|_| EconomyError::Invalid)?;
+        let pang: i64 = profile.try_get("pang").map_err(economy_db_error)?;
+        let experience: i64 = profile.try_get("experience").map_err(economy_db_error)?;
+        let pang = pang.checked_add(pang_bonus).ok_or(EconomyError::Invalid)?;
+        let experience = experience
+            .checked_add(experience_bonus)
+            .ok_or(EconomyError::Invalid)?;
+        sqlx::query(
+            "UPDATE profiles SET pang = $2, experience = $3, rank = $4, updated_at = now() \
+             WHERE account_id = $1",
+        )
+        .bind(request.account_id.get())
+        .bind(pang)
+        .bind(experience)
+        .bind(persisted_level(experience))
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        sqlx::query(
+            "INSERT INTO match_card_bonuses \
+             (match_id, account_id, pang_bonus, experience_bonus, pang_after, experience_after) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(request.match_id.get())
+        .bind(request.account_id.get())
+        .bind(pang_bonus)
+        .bind(experience_bonus)
+        .bind(pang)
+        .bind(experience)
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        transaction.commit().await.map_err(economy_db_error)?;
+        Ok(Some(MatchCardBonusGranted {
+            pang: request.pang,
+            experience: request.experience,
+            pang_balance: balance(pang)?,
+            experience_balance: balance(experience)?,
+        }))
+    }
+}
+
+fn balance(value: i64) -> Result<u64, EconomyError> {
+    u64::try_from(value).map_err(|_| EconomyError::CorruptData)
+}
+
+fn active_card(
+    card_type: i64,
+    effect: i32,
+    amount: i32,
+    started: DateTime<Utc>,
+    expires: DateTime<Utc>,
+) -> Result<ActiveSpecialCard, EconomyError> {
+    Ok(ActiveSpecialCard {
+        card_type_id: ItemTypeId::try_from(card_type).map_err(|_| EconomyError::CorruptData)?,
+        effect: u16::try_from(effect).map_err(|_| EconomyError::CorruptData)?,
+        amount: u16::try_from(amount).map_err(|_| EconomyError::CorruptData)?,
+        started_at: started.timestamp(),
+        expires_at: expires.timestamp(),
+    })
+}
+
 async fn use_one(
     transaction: &mut Transaction<'_, Postgres>,
     inventory_id: i64,

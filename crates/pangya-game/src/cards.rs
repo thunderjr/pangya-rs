@@ -15,8 +15,8 @@
 //! `Card.iff` row names (`GAME/card_system.cpp:109-143`); its box weights read uninitialised
 //! memory, so the normal weights above stand in.
 
-use pangya_data::{CardKind, CardRarity, Catalog};
-use pangya_domain::ItemTypeId;
+use pangya_data::{CardInfo, CardKind, CardRarity, Catalog};
+use pangya_domain::{ItemTypeId, SpecialCardEffect};
 use rand::RngCore;
 
 /// Which cards a pack draws from, how many, and how they are weighted.
@@ -156,4 +156,102 @@ pub fn draw_exchange(
             None
         }
     })
+}
+
+/// What using a special card does, from its `Card.iff` effect, following SuperSS
+/// `channel::requestUseCardSpecial` (`GAME/channel.cpp:13125-13290`):
+///
+/// - effect 1 adds its amount of experience, effect 4 its amount of Pang;
+/// - effect 17 adds a Pang draw from 100 to its amount;
+/// - effects 2, 3, 5–16 and 18–34 run for the card's minutes (Pang %, experience %, stat
+///   steps, wind, rain, treasure, club mastery and the rest).
+///
+/// `None` for an effect SuperSS does not know, an amount it would refuse, or a timed card
+/// without a duration.
+pub fn special_card_effect(info: &CardInfo, rng: &mut impl RngCore) -> Option<SpecialCardEffect> {
+    let amount = info.effect_amount;
+    match info.effect {
+        1 if amount > 0 => Some(SpecialCardEffect::Experience(u32::from(amount))),
+        4 if amount > 0 => Some(SpecialCardEffect::Pang(u32::from(amount))),
+        17 if amount >= 100 => {
+            let spread = u32::from(amount - 100) + 1;
+            Some(SpecialCardEffect::Pang(100 + rng.next_u32() % spread))
+        }
+        2 | 3 | 5..=16 | 18..=34 if info.minutes > 0 => Some(SpecialCardEffect::Timed {
+            effect: info.effect,
+            amount,
+            minutes: info.minutes,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod special_card_tests {
+    use pangya_data::{CardInfo, CardKind, CardRarity};
+    use pangya_domain::SpecialCardEffect;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::special_card_effect;
+
+    fn card(effect: u16, effect_amount: u16, minutes: u16) -> CardInfo {
+        CardInfo {
+            kind: CardKind::Special,
+            rarity: CardRarity::Normal,
+            volume: 1,
+            effect,
+            effect_amount,
+            minutes,
+        }
+    }
+
+    #[test]
+    fn experience_and_pang_cards_pay_their_amount() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        assert_eq!(
+            special_card_effect(&card(1, 25, 0), &mut rng),
+            Some(SpecialCardEffect::Experience(25))
+        );
+        assert_eq!(
+            special_card_effect(&card(4, 2000, 0), &mut rng),
+            Some(SpecialCardEffect::Pang(2000))
+        );
+    }
+
+    #[test]
+    fn pang_draw_stays_between_one_hundred_and_the_amount() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        for _ in 0..500 {
+            let Some(SpecialCardEffect::Pang(pang)) =
+                special_card_effect(&card(17, 3000, 0), &mut rng)
+            else {
+                panic!("a Pang draw");
+            };
+            assert!((100..=3000).contains(&pang));
+        }
+    }
+
+    #[test]
+    fn timed_cards_need_a_duration() {
+        let mut rng = ChaCha8Rng::seed_from_u64(3);
+        assert_eq!(
+            special_card_effect(&card(2, 10, 120), &mut rng),
+            Some(SpecialCardEffect::Timed {
+                effect: 2,
+                amount: 10,
+                minutes: 120
+            })
+        );
+        assert_eq!(special_card_effect(&card(3, 10, 0), &mut rng), None);
+    }
+
+    #[test]
+    fn unknown_effects_and_empty_amounts_are_refused() {
+        let mut rng = ChaCha8Rng::seed_from_u64(5);
+        assert_eq!(special_card_effect(&card(0, 0, 0), &mut rng), None);
+        assert_eq!(special_card_effect(&card(35, 1, 60), &mut rng), None);
+        assert_eq!(special_card_effect(&card(1, 0, 0), &mut rng), None);
+        assert_eq!(special_card_effect(&card(17, 99, 0), &mut rng), None);
+    }
 }
