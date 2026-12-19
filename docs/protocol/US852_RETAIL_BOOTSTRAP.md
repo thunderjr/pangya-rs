@@ -312,8 +312,13 @@ Four details that are easy to get wrong and were pinned by tests:
 - The room narrows that range as `Course::init_hole` does (`GAME/course.cpp:364-418`):
   Orchid Blossom 1–8 m, Penne Abacus odd metres, Titan Windmill even metres; a Grand Prix
   rule (stored as the room's artifact) gives 1 m only, 10–15 m, 3–5 m or 7–9 m; otherwise a
-  rookie channel caps it at 1–5 m. Ordinary rooms cannot select an artifact yet (#132) and
-  channels carry no rookie flag yet (#133), so only the Grand Prix rules are live today.
+  rookie channel caps it at 1–5 m. Channels carry no rookie flag yet (#133).
+- A room's master selects an artifact on room create (the `0x0008` trailing `u32`,
+  `GAME/channel.cpp:1465`) or with `0x000A` tag 13 (`GAME/room.cpp:1514-1515`). Only an
+  artifact whose effect applies here (the three wind artifacts; EXP and rain wait on #136),
+  owned with at least one unit of its mana (the artifact's id plus one), is kept. The room
+  drops it when its master leaves. When the master's game ends, their `0x0006` spends one
+  mana and a `0x0216` reports it (`GAME/game.cpp:1597-1620`), once per match.
 - Shots are relayed, not recomputed. The client owns trajectory; the server owns turn
   order, scoring, and persistence. The relay body is deliberately opaque.
 

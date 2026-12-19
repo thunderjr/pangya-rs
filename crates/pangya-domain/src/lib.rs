@@ -2517,6 +2517,7 @@ pub struct SoloMatchResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl SoloMatchResult {
@@ -2540,7 +2541,29 @@ impl SoloMatchResult {
             experience_reward: reward.experience(),
             pang_balance: balances.pang(),
             experience_balance: balances.experience(),
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Match ID.
     #[must_use]
@@ -3373,6 +3396,7 @@ pub struct StrokePlayerResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl StrokePlayerResult {
@@ -3393,7 +3417,29 @@ impl StrokePlayerResult {
             experience_reward: reward.experience,
             pang_balance: balances.pang,
             experience_balance: balances.experience,
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Participant authority.
     #[must_use]
@@ -3440,6 +3486,71 @@ impl StrokePlayerResult {
     pub const fn experience_balance(self) -> u64 {
         self.experience_balance
     }
+}
+
+/// Pang and experience a player's cards add to one settled match, once per match and player.
+///
+/// SuperSS raises the player's rates by an NPC card on the equipped character and by a running
+/// special card (`GAME/game.cpp:2003-2024`) and pays the Pang part as the result's bonus Pang
+/// (`Game::requestCalculePang`, `:1251-1265`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MatchCardBonus {
+    /// Settled match.
+    pub match_id: MatchId,
+    /// The player paid.
+    pub account_id: AccountId,
+    /// Bonus Pang.
+    pub pang: u64,
+    /// Bonus experience.
+    pub experience: u64,
+}
+
+/// Pang % and EXP % a player's cards add on top of a match reward.
+///
+/// This is a multiplier step applied after any reward contract: it takes the contract's settled
+/// Pang and EXP and returns only the bonus, so a reward model can change without touching it.
+/// SuperSS starts each rate at 100 and multiplies the reward by `rate / 100`
+/// (`TYPE/game_type.hpp:552-559`, `GAME/game.cpp:1251-1265`); the part above 100 is the bonus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CardRates {
+    /// Pang percentage added.
+    pub pang_percent: u64,
+    /// EXP percentage added.
+    pub experience_percent: u64,
+}
+
+impl CardRates {
+    /// Bonus `(pang, experience)` on top of a settled reward.
+    #[must_use]
+    pub const fn bonus(self, pang: u64, experience: u64) -> (u64, u64) {
+        (
+            pang.saturating_mul(self.pang_percent) / 100,
+            experience.saturating_mul(self.experience_percent) / 100,
+        )
+    }
+}
+
+/// A paid card bonus and the balances after it, or the stored one on replay.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MatchCardBonusGranted {
+    /// Bonus Pang.
+    pub pang: u64,
+    /// Bonus experience.
+    pub experience: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+    /// Experience total afterwards.
+    pub experience_balance: u64,
+}
+
+impl MatchCardBonusGranted {
+    /// No bonus.
+    pub const NONE: Self = Self {
+        pang: 0,
+        experience: 0,
+        pang_balance: 0,
+        experience_balance: 0,
+    };
 }
 
 /// Exact persisted exactly-two aggregate result in captured roster order.
@@ -5082,6 +5193,18 @@ pub trait EconomyRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<ActiveSpecialCard>, EconomyError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Pays one match card bonus, or returns the one already paid for that match and player
+    /// whatever the request now asks; `None` when nothing was or is paid. Repositories without
+    /// durable balances refuse it without mutating.
+    fn grant_match_card_bonus(
+        &self,
+        _request: MatchCardBonus,
+    ) -> RepositoryFuture<'_, Result<Option<MatchCardBonusGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
     }
 
     /// Plays Papel once, or exactly replays the committed result. Repositories without durable
@@ -7601,6 +7724,21 @@ pub enum RoomError {
 #[must_use]
 pub const fn crate_boundary() -> &'static str {
     "domain"
+}
+
+#[cfg(test)]
+mod card_rate_tests {
+    use super::CardRates;
+
+    #[test]
+    fn card_rates_pay_only_the_part_above_the_reward() {
+        let rates = CardRates {
+            pang_percent: 10,
+            experience_percent: 50,
+        };
+        assert_eq!(rates.bonus(205, 9), (20, 4));
+        assert_eq!(CardRates::default().bonus(205, 9), (0, 0));
+    }
 }
 
 #[cfg(test)]
