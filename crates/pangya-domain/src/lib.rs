@@ -3704,6 +3704,41 @@ impl MatchCardBonusGranted {
     };
 }
 
+/// One row of the operator's Treasure Hunter item table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreasureItem {
+    /// Item catalog id.
+    pub item_type_id: ItemTypeId,
+    /// Above one, a draw yields 1..=this many.
+    pub max_quantity: u32,
+    /// Relative chance; zero counts as 100, as in SuperSS.
+    pub weight: u32,
+}
+
+/// The treasure items one player drew from one settled match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasureGrant {
+    /// Settled match.
+    pub match_id: MatchId,
+    /// The player.
+    pub account_id: AccountId,
+    /// Each item's checked definition and quantity, in draw order.
+    pub items: Vec<(ItemDefinition, u32)>,
+}
+
+/// One treasure item filed into a player's inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreasureGranted {
+    /// Item catalog id.
+    pub item_type_id: ItemTypeId,
+    /// Inventory row it went to.
+    pub inventory_id: InventoryItemId,
+    /// Units granted.
+    pub quantity: u32,
+    /// Units on the row afterwards.
+    pub quantity_after: u32,
+}
+
 /// Exact persisted exactly-two aggregate result in captured roster order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StrokeMatchResult {
@@ -5344,6 +5379,47 @@ pub trait EconomyRepository: Send + Sync {
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<ActiveSpecialCard>, EconomyError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// The operator's active Treasure Hunter items. Repositories without durable data have
+    /// none.
+    fn treasure_items(&self) -> RepositoryFuture<'_, Result<Vec<TreasureItem>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Every course's treasure point, 0..=1000, as `(course, points)`. Repositories without
+    /// durable data have none.
+    fn course_treasure_points(&self) -> RepositoryFuture<'_, Result<Vec<(u8, u32)>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Takes one point from a course as a game on it starts. Repositories without durable data
+    /// do nothing.
+    fn spend_course_treasure_point(
+        &self,
+        _course: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// A course's treasure point, 0..=1000; a course without a row is full.
+    fn course_treasure_point(
+        &self,
+        _course: u8,
+    ) -> RepositoryFuture<'_, Result<u32, EconomyError>> {
+        Box::pin(std::future::ready(Ok(1_000)))
+    }
+
+    /// Files one player's treasure items from one settled match, once; a repeat returns what
+    /// was filed the first time, whatever it now asks. An item whose stack is full is left
+    /// out. Repositories without durable inventory refuse it without mutating.
+    fn grant_treasure(
+        &self,
+        _request: TreasureGrant,
+    ) -> RepositoryFuture<'_, Result<Vec<TreasureGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
     }
 
     /// Pays one match card bonus, or returns the one already paid for that match and player

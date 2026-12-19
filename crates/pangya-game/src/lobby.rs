@@ -170,6 +170,8 @@ pub enum LobbyRoomCommand {
     TeamChat(Vec<u8>),
     /// Broadcast a durable retail equipment change to every room member.
     EquipmentAnnounce(pangya_protocol::RetailEquipmentAnnounce),
+    /// Add the caller's Treasure Hunter bonus to the room's versus meter.
+    TreasureBonus(crate::treasure::TreasureBonus),
     /// Broadcast GM-controlled atmosphere to every room member.
     Atmosphere {
         /// Optional weather value.
@@ -1681,6 +1683,10 @@ impl LobbyRegistry {
                 .map(LobbyRouteResult::Tourney),
             LobbyRoomCommand::EquipmentAnnounce(announce) => handle
                 .announce_equipment(announce)
+                .await
+                .map(|()| LobbyRouteResult::ChatAccepted),
+            LobbyRoomCommand::TreasureBonus(bonus) => handle
+                .treasure_bonus(connection_id, bonus)
                 .await
                 .map(|()| LobbyRouteResult::ChatAccepted),
             LobbyRoomCommand::Atmosphere { weather, wind } => handle
