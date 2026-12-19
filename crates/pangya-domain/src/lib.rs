@@ -7897,6 +7897,7 @@ pub struct RoomSummary {
     password_protected: bool,
     profile: RoomProfile,
     channel: Option<u8>,
+    in_game: bool,
 }
 
 impl RoomSummary {
@@ -7920,7 +7921,21 @@ impl RoomSummary {
             password_protected,
             profile,
             channel: None,
+            in_game: false,
         }
+    }
+
+    /// Marks whether the room is playing a match.
+    #[must_use]
+    pub const fn with_in_game(mut self, in_game: bool) -> Self {
+        self.in_game = in_game;
+        self
+    }
+
+    /// Whether the room is playing a match.
+    #[must_use]
+    pub const fn in_game(&self) -> bool {
+        self.in_game
     }
 
     /// Associates this summary with the retail channel that owns it.

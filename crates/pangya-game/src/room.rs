@@ -769,6 +769,7 @@ enum MatchDeadlineKind {
     StrokeLoading,
     StrokeTurn(u64),
     StrokeGame(u64),
+    GrandPrixCountdown,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -816,11 +817,17 @@ struct DeadlineScheduler {
     stroke_paused_at: Option<Instant>,
     /// Pauses accepted in the current stroke match.
     stroke_pauses: u8,
+    /// A scheduled Grand Prix: the next countdown notice and the start.
+    grand_prix: Option<(Instant, Instant)>,
 }
 
 /// Pauses one stroke match accepts. SuperSS refuses a fourth (`m_count_pause++ >= 3`,
 /// `Game Server/GAME/versus_base.cpp:3105`).
 const MAX_STROKE_PAUSES: u8 = 3;
+
+/// How long a due Grand Prix start waits before it is asked for again
+/// (`room_grand_prix.cpp:645-650`).
+const GRAND_PRIX_START_RETRY: Duration = Duration::from_secs(10);
 
 impl DeadlineScheduler {
     /// Freezes the stroke clocks. Refused when already paused or out of pauses, as SuperSS
@@ -874,6 +881,10 @@ impl DeadlineScheduler {
                     at,
                     kind: MatchDeadlineKind::StrokeTurn(generation),
                 }),
+            self.grand_prix.map(|(at, _)| ScheduledDeadline {
+                at,
+                kind: MatchDeadlineKind::GrandPrixCountdown,
+            }),
         ];
         candidates
             .into_iter()
@@ -901,6 +912,8 @@ impl DeadlineScheduler {
                     self.stroke_game = None;
                 }
             }
+            // The countdown handler sets its own next notice.
+            MatchDeadlineKind::GrandPrixCountdown => {}
         }
     }
 
@@ -1055,6 +1068,7 @@ impl RoomState {
             self.password.is_some(),
             self.settings.profile(),
         )
+        .with_in_game(self.match_active())
     }
 
     fn snapshot(&self) -> RoomSnapshot {
@@ -1679,14 +1693,19 @@ impl RoomState {
         if self.match_active() {
             return Err(RoomError::MatchActive);
         }
-        if self.settings.profile().mode != tourney::TOURNEY_MODE
-            || self
-                .members
-                .iter()
-                .any(|member| !member.owner && !member.ready)
+        // A scheduled Grand Prix is started by its clock, not by a master waiting on ready
+        // players: SuperSS's Grand Prix room is always ready (`room_grand_prix.cpp:85-92`).
+        let scheduled = self.deadlines.grand_prix.is_some();
+        if !scheduled
+            && (self.settings.profile().mode != tourney::TOURNEY_MODE
+                || self
+                    .members
+                    .iter()
+                    .any(|member| !member.owner && !member.ready))
         {
             return Ok(TourneyReply::Refused);
         }
+        self.deadlines.grand_prix = None;
         self.tourney = Some(Tourney::new(
             self.members
                 .iter()
@@ -1704,6 +1723,10 @@ impl RoomState {
     ) -> Result<TourneyReply, RoomError> {
         match command {
             TourneyCommand::Start(setup) => self.start_tourney(caller, setup),
+            TourneyCommand::ScheduleGrandPrix(delay) => {
+                self.member_index(caller).ok_or(RoomError::NotMember)?;
+                Ok(self.schedule_grand_prix(caller, delay, Instant::now()))
+            }
             TourneyCommand::ShotSync(sync) => {
                 if !self.in_tourney(caller) {
                     return Ok(TourneyReply::Refused);
@@ -2700,7 +2723,82 @@ impl RoomState {
             MatchDeadlineKind::StrokeGame(generation) => {
                 self.handle_stroke_deadline(StrokeDeadline::Game { generation })
             }
+            MatchDeadlineKind::GrandPrixCountdown => {
+                self.grand_prix_countdown(Instant::now());
+                RoomCloseOutcome::None
+            }
         }
+    }
+
+    /// Schedules this Grand Prix room's start `delay` from `now`, announcing the time left to
+    /// the room at once. Refused for a room that is not a Grand Prix or is playing. A room
+    /// already counting down keeps its start and tells only `caller`, who just joined, the time
+    /// left.
+    fn schedule_grand_prix(
+        &mut self,
+        caller: PlayerConnectionId,
+        delay: Duration,
+        now: Instant,
+    ) -> TourneyReply {
+        if self.settings.profile().grand_prix.is_none() || self.match_active() {
+            return TourneyReply::Refused;
+        }
+        match self.deadlines.grand_prix {
+            None => {
+                self.deadlines.grand_prix = Some((now, now + delay));
+                self.grand_prix_countdown(now);
+            }
+            Some((_, start)) => {
+                let seconds = u32::try_from(
+                    start
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .div_ceil(1000),
+                )
+                .unwrap_or(u32::MAX);
+                if seconds > 0
+                    && let Some(member) = self
+                        .member_index(caller)
+                        .and_then(|index| self.members.get(index))
+                {
+                    let _delivered = self.deliver(
+                        member,
+                        RoomEvent::Tourney(TourneyEvent::GrandPrixCountdown(seconds)),
+                    );
+                }
+            }
+        }
+        TourneyReply::Scheduled
+    }
+
+    /// One step of a scheduled Grand Prix's countdown (`RoomGrandPrix::count_down_to_start`,
+    /// `room_grand_prix.cpp:627-742`): tells the room the seconds left and sets the next notice;
+    /// once the start is due, hands the start to the master's connection. A start that does not
+    /// take is asked for again ten seconds later, as SuperSS retries it.
+    fn grand_prix_countdown(&mut self, now: Instant) {
+        let Some((_, start)) = self.deadlines.grand_prix else {
+            return;
+        };
+        if self.tourney.is_some() {
+            self.deadlines.grand_prix = None;
+            return;
+        }
+        let left = start.saturating_duration_since(now);
+        let seconds = u32::try_from(left.as_millis().div_ceil(1000)).unwrap_or(u32::MAX);
+        if seconds == 0 {
+            if let Some(master) = self.members.iter().find(|member| member.owner) {
+                let _delivered =
+                    self.deliver(master, RoomEvent::Tourney(TourneyEvent::GrandPrixStartDue));
+            }
+            self.deadlines.grand_prix = Some((now + GRAND_PRIX_START_RETRY, start));
+            return;
+        }
+        self.broadcast_tourney(TourneyEvent::GrandPrixCountdown(seconds));
+        let next = seconds - crate::grand_prix::countdown_step(seconds);
+        let at = start
+            .checked_sub(Duration::from_secs(u64::from(next)))
+            .unwrap_or(now);
+        self.deadlines.grand_prix = Some((at.max(now), start));
     }
 
     fn handle_stroke_deadline(&mut self, deadline: StrokeDeadline) -> RoomCloseOutcome {
@@ -4093,7 +4191,9 @@ async fn run_room(
             biased;
             () = &mut sleeper, if scheduled.is_some() => {
                 if let Some(deadline) = scheduled {
+                    let was_in_game = state.match_active();
                     let _work = state.handle_deadline(deadline.kind);
+                    publish_match_state(&state, was_in_game, events.as_ref());
                 }
             }
             command = control.recv() => match command {
@@ -4149,7 +4249,11 @@ async fn run_room(
                 }
             },
             command = normal.recv() => match command {
-                Some(command) => open = handle_normal(&mut state, command, events.as_ref()).await,
+                Some(command) => {
+                    let was_in_game = state.match_active();
+                    open = handle_normal(&mut state, command, events.as_ref()).await;
+                    publish_match_state(&state, was_in_game, events.as_ref());
+                }
                 None => {
                     if control.is_closed() { open = false; }
                 }
@@ -4549,6 +4653,20 @@ async fn handle_normal(
             let _ignored = reply.send(result);
             open
         }
+    }
+}
+
+/// Tells the lobby the room's summary when a match started or ended, so the room list shows
+/// whether it is playing (SuperSS updates the room on start, `room_grand_prix.cpp:574`, `:646`).
+fn publish_match_state(
+    state: &RoomState,
+    was_in_game: bool,
+    events: Option<&mpsc::Sender<RoomActorEvent>>,
+) {
+    if state.match_active() != was_in_game
+        && let Some(events) = events
+    {
+        let _ignored = events.try_send(RoomActorEvent::Summary(state.summary()));
     }
 }
 

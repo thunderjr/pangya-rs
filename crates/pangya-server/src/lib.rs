@@ -501,6 +501,8 @@ struct OperatorTables {
     scratchy: ScratchyTable,
     /// Each player's current hole, shared with the admin API's read-only live view.
     live_board: pangya_domain::LiveBoard,
+    /// Which Grand Prix event types are on and the clock their schedule follows.
+    grand_prix: pangya_game::GrandPrixSchedule,
 }
 
 fn compose_game_service<R>(
@@ -522,6 +524,7 @@ where
                 .with_box_tables(tables.boxes)
                 .with_scratchy_table(tables.scratchy)
                 .with_live_board(tables.live_board)
+                .with_grand_prix_schedule(tables.grand_prix)
         })
         .map(|service| match shop_overlay {
             Some(overlay) => service.with_shop_overlay(overlay),
@@ -661,6 +664,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                     boxes: box_tables,
                     scratchy: scratchy_table,
                     live_board: live_board.clone(),
+                    grand_prix: config.grand_prix_schedule,
                 },
             )?)
         }

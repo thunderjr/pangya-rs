@@ -17138,8 +17138,11 @@ async fn game_retail_grand_prix_lobby_round_trips_and_gates_rooms(pool: PgPool) 
             .collect()
     };
 
+    // The channel's rooms come first, so each event row can show its room (`0x0047`), then the
+    // lobby with event type 1 on, SuperSS's default.
     send_packet(&mut stream, key, 3, 0x0176, &[]).await;
-    let mut joined = words(&[0, 0, 0]);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0047);
+    let mut joined = words(&[0, 1, 1, 0]);
     joined.extend_from_slice(&0.0_f32.to_le_bytes());
     assert_eq!(receive_packet(&mut stream, key).await, (0x0250, joined));
     send_packet(&mut stream, key, 4, 0x0179, &0x6c00_0001_u32.to_le_bytes()).await;
@@ -17453,6 +17456,7 @@ fn grand_prix_catalog() -> Catalog {
         &[
             event(0x100, 0, b"Rookie Cup"),
             event(0x200, 0x100, b"Rookie Cup II"),
+            scheduled_event(event(GP_SCHEDULED, 0, b"Beginner Cup")),
         ],
     );
     // Three class-1 AI golfers: `active, id, name[36], better, character, class`.
@@ -17478,6 +17482,19 @@ fn grand_prix_catalog() -> Catalog {
 }
 
 const GP_TICKET: u32 = 0x1a00_0264;
+/// A Beginner-tab event (tab bits 19-23 = 1) of event type 1 that opens at 10:00 and starts
+/// at 10:10.
+const GP_SCHEDULED: u32 = 0x0008_1901;
+
+/// Turns a `GrandPrixData` row into [`GP_SCHEDULED`]'s schedule: event type @12, then the open
+/// and start `SYSTEMTIME`s @240 and @256, whose hour and minute sit 8 bytes in.
+fn scheduled_event(mut row: Vec<u8>) -> Vec<u8> {
+    row[12..16].copy_from_slice(&1_u32.to_le_bytes());
+    row[248..250].copy_from_slice(&10_u16.to_le_bytes());
+    row[264..266].copy_from_slice(&10_u16.to_le_bytes());
+    row[266..268].copy_from_slice(&10_u16.to_le_bytes());
+    row
+}
 
 /// Issue #16: a Rookie Grand Prix is playable. Entry is refused while the player holds no ticket
 /// (`0x06700009`) or the event is locked behind an uncleared one (`0x0670000A`); with a
@@ -17708,9 +17725,10 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         .collect();
     assert!(left.contains(&0x0254), "Grand Prix room left: {left:x?}");
     send_packet(&mut stream, key, 13, 0x0176, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0047, "rooms");
     let (opcode, lobby) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0250);
-    assert_eq!(lobby[8..20], words(&[1, 0x100, position]), "one clear");
+    assert_eq!(lobby[12..24], words(&[1, 0x100, position]), "one clear");
     send_packet(&mut stream, key, 14, 0x0179, &0x200_u32.to_le_bytes()).await;
     assert_eq!(
         receive_packet(&mut stream, key).await.0,

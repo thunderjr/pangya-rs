@@ -330,3 +330,279 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+/// A Grand Prix service on [`grand_prix_catalog`] whose clock reads `seconds` into the day.
+fn scheduled_grand_prix_service(
+    pool: &PgPool,
+    seconds: u64,
+    schedule: pangya_game::GrandPrixSchedule,
+) -> Arc<GameService<PgRepository>> {
+    let catalog = grand_prix_catalog();
+    let course = catalog
+        .declared_course_plan(CourseId::new(0x2800_0007).expect("course"), 1, 0, 3)
+        .expect("one-hole course");
+    Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 400,
+                    outbound_room_event_capacity: 256,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(5),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: None,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("Grand Prix service")
+        .with_clock(FixedGameClock(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 20 + seconds),
+        ))
+        .with_grand_prix_schedule(schedule),
+    )
+}
+
+async fn give_grand_prix_tickets(pool: &PgPool, account: AccountId) {
+    sqlx::query(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.gp.ticket', 2, 'consumable')",
+    )
+    .bind(account.get())
+    .bind(i64::from(GP_TICKET))
+    .execute(pool)
+    .await
+    .expect("tickets");
+}
+
+fn le_words(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// Issue #16: a scheduled Grand Prix takes entrants only from its open time to its start
+/// (`0x0253 {0x0670000C}`) and only while its event type is on (`0x0253 {0x0670000B}`)
+/// (`channel.cpp:4378-4395`, `:4460-4465`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_scheduled_grand_prix_admits_only_inside_its_window(pool: PgPool) {
+    for (seconds, schedule, refusal) in [
+        // 09:59, a minute before it opens.
+        (
+            9 * 3_600 + 59 * 60,
+            pangya_game::GrandPrixSchedule::default(),
+            0x0670_000c,
+        ),
+        // 10:11, a minute after it started.
+        (
+            10 * 3_600 + 11 * 60,
+            pangya_game::GrandPrixSchedule::default(),
+            0x0670_000c,
+        ),
+        // 10:05 with event type 1 off.
+        (
+            10 * 3_600 + 5 * 60,
+            pangya_game::GrandPrixSchedule {
+                event_types: 0,
+                utc_offset_minutes: 0,
+            },
+            0x0670_000b,
+        ),
+        // 07:05 UTC is 10:05 three hours east.
+        (
+            7 * 3_600 + 5 * 60,
+            pangya_game::GrandPrixSchedule {
+                event_types: 1,
+                utc_offset_minutes: 180,
+            },
+            0,
+        ),
+    ] {
+        let service = scheduled_grand_prix_service(&pool, seconds, schedule);
+        let (address, shutdown, task) = start_service(service).await;
+        let name = format!("GpW{seconds}");
+        let mut players = join_players(&pool, address, &[name.as_str()]).await;
+        let player = &mut players[0];
+        give_grand_prix_tickets(&pool, player.account).await;
+        send_packet(
+            &mut player.stream,
+            player.key,
+            3,
+            0x0179,
+            &GP_SCHEDULED.to_le_bytes(),
+        )
+        .await;
+        let (opcode, body) = receive_packet(&mut player.stream, player.key).await;
+        if refusal == 0 {
+            assert_eq!(opcode, 0x0049, "admitted inside the window");
+        } else {
+            assert_eq!((opcode, body), (0x0253, le_words(&[refusal])));
+        }
+        drop(players);
+        shutdown.cancel();
+        assert!(task.await.expect("join").is_ok());
+    }
+}
+
+/// Issue #16: a scheduled Grand Prix seats every entrant in one 30-seat room, counts down to
+/// its start (`0x0040` subtype 11) and starts on its own, with no Start pressed: each player's
+/// card spends its ticket, the shared AI field is the same for both, and once both have
+/// finished each is ranked among the golfers and the other player and paid its place
+/// (`0x0258`, `0x0216`, `0x025A`) (`room_grand_prix.cpp:35-745`, `grand_prix.cpp:1548-1583`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_scheduled_grand_prix_starts_on_its_clock_and_ranks_its_players(pool: PgPool) {
+    // 10:09:57, three seconds before the start.
+    let service = scheduled_grand_prix_service(
+        &pool,
+        10 * 3_600 + 9 * 60 + 57,
+        pangya_game::GrandPrixSchedule::default(),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let mut players = join_players(&pool, address, &["GpEarly", "GpLate"]).await;
+    for player in &players {
+        give_grand_prix_tickets(&pool, player.account).await;
+    }
+
+    // The first entrant opens the event's room and hears the time left at once.
+    let first = &mut players[0];
+    send_packet(
+        &mut first.stream,
+        first.key,
+        3,
+        0x0179,
+        &GP_SCHEDULED.to_le_bytes(),
+    )
+    .await;
+    let (opcode, room) = receive_packet(&mut first.stream, first.key).await;
+    assert_eq!(opcode, 0x0049, "Grand Prix room opened");
+    assert_eq!(
+        room[room.len() - 16..],
+        le_words(&[1, GP_SCHEDULED, GP_SCHEDULED, 0]),
+        "the room carries its event"
+    );
+    let opened = drain_frames(&mut first.stream, first.key, Duration::from_millis(400)).await;
+    assert_eq!(opened[0].0, 0x0048, "census");
+    assert_eq!(
+        opened[1],
+        (
+            0x0040,
+            [&[11_u8, 0, 0, 0, 0][..], &3_u32.to_le_bytes()].concat()
+        ),
+        "three seconds to the start"
+    );
+
+    // The second joins the same room rather than opening another.
+    let second = &mut players[1];
+    send_packet(
+        &mut second.stream,
+        second.key,
+        3,
+        0x0179,
+        &GP_SCHEDULED.to_le_bytes(),
+    )
+    .await;
+    let (opcode, _) = receive_packet(&mut second.stream, second.key).await;
+    assert_eq!(opcode, 0x0049, "joined the event's room");
+
+    // Nobody presses Start: the clock does. Each card spends its ticket and is told the field.
+    let mut fields = Vec::new();
+    for player in &mut players {
+        let mut frames = drain_frames_until_seen(
+            &mut player.stream,
+            player.key,
+            Duration::from_secs(6),
+            |seen| seen.iter().any(|(opcode, _)| *opcode == 0x0052),
+        )
+        .await;
+        frames
+            .extend(drain_frames(&mut player.stream, player.key, Duration::from_millis(400)).await);
+        let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+        assert!(
+            opcodes.contains(&0x0216) && opcodes.contains(&0x0052),
+            "card {} started: {opcodes:04x?}",
+            player.id
+        );
+        let (_, field) = frames
+            .iter()
+            .find(|(opcode, _)| *opcode == 0x0256)
+            .expect("AI field");
+        fields.push(field.clone());
+    }
+    assert_eq!(fields[0], fields[1], "one field for the room");
+    // The Grand Prix lobby now lists the event's room as playing: the record's "waiting" byte,
+    // after the count, kind, marker and 64-byte name and the public flag, is clear.
+    let mut watchers = join_players(&pool, address, &["GpWatch"]).await;
+    let watcher = &mut watchers[0];
+    send_packet(&mut watcher.stream, watcher.key, 3, 0x0176, &[]).await;
+    let (opcode, rooms) = receive_packet(&mut watcher.stream, watcher.key).await;
+    assert_eq!(opcode, 0x0047);
+    assert_eq!((rooms[0], rooms[4 + 64 + 1]), (1, 0), "one room, in game");
+    drop(watchers);
+    for player in &players {
+        let tickets: i64 = sqlx::query_scalar(
+            "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+        )
+        .bind(player.account.get())
+        .bind(i64::from(GP_TICKET))
+        .fetch_one(&pool)
+        .await
+        .expect("tickets");
+        assert_eq!(tickets, 1, "one ticket spent");
+    }
+    for player in &mut players {
+        send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
+        let intro =
+            drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
+        assert!(intro.contains(&0x0053), "hole introduced: {intro:04x?}");
+    }
+
+    // Both play the hole; the results come once the second has finished.
+    let _ = play_hole(&mut players[0]).await;
+    let late = &mut players[1];
+    let _ = drain_available(&mut late.stream, late.key, Duration::from_millis(600)).await;
+    let last = play_hole(&mut players[1]).await;
+    let early = &mut players[0];
+    let first_results =
+        drain_available(&mut early.stream, early.key, Duration::from_millis(1500)).await;
+    for frames in [&first_results, &last] {
+        let finish: Vec<u16> = frames
+            .iter()
+            .copied()
+            .filter(|opcode| matches!(opcode, 0x0079 | 0x0258 | 0x025a))
+            .collect();
+        assert_eq!(finish, [0x0079, 0x0258, 0x025a], "{frames:04x?}");
+    }
+    let clears: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT account_id, best_position FROM grand_prix_clears WHERE event_link = $1 \
+         ORDER BY best_position",
+    )
+    .bind(i64::from(GP_SCHEDULED))
+    .fetch_all(&pool)
+    .await
+    .expect("clears");
+    assert_eq!(clears.len(), 2, "both players' places recorded");
+    assert_ne!(clears[0].1, clears[1].1, "two players never share a place");
+
+    drop(players);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

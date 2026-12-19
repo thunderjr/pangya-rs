@@ -109,6 +109,12 @@ pang_rate = 100
 # (SuperSS ChuvaRate; 100 is about 2.7% rain per hole).
 rain_rate = 100
 
+[game.grand_prix]
+# Grand Prix event types that are on (1-16); type 0 events are always on.
+event_types = [1]
+# Scheduled events open and start on this clock, in minutes east of UTC.
+utc_offset_minutes = 0
+
 [http]
 bind = "127.0.0.1:8080"
 metrics = true
