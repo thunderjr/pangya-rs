@@ -1674,7 +1674,9 @@ impl RoomState {
             connection_id,
             score,
             pang: result.pang_reward(),
-            experience: result.experience_reward(),
+            experience: result
+                .experience_reward()
+                .saturating_add(result.card_experience_bonus()),
         };
         let recorded = self
             .tourney
@@ -1696,7 +1698,7 @@ impl RoomState {
             strokes: u8::try_from(result.strokes().get()).unwrap_or(u8::MAX),
             score,
             pang: result.pang_reward(),
-            bonus_pang: 0,
+            bonus_pang: result.card_pang_bonus(),
             hole_finished: true,
         }));
         self.broadcast_tourney(TourneyEvent::Finished {

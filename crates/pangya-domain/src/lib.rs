@@ -2463,6 +2463,7 @@ pub struct SoloMatchResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl SoloMatchResult {
@@ -2486,7 +2487,29 @@ impl SoloMatchResult {
             experience_reward: reward.experience(),
             pang_balance: balances.pang(),
             experience_balance: balances.experience(),
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Match ID.
     #[must_use]
