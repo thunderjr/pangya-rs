@@ -234,7 +234,8 @@ pub use us852_match::{
     RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck,
     RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
     RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailRateTable, RetailShotCommitRelay,
-    RetailShotSync, RetailStanding, RetailTurnEnd, RetailTurnStart, RetailWeather,
+    RetailShotSync, RetailStanding, RetailTeamHoleFinish, RetailTeamMatchDecided,
+    RetailTeamMatchFinish, RetailTeamStanding, RetailTurnEnd, RetailTurnStart, RetailWeather,
 };
 pub use us852_match_relay::{
     RETAIL_MAX_CLUB_INDEX, RetailAimRotateRequest, RetailClubChangeAnnounce,

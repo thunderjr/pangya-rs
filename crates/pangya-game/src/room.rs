@@ -40,7 +40,7 @@ use crate::{
     stroke_state::{
         BallPosition, HoleInfo, HoleSnapshot, StrokeDeadline, StrokeDeadlineOutcome,
         StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase,
-        StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan,
+        StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan, TeamScore,
     },
     team_match,
     tourney::{
@@ -345,6 +345,8 @@ pub enum RoomEvent {
     },
     /// Exact durable stroke abort was acknowledged.
     StrokeAborted(AbortStrokeMatch),
+    /// A team match is over: holes won and the winner. Precedes its settlement.
+    TeamMatchDecided(TeamScore),
     /// A participant left the match in progress; the others are told who.
     MatchParticipantLeft {
         /// The departed participant.
@@ -2247,26 +2249,33 @@ impl RoomState {
         &mut self,
         result: StrokeMatchResult,
     ) -> Result<StrokeMatchResult, StrokeMatchError> {
-        let (roster, committed, generation, mut delivered) =
-            if let Some(terminal) = self.stroke_terminal {
-                if terminal.result != result {
-                    return Err(StrokeMatchError::IdentityMismatch);
-                }
-                (
-                    terminal.roster,
-                    terminal.result,
-                    terminal.generation,
-                    terminal.delivered,
-                )
-            } else {
-                let roster = self
-                    .stroke
-                    .roster_seats()
-                    .ok_or(StrokeMatchError::InvalidPhase)?;
-                let generation = self.stroke.game_generation().unwrap_or(0);
-                let committed = self.stroke.apply_commit(result)?;
-                (roster, committed, generation, [false; MAX_STROKE_PLAYERS])
-            };
+        let (roster, committed, generation, mut delivered) = if let Some(terminal) =
+            self.stroke_terminal
+        {
+            if terminal.result != result {
+                return Err(StrokeMatchError::IdentityMismatch);
+            }
+            (
+                terminal.roster,
+                terminal.result,
+                terminal.generation,
+                terminal.delivered,
+            )
+        } else {
+            let roster = self
+                .stroke
+                .roster_seats()
+                .ok_or(StrokeMatchError::InvalidPhase)?;
+            let generation = self.stroke.game_generation().unwrap_or(0);
+            let team = self.stroke.team_score();
+            let committed = self.stroke.apply_commit(result)?;
+            // A team match tells everyone it is decided, and the score, ahead of the results
+            // (`0x0199`, then `0x0091`; SuperSS `Match::changeHole`, `match.cpp:378-435`).
+            if let Some(score) = team {
+                self.broadcast_connections(roster.as_slice(), RoomEvent::TeamMatchDecided(score));
+            }
+            (roster, committed, generation, [false; MAX_STROKE_PLAYERS])
+        };
         self.pending_stroke_persistence = None;
         self.stroke_persistence_recipient = None;
         self.stroke_persistence_event_delivered = false;

@@ -46,7 +46,7 @@ pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
     BallPosition, HoleInfo, HoleSnapshot, MAX_STROKE_STROKES, PlayerBall,
     STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError,
-    StrokeMatchPhase, StrokeStartPlan,
+    StrokeMatchPhase, StrokeStartPlan, TeamScore,
 };
 
 use std::{
@@ -167,27 +167,27 @@ use pangya_protocol::{
     RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport, RetailSlotAssignItem,
     RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect,
     RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat,
-    RetailTeamChatMessage, RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal,
-    RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand, RoomCommandResult,
-    RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection, RoomJoinRequest,
-    RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest, RoomListResponse,
-    RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailTeamChatMessage, RetailTeamHoleFinish, RetailTeamMatchDecided, RetailTeamMatchFinish,
+    RetailTeamStanding, RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather,
+    RoomChatEvent, RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse,
+    RoomCreateRequest, RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest,
+    RoomListKind, RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind,
+    RoomPlayerFlags, RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -887,6 +887,9 @@ enum AbortResolution {
 #[derive(Clone, Debug, Default)]
 struct ConnectionMatchContext {
     stroke: Option<ConnectionStrokeContext>,
+    /// A team match's final score, told just before its settlement arrives; the results then
+    /// go out as `0x0091` rather than `0x0066`.
+    team_score: Option<TeamScore>,
     /// One-based hole currently loading/playing in a retail card.
     solo_hole: u8,
     /// A practice card moved to its next hole and the client is loading it: the hole's
@@ -6295,6 +6298,11 @@ where
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::TeamMatchDecided(score) => {
+                    self.send(framed, &RetailTeamMatchDecided).await?;
+                    match_context.team_score = Some(*score);
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::TeamChat { nickname, message } => {
                     self.send(
                         framed,
@@ -6840,7 +6848,8 @@ where
                             .position(|candidate| *candidate == connection_id)?;
                         result.players().get(index).copied()
                     });
-                    self.send_retail_stroke_committed(framed, *result, match_context.stroke)
+                    let team = match_context.team_score.take();
+                    self.send_retail_stroke_committed(framed, *result, match_context.stroke, team)
                         .await?;
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
@@ -6925,6 +6934,7 @@ where
             RoomEvent::MatchParticipantLeft { .. }
             | RoomEvent::StrokeInGameRequested(_)
             | RoomEvent::TeamChat { .. }
+            | RoomEvent::TeamMatchDecided(_)
             | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
@@ -8196,6 +8206,7 @@ where
         framed: &mut Framed<TcpStream, FrameCodec>,
         result: StrokeMatchResult,
         context: Option<ConnectionStrokeContext>,
+        team: Option<TeamScore>,
     ) -> Result<(), GameRuntimeError> {
         let context = context.ok_or(GameRuntimeError::Protocol)?;
         if context.match_id != result.match_id() {
@@ -8228,6 +8239,39 @@ where
             })
             .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
+        if let Some(score) = team {
+            // A team match ends with SuperSS's `0x0091` (`Match::sendPlacar`,
+            // `Game Server/GAME/match.cpp:1294-1325`), its lines in roster order. `0x0199`
+            // already told the players it was decided.
+            let standings = result
+                .players()
+                .iter()
+                .zip(&context.roster)
+                .map(|(player, connection_id)| RetailTeamStanding {
+                    connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+                    place: player.place().get(),
+                    strokes: i8::try_from(player.strokes()).unwrap_or(i8::MAX),
+                    experience: u16::try_from(
+                        player
+                            .experience_reward()
+                            .saturating_add(player.card_experience_bonus()),
+                    )
+                    .unwrap_or(u16::MAX),
+                    pang: player.pang_reward(),
+                    bonus_pang: player.card_pang_bonus(),
+                })
+                .collect();
+            return self
+                .send(
+                    framed,
+                    &RetailTeamMatchFinish {
+                        standings,
+                        points: score.points,
+                        winner: score.winner,
+                    },
+                )
+                .await;
+        }
         // A terminal room event is delivered once to each captured roster member, including the
         // last finisher's opponent. Emit the terminal hole marker here (rather than in the command
         // path) so every player gets exactly one `0x0065`, then one authoritative `0x0066`.
@@ -9204,6 +9248,20 @@ where
                             }),
                         )
                         .await;
+                }
+                Ok(Some(state))
+            }
+            (GameState::InStrokeMatch, <RetailTeamHoleFinish as DecodePacket>::OPCODE) => {
+                // A team's hole finish (9 putt, 10 chip-in). SuperSS answers nothing
+                // (`match.cpp:483-503`); the hole-out already decided the hole here.
+                if decode_packet_payload::<RetailTeamHoleFinish>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                )
+                .is_err()
+                {
+                    tracing::debug!("malformed team hole finish dropped");
                 }
                 Ok(Some(state))
             }
