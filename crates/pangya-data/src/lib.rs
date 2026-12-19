@@ -14,6 +14,7 @@ use std::{
     io::Read as _,
     path::{Component, Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use cap_std::{ambient_authority, fs::Dir};
@@ -771,7 +772,105 @@ pub struct CatalogRecord {
     mailable: bool,
 }
 
+/// The shop fields of a real client row, as the client will draw them (`IFF::ShopDados` and
+/// `IFF::DateDados`, SuperSS-Dev `Projeto IOCP/TYPE/data_iff.h:46-137`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientShopRow {
+    /// Price, in the row's currency.
+    pub price: u32,
+    /// Shop flag (`0x68`).
+    pub flag: u8,
+    /// Banner byte (`0x69`).
+    pub banner: u8,
+    /// The date window, when `active_date` is set and both ends are valid dates (read as UTC).
+    pub window: Option<(SystemTime, SystemTime)>,
+}
+
+impl ClientShopRow {
+    /// Whether the client's shop lists the row and it is not priced at the unavailable sentinel.
+    #[must_use]
+    pub const fn listed(self) -> bool {
+        self.flag & CLIENT_SHOP_LISTED_BIT != 0 && self.price != CLIENT_UNAVAILABLE_PRICE
+    }
+
+    /// Whether the row is drawn and charged in Cookies.
+    #[must_use]
+    pub const fn cookie(self) -> bool {
+        self.flag & CLIENT_SHOP_CASH_BIT != 0
+    }
+
+    /// The New banner.
+    #[must_use]
+    pub const fn is_new(self) -> bool {
+        self.banner & 0x01 != 0
+    }
+
+    /// The Hot banner.
+    #[must_use]
+    pub const fn is_hot(self) -> bool {
+        self.banner & 0x02 != 0
+    }
+}
+
+/// Offset of a client record's `active_date` word; the start and end `SYSTEMTIME`s follow.
+const CLIENT_DATE_OFFSET: usize = 0x84;
+
+/// A Windows `SYSTEMTIME` (year, month, day of week, day, hour, minute, second, milliseconds)
+/// as a UTC instant, or `None` for an unset or impossible date.
+fn systemtime(bytes: &[u8]) -> Option<SystemTime> {
+    let word = |index: usize| -> Option<i64> {
+        let at = index * 2;
+        Some(i64::from(u16::from_le_bytes([
+            *bytes.get(at)?,
+            *bytes.get(at + 1)?,
+        ])))
+    };
+    let (year, month, day) = (word(0)?, word(1)?, word(3)?);
+    let (hour, minute, second) = (word(4)?, word(5)?, word(6)?);
+    if year < 1970
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm, proleptic Gregorian).
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(seconds).ok()?))
+}
+
 impl CatalogRecord {
+    /// The row's shop fields as the client's own table carries them, for a real client row wide
+    /// enough to hold them; `None` for the synthetic schemas.
+    #[must_use]
+    pub fn client_shop(&self) -> Option<ClientShopRow> {
+        // `opaque` starts right after the type id.
+        let base = CLIENT_TYPE_ID_OFFSET + 4;
+        let at = |offset: usize| offset.checked_sub(base);
+        let bytes = &*self.opaque;
+        let price = bytes.get(at(CLIENT_PRICE_OFFSET)?..at(CLIENT_PRICE_OFFSET)? + 4)?;
+        let flag = *bytes.get(at(CLIENT_SHOP_FLAG_OFFSET)?)?;
+        let banner = *bytes.get(at(CLIENT_SHOP_BANNER_OFFSET)?)?;
+        let window = bytes
+            .get(at(CLIENT_DATE_OFFSET)?..at(CLIENT_DATE_OFFSET)? + 36)
+            .filter(|date| u32::from_le_bytes([date[0], date[1], date[2], date[3]]) != 0)
+            .and_then(|date| Some((systemtime(&date[4..20])?, systemtime(&date[20..36])?)));
+        Some(ClientShopRow {
+            price: u32::from_le_bytes(price.try_into().ok()?),
+            flag,
+            banner,
+            window,
+        })
+    }
+
     /// Whether the client lets this item go by mail or into a sale shop; always `false` for
     /// the synthetic schemas, which carry no shop flag.
     #[must_use]
@@ -3000,6 +3099,48 @@ mod tests {
     /// silently empties the shop. This builds a record with the measured header layout and
     /// checks both that a sellable row is priced and that the two "not really for sale" markers
     /// are honoured.
+    #[test]
+    fn a_client_row_reports_its_shop_fields_and_window() {
+        let mut row = [0_u8; 0xA8];
+        row[0] = 1;
+        row[CLIENT_TYPE_ID_OFFSET..CLIENT_TYPE_ID_OFFSET + 4]
+            .copy_from_slice(&0x1000_0001_u32.to_le_bytes());
+        row[CLIENT_PRICE_OFFSET..CLIENT_PRICE_OFFSET + 4].copy_from_slice(&300_u32.to_le_bytes());
+        row[CLIENT_SHOP_FLAG_OFFSET] = 0x21;
+        row[CLIENT_SHOP_BANNER_OFFSET] = 0x02;
+        row[CLIENT_DATE_OFFSET] = 1;
+        for (offset, words) in [
+            (CLIENT_DATE_OFFSET + 4, [2015_u16, 10, 3, 7, 0, 0, 0, 0]),
+            (CLIENT_DATE_OFFSET + 20, [2015, 10, 2, 20, 23, 59, 59, 0]),
+        ] {
+            for (index, word) in words.iter().enumerate() {
+                row[offset + index * 2..offset + index * 2 + 2]
+                    .copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let record = CatalogRecord {
+            type_id: ItemTypeId::new(0x1000_0001),
+            opaque: Arc::from(&row[CLIENT_TYPE_ID_OFFSET + 4..]),
+            local_course_par: None,
+            definition: None,
+            character_part_slot: None,
+            name: None,
+            icon: None,
+            mailable: false,
+        };
+        let shop = record.client_shop().expect("a client row");
+        assert!(shop.listed() && shop.cookie() && shop.is_hot() && !shop.is_new());
+        assert_eq!(shop.price, 300);
+        // 2015-10-07T00:00:00Z and 2015-10-20T23:59:59Z.
+        assert_eq!(
+            shop.window,
+            Some((
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_444_176_000),
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_445_385_599),
+            ))
+        );
+    }
+
     #[test]
     fn client_records_yield_priced_definitions() {
         let mut record = vec![0_u8; CLIENT_PRICED_RECORD_BYTES + 2];

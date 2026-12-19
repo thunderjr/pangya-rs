@@ -45,6 +45,7 @@ mod audit;
 mod auth;
 mod catalog;
 mod inventory;
+mod preview;
 mod publish;
 mod server_status;
 pub mod session;
@@ -158,6 +159,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/shop", get(shop::list))
         // Registered before `/shop/{type_id}` reads as an ordering dependency but is not one:
         // axum matches static segments ahead of captures regardless of order.
+        .route("/shop/preview", get(preview::preview))
         .route("/shop/publish", get(publish::status).post(publish::enqueue))
         .route("/shop/publish/document", get(publish::document))
         .route("/shop/publish/claim", post(publish::claim))

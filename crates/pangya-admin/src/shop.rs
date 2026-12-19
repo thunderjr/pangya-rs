@@ -72,10 +72,10 @@ struct ShopRow {
     entry: Option<OverrideView>,
     override_enabled: Option<bool>,
     override_pang: Option<u64>,
-    /// What the server will actually charge now. `null` means it will refuse to sell, which
-    /// includes a row outside its sale window and every Cookie row (Cookie payments are not
-    /// taken yet).
+    /// What the server will actually charge now, in Pang (`null` for a Cookie row or a refusal).
     effective_pang: Option<u64>,
+    /// What the server will actually charge now, in the row's currency. `null` means it will
+    /// refuse to sell, which includes a row outside its sale window.
     effective_price: Option<Price>,
     /// True when the server's answer differs from the client's own tables.
     ///
@@ -147,11 +147,7 @@ pub(crate) async fn list(
             let definition = record.definition().copied()?;
             let client_price = price_of(definition);
             let entry = overlay.get(definition.type_id);
-            // The server trades Pang only, so a resolved Cookie row is not something it sells.
-            let effective_price = overlay
-                .resolve_at(definition, now)
-                .and_then(price_of)
-                .filter(|price| price.currency == ShopCurrency::Pang.as_str());
+            let effective_price = overlay.resolve_at(definition, now).and_then(price_of);
             Some(ShopRow {
                 type_id: definition.type_id.get(),
                 type_id_hex: format!("0x{:08x}", definition.type_id.get()),
@@ -163,7 +159,9 @@ pub(crate) async fn list(
                 entry: entry.map(OverrideView::from),
                 override_enabled: entry.and_then(|entry| entry.enabled),
                 override_pang: entry.and_then(|entry| entry.pang),
-                effective_pang: effective_price.map(|price| price.amount),
+                effective_pang: effective_price
+                    .filter(|price| price.currency == ShopCurrency::Pang.as_str())
+                    .map(|price| price.amount),
                 effective_price,
                 drift: effective_price != client_price,
             })
