@@ -308,6 +308,10 @@ pub const CLIENT_ACHIEVEMENT_OBJECTIVE_SLOTS: usize = 10;
 pub const CLIENT_PAK_COURSE_RECORD_BYTES: usize = 440;
 /// PAK `Course.iff`: `par_score_hole.par_hole[18]`.
 pub const CLIENT_PAK_COURSE_HOLE_PARS_OFFSET: usize = 384;
+/// PAK `Course.iff`: the `star` byte, difficulty stars in its low nibble.
+pub const CLIENT_PAK_COURSE_STAR_OFFSET: usize = 248;
+/// PAK `Course.iff`: `rate_pang`, a little-endian `f32` after the 43-byte `xml`.
+pub const CLIENT_PAK_COURSE_PANG_RATE_OFFSET: usize = 292;
 /// `iff::COURSE` type ids are `0x28000000` plus the zero-based wire course ordinal.
 const COURSE_TYPE_ID_BASE: u32 = 0x2800_0000;
 
@@ -1851,6 +1855,40 @@ impl Catalog {
         pars.iter()
             .all(|par| (1..=10).contains(par))
             .then_some(pars)
+    }
+
+    /// What a course contributes to match rewards: its difficulty stars and Pang rate from the
+    /// PAK `Course.iff`, and its reference clear bonus.
+    ///
+    /// SuperSS-Dev reads the stars as `star.star_num` (`Game Server/UTIL/map.cpp:93`) and the
+    /// Pang rate as `rate_pang` (`GAME/game.cpp:1256-1259`). `course` is the zero-based wire
+    /// ordinal. A course whose row is absent or of another width pays as a plain course.
+    #[must_use]
+    pub fn course_reward(&self, course: u8) -> pangya_domain::RetailCourseReward {
+        let plain = pangya_domain::RetailCourseReward::plain(course);
+        let Some(record) = self.record(
+            CatalogKind::Course,
+            ItemTypeId::new(COURSE_TYPE_ID_BASE | u32::from(course)),
+        ) else {
+            return plain;
+        };
+        if record_width(record) != CLIENT_PAK_COURSE_RECORD_BYTES {
+            return plain;
+        }
+        let base = CLIENT_TYPE_ID_OFFSET + 4;
+        let star = CLIENT_PAK_COURSE_STAR_OFFSET
+            .checked_sub(base)
+            .and_then(|at| record.opaque.get(at).copied());
+        let rate = CLIENT_PAK_COURSE_PANG_RATE_OFFSET
+            .checked_sub(base)
+            .and_then(|at| record.opaque.get(at..at + 4))
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(f32::from_le_bytes);
+        pangya_domain::RetailCourseReward {
+            star_num: star.map_or(0, |star| star & 0x0f),
+            pang_rate: rate.filter(|rate| rate.is_finite()).unwrap_or(1.0),
+            ..plain
+        }
     }
 
     /// The contents of a set as `(catalog id, quantity)`, in slot order, from the PAK

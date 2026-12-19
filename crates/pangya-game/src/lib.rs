@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod artifacts;
 mod boxes;
 mod caddies;
 mod cards;
@@ -916,6 +917,10 @@ struct ConnectionMatchContext {
     practice_report_due: bool,
     /// This connection's card in a running tournament (issue #24).
     tourney: Option<tourney_play::TourneyCard>,
+    /// The room master's artifact mana, owed once this game ends (#132). Like
+    /// [`Self::settled`], it waits for the client's end-of-game `0x0006` and survives the
+    /// return to the room for that reason.
+    artifact_charge: Option<artifacts::ArtifactCharge>,
 }
 
 /// A Grand Prix match in play: its event and the AI field drawn for it.
@@ -2290,6 +2295,7 @@ where
                                 settled: match_context.settled.take(),
                                 pending_achievements: match_context.pending_achievements.take(),
                                 practice_report_due: match_context.practice_report_due,
+                                artifact_charge: match_context.artifact_charge.take(),
                                 ..ConnectionMatchContext::default()
                             };
                         }
@@ -6290,7 +6296,11 @@ where
                     // The previous match's report never came; settle it before this one.
                     self.settle_pending_achievements(framed, match_context)
                         .await?;
+                    self.settle_artifact_charge(framed, match_context).await?;
                     let begin = plan.begin();
+                    match_context.artifact_charge = self
+                        .retail_artifact_charge(connection_id, begin.match_id())
+                        .await;
                     // A solo hole has no turn arbitration, so the client's own timers are the
                     // only ones, and it is told the same defaults it shows for practice.
                     let roster = self.retail_match_roster(connection_id).await;
@@ -6431,7 +6441,11 @@ where
                     // The previous match's report never came; settle it before this one.
                     self.settle_pending_achievements(framed, match_context)
                         .await?;
+                    self.settle_artifact_charge(framed, match_context).await?;
                     let begin = plan.begin();
+                    match_context.artifact_charge = self
+                        .retail_artifact_charge(connection_id, begin.match_id())
+                        .await;
                     // The timers the client counts down with are the ones the room actor will
                     // actually enforce, so a shot that runs out on screen is the shot the
                     // server forfeits.
@@ -7508,13 +7522,136 @@ where
         }
     }
 
+    /// Whether `account_id` may put `artifact_id` on its room: an artifact whose effect this
+    /// server applies, owned together with at least one unit of its mana.
+    async fn retail_artifact_selectable(&self, account_id: AccountId, artifact_id: u32) -> bool {
+        if !artifacts::is_supported(artifact_id) {
+            return false;
+        }
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return false;
+        };
+        let owns = |type_id: u32| {
+            snapshot
+                .inventory
+                .iter()
+                .any(|item| item.item_type_id.get() == type_id && item.quantity > 0)
+        };
+        owns(artifact_id) && owns(artifacts::mana_of(artifact_id))
+    }
+
+    /// The artifact mana this connection will owe for `match_id`: only the master of an
+    /// ordinary room with an artifact on it pays (SuperSS-Dev `GAME/game.cpp:1600`).
+    async fn retail_artifact_charge(
+        &self,
+        connection_id: PlayerConnectionId,
+        match_id: MatchId,
+    ) -> Option<artifacts::ArtifactCharge> {
+        let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        else {
+            return None;
+        };
+        let profile = snapshot.summary().profile();
+        if profile.grand_prix.is_some() || !artifacts::is_supported(profile.artifact_id) {
+            return None;
+        }
+        let master = snapshot
+            .members()
+            .iter()
+            .find(|member| member.connection_id() == connection_id && member.is_owner())?;
+        Some(artifacts::ArtifactCharge {
+            account_id: master.account_id(),
+            match_id,
+            artifact_id: profile.artifact_id,
+        })
+    }
+
+    /// Takes the master's artifact mana for a finished game and tells their client, as SuperSS
+    /// does at game end (`GAME/game.cpp:1597-1620`). A master with no mana left is logged and
+    /// let go, as there; a storage failure leaves the session alone.
+    async fn settle_artifact_charge(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(charge) = match_context.artifact_charge.take() else {
+            return Ok(());
+        };
+        let Some(economy) = self.config.economy else {
+            return Ok(());
+        };
+        let Ok(snapshot) = self
+            .repository
+            .load_player_snapshot(charge.account_id)
+            .await
+        else {
+            tracing::warn!("artifact mana not charged: player snapshot unavailable");
+            return Ok(());
+        };
+        let mana = artifacts::mana_of(charge.artifact_id);
+        let Some(item) = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.item_type_id.get() == mana && item.quantity > 0)
+        else {
+            tracing::warn!(
+                artifact = charge.artifact_id,
+                "room master finished a game with an artifact but no mana"
+            );
+            return Ok(());
+        };
+        let Some(definition) = self.catalog.item_definition(item.item_type_id).copied() else {
+            return Ok(());
+        };
+        let consumed = timeout(
+            economy.command_timeout,
+            self.repository.consume_one(ConsumeItem {
+                account_id: charge.account_id,
+                operation_id: charge.operation_id(),
+                catalog: self.catalog.fingerprint(),
+                item: EconomyItemSelector {
+                    inventory_id: item.id,
+                    definition,
+                },
+            }),
+        )
+        .await;
+        let result = match consumed {
+            Ok(Ok(EconomyCommit::Committed(result))) => result,
+            // A replay was already reported when it committed.
+            Ok(Ok(EconomyCommit::Replayed(_))) => return Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "artifact mana not charged");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!("artifact mana charge timed out");
+                return Ok(());
+            }
+        };
+        self.send(
+            framed,
+            &RetailCardItemsUpdate {
+                unix_time: unix_seconds(self.clock.now()),
+                items: vec![RetailCardItemChange {
+                    item_type_id: mana,
+                    inventory_id: u32::try_from(result.inventory_id.get()).unwrap_or(0),
+                    quantity_before: item.quantity,
+                    quantity_after: result.quantity_after,
+                }],
+            },
+        )
+        .await
+    }
+
     /// The wind strengths this connection's room draws from: its artifact, or for a Grand
-    /// Prix room the event's rule, which the room stores in the same field.
-    ///
-    /// Ordinary rooms cannot select an artifact yet (#132), so today only Grand Prix rules
-    /// narrow the range. SuperSS-Dev also caps rooms in rookie channels at 1–5 m
-    /// (`GAME/course.cpp:418-419`), but this server's channels carry no rookie restriction
-    /// yet (#133), so that input is always off.
+    /// Prix room the event's rule, which the room stores in the same field. An ordinary room's
+    /// artifact is one its master owns and pays mana for (see [`artifacts`]). SuperSS-Dev also
+    /// caps rooms in rookie channels at 1–5 m (`GAME/course.cpp:418-419`), but this server's
+    /// channels carry no rookie restriction yet (#133), so that input is always off.
     async fn retail_wind_range(&self, connection_id: PlayerConnectionId) -> WindRange {
         match self
             .lobby
@@ -8406,6 +8543,11 @@ where
                 Err(error) => tracing::debug!(%error, "malformed continue-alone answer dropped"),
             }
             return Ok(state);
+        }
+        if opcode == RetailMatchStatisticsReport::OPCODE {
+            // SuperSS takes the master's artifact mana as their game finishes
+            // (`GAME/game.cpp:1597-1620`), whichever kind of game it was.
+            self.settle_artifact_charge(framed, match_context).await?;
         }
         if opcode == RetailMatchStatisticsReport::OPCODE
             && std::mem::take(&mut match_context.practice_report_due)
@@ -14354,7 +14496,14 @@ where
                     hole_progression: 0,
                     shot_timer_ms: request.shot_timer_ms,
                     game_timer_ms: request.game_timer_ms,
-                    artifact_id: 0,
+                    artifact_id: if self
+                        .retail_artifact_selectable(identity.account_id, request.artifact_id)
+                        .await
+                    {
+                        request.artifact_id
+                    } else {
+                        0
+                    },
                     natural_wind: false,
                     grand_prix: None,
                 });
@@ -14623,13 +14772,20 @@ where
                             self.observer.unknown(GameUnknownObservation::Ignored);
                             return Ok(state);
                         }
-                        RetailRoomSettingChange::Artifact(_artifact_id) => {
-                            // PacketDoc carries the catalog id, but the checked gameplay
-                            // references provide no authoritative effect or reward semantics.
-                            // Refuse it without mutating the room rather than advertising a
-                            // cosmetic setting the match would silently discard.
-                            self.observer.unknown(GameUnknownObservation::Ignored);
-                            return Ok(state);
+                        RetailRoomSettingChange::Artifact(artifact_id) => {
+                            // SuperSS stores the master's choice (`GAME/room.cpp:1514-1515`).
+                            // Only an artifact whose effect applies here, which the master owns
+                            // with mana to spend, is kept; anything else leaves the room as it
+                            // was rather than charging mana for nothing.
+                            if artifact_id != 0
+                                && !self
+                                    .retail_artifact_selectable(identity.account_id, artifact_id)
+                                    .await
+                            {
+                                self.observer.unknown(GameUnknownObservation::Ignored);
+                                return Ok(state);
+                            }
+                            profile_update.artifact_id = artifact_id;
                         }
                         RetailRoomSettingChange::RepeatHole(_)
                         | RetailRoomSettingChange::FixedRepeatHole(_) => {
@@ -16483,7 +16639,7 @@ fn retail_room_from_summary(summary: &RoomSummary, request: &RetailRoomCreate) -
         shot_timer_ms: request.shot_timer_ms,
         game_timer_ms: request.game_timer_ms,
         owner_uid: 0,
-        artifact_id: 0,
+        artifact_id: summary.profile().artifact_id,
         natural_wind: false,
         grand_prix: None,
     }

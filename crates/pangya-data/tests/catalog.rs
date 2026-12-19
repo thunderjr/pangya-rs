@@ -589,6 +589,10 @@ fn pak_achievement_and_course_tables_read_their_own_layout() {
     let pars = [4, 3, 4, 4, 5, 4, 3, 4, 5, 4, 5, 4, 3, 4, 4, 3, 5, 4];
     let at = pangya_data::CLIENT_PAK_COURSE_HOLE_PARS_OFFSET;
     course[at..at + 18].copy_from_slice(&pars);
+    // Three stars with a difficulty flag in the high nibble, and a 1.1 Pang rate.
+    course[pangya_data::CLIENT_PAK_COURSE_STAR_OFFSET] = 0x23;
+    let at = pangya_data::CLIENT_PAK_COURSE_PANG_RATE_OFFSET;
+    course[at..at + 4].copy_from_slice(&1.1_f32.to_le_bytes());
     let placeholder = client_record(0x2800_0011, pangya_data::CLIENT_PAK_COURSE_RECORD_BYTES);
     manifest += &client_table(
         &base,
@@ -615,6 +619,15 @@ fn pak_achievement_and_course_tables_read_their_own_layout() {
     assert_eq!(catalog.course_hole_pars(2), Some(pars));
     assert_eq!(catalog.course_hole_pars(0x11), None, "placeholder row");
     assert_eq!(catalog.course_hole_pars(5), None, "absent row");
+    let reward = catalog.course_reward(2);
+    assert_eq!(reward.star_num, 3, "low nibble only");
+    assert!((reward.pang_rate - 1.1).abs() < f32::EPSILON);
+    assert_eq!(reward.clear_bonus, 55, "Sepia Wind");
+    assert_eq!(
+        catalog.course_reward(5),
+        pangya_domain::RetailCourseReward::plain(5),
+        "absent row"
+    );
     fs::remove_dir_all(base).expect("cleanup");
 }
 

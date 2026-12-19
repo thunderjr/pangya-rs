@@ -19,8 +19,13 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod match_reward;
 mod player_level;
 
+pub use match_reward::{
+    LAST_LEVEL, NEUTRAL_RATE_PERCENT, RETAIL_REWARD_FORMULA, RetailCourseReward, RetailReward,
+    RetailRewardInput, RetailRewardMode, RetailRewardRates, clear_bonus, retail_reward_v1,
+};
 pub use player_level::{MAX_PLAYER_LEVEL, PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
 
 /// Failure converting a database or external identifier into a domain ID.
