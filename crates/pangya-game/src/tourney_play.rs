@@ -53,7 +53,16 @@ where
             )
             .await
         {
-            Ok(LobbyRouteResult::Tourney(TourneyReply::Started)) => {}
+            Ok(LobbyRouteResult::Tourney(TourneyReply::Started)) => {
+                // The tournament costs its course one treasure point (SuperSS
+                // `Tourney::Tourney`, `GAME/tourney.cpp:61-65`).
+                let ordinal = course.course_id().get().saturating_sub(1);
+                if let Ok(ordinal) = u8::try_from(ordinal)
+                    && let Err(error) = self.repository.spend_course_treasure_point(ordinal).await
+                {
+                    tracing::debug!(?error, "course treasure point not spent");
+                }
+            }
             other => tracing::debug!(?other, "retail tournament start refused"),
         }
         Ok(GameState::InRoom)
@@ -247,8 +256,8 @@ where
     /// (`GAME/tourney.cpp:1171-1200`), and the client builds the results screen from those and
     /// the `0x006d` history; the versus standings (`0x0066`) are not part of a tournament
     /// (`docs/protocol/US852_TOURNAMENT_MODE.md` §3.5). The Pang balance follows as SuperSS's
-    /// `0x00c8` (`GAME/tourney.cpp:1284-1359`). Trophies, medals and treasure points are not
-    /// awarded yet, so their fields are empty.
+    /// `0x00c8` (`GAME/tourney.cpp:1284-1359`). Trophies and medals are not awarded yet, so
+    /// their fields are empty; the treasure draw (`0x0133`) follows the placard.
     async fn send_tourney_results(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -279,6 +288,43 @@ where
             },
         )
         .await?;
+        // Each player draws from its own meter (`GAME/tourney_base.cpp:2099-2116`) and sees
+        // only its own items, after the placard (`GAME/tourney.cpp:1190-1199`).
+        if let Some((match_id, seed)) = match_context.treasure_match.take() {
+            let account_id = pending.account_id;
+            let salt = u64::try_from(account_id.get()).unwrap_or(0);
+            let drawn = self
+                .draw_retail_treasure(
+                    seed,
+                    salt,
+                    match_context.treasure.points,
+                    pending.tally.course,
+                )
+                .await;
+            let user_id = u32::try_from(account_id.get()).unwrap_or(0);
+            if !drawn.is_empty() {
+                self.send(
+                    framed,
+                    &pangya_protocol::RetailTreasureDraw {
+                        items: drawn
+                            .iter()
+                            .map(
+                                |(definition, quantity)| pangya_protocol::RetailTreasureDrawn {
+                                    user_id,
+                                    item_type_id: definition.type_id.get(),
+                                    quantity: u16::try_from(*quantity).unwrap_or(u16::MAX),
+                                },
+                            )
+                            .collect(),
+                    },
+                )
+                .await?;
+            }
+            match_context.treasure_winnings = Some(
+                self.grant_retail_treasure(match_id, account_id, drawn)
+                    .await,
+            );
+        }
         self.send(
             framed,
             &RetailPangSpent {

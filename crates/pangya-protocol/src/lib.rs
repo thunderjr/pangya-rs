@@ -230,11 +230,12 @@ pub use us852_mail::{
 };
 pub use us852_match::{
     MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,
-    RetailFinishHole, RetailHole, RetailHoleWeather, RetailHoleWind, RetailLoadProgress,
-    RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck,
-    RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
+    RetailCourseTreasurePoints, RetailFinishHole, RetailHole, RetailHoleWeather, RetailHoleWind,
+    RetailLoadProgress, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen,
+    RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
     RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailRateTable, RetailShotCommitRelay,
-    RetailShotSync, RetailStanding, RetailTurnEnd, RetailTurnStart, RetailWeather,
+    RetailShotSync, RetailStanding, RetailTreasureDraw, RetailTreasureDrawn, RetailTreasurePoints,
+    RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd, RetailTurnStart, RetailWeather,
     SHOT_DISPLAY_CLEAR_BONUS, SHOT_DISPLAY_HOLED,
 };
 pub use us852_match_relay::{
