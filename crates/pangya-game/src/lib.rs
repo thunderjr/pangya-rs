@@ -34,7 +34,7 @@ pub use lobby::{
 };
 pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
-    SoloMatchState, SoloStartPlan, deterministic_conditions, deterministic_conditions_for_gameplay,
+    SoloMatchState, SoloStartPlan, deterministic_conditions, retail_hole_wind,
 };
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
@@ -987,10 +987,13 @@ impl RetailItemUses {
 }
 
 /// The weather and wind frames a hole is introduced with, once its players are all loaded.
+///
+/// The wind is not stored: each hole draws its own from the match seed when it is introduced
+/// (see [`retail_hole_wind`]).
 #[derive(Clone, Copy, Debug)]
 struct RetailHoleAtmosphere {
     weather: RetailWeather,
-    wind: pangya_domain::WindConditions,
+    seed: pangya_domain::MatchSeed,
 }
 
 /// Connection-local order state for a retail stroke's opaque wire phases.
@@ -1052,7 +1055,6 @@ struct ConnectionStrokeContext {
     match_id: MatchId,
     roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
-    natural_wind: bool,
     /// One-based hole whose opening frame was last emitted.
     hole: u8,
     /// The participant this connection was last told owns the turn, so a handover can name
@@ -6210,7 +6212,6 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
-                                natural_wind: self.retail_natural_wind(connection_id).await,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6232,7 +6233,12 @@ where
                     {
                         let connection = u32::try_from(connection_id.get()).unwrap_or(0);
                         if let Some(atmosphere) = match_context.atmosphere {
-                            self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                            self.send_retail_hole_atmosphere(
+                                framed,
+                                atmosphere,
+                                match_context.solo_hole,
+                            )
+                            .await?;
                         }
                         // `0x0053` already names whose turn the hole opens on, so no
                         // `0x0063` follows it. See the stroke path for why sending one here
@@ -6338,7 +6344,6 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
-                                natural_wind: self.retail_natural_wind(connection_id).await,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
@@ -6350,7 +6355,6 @@ where
                         match_id: begin.match_id(),
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
-                        natural_wind: self.retail_natural_wind(connection_id).await,
                         hole: 1,
                         active: None,
                     });
@@ -6369,20 +6373,15 @@ where
                     // Keep this check before the active-player comparison so every subsequent
                     // hole receives the required 0x0053 and never an early 0x0063.
                     if context.active.is_some() && hole != context.hole {
-                        let (weather, wind) = deterministic_conditions_for_gameplay(
-                            context.seed,
-                            context.natural_wind,
-                            hole,
-                        )
-                        .map_err(|_| GameRuntimeError::InvalidConfig)?;
-                        let weather = match weather {
-                            pangya_domain::Weather::Clear => RetailWeather::Clear,
-                            pangya_domain::Weather::Cloudy => RetailWeather::Cloudy,
-                            pangya_domain::Weather::Rain => RetailWeather::Raining,
-                        };
+                        let (weather, _) = deterministic_conditions(context.seed)
+                            .map_err(|_| GameRuntimeError::InvalidConfig)?;
                         self.send_retail_hole_atmosphere(
                             framed,
-                            RetailHoleAtmosphere { weather, wind },
+                            RetailHoleAtmosphere {
+                                weather: retail_weather(weather),
+                                seed: context.seed,
+                            },
+                            hole,
                         )
                         .await?;
                         self.send(
@@ -6415,7 +6414,12 @@ where
                             // `HandlePlayerLoadOk` likewise sends no `0x63`.
                             None => {
                                 if let Some(atmosphere) = match_context.atmosphere.take() {
-                                    self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                                    self.send_retail_hole_atmosphere(
+                                        framed,
+                                        atmosphere,
+                                        context.hole,
+                                    )
+                                    .await?;
                                 }
                                 self.send(
                                     framed,
@@ -6959,7 +6963,6 @@ where
                     match_id: begin.match_id(),
                     roster,
                     seed: begin.seed(),
-                    natural_wind: false,
                     hole: 1,
                     active: None,
                 });
@@ -7386,17 +7389,6 @@ where
         }
     }
 
-    async fn retail_natural_wind(&self, connection_id: PlayerConnectionId) -> bool {
-        match self
-            .lobby
-            .route(connection_id, LobbyRoomCommand::GetState)
-            .await
-        {
-            Ok(LobbyRouteResult::Snapshot(snapshot)) => snapshot.summary().profile().natural_wind,
-            _ => false,
-        }
-    }
-
     /// Builds a deterministic full-course hole order for the retail card.
     ///
     /// Front/back use the contiguous ranges from the retail UI. RandomStart is a deterministic
@@ -7473,21 +7465,14 @@ where
             hole_mode,
             weather,
             seed,
-            natural_wind,
             shot_timer,
             game_timer,
             grand_prix,
         } = hole;
-        let (_, wind) = deterministic_conditions_for_gameplay(seed, natural_wind, 1)
-            .map_err(|_| GameRuntimeError::InvalidConfig)?;
         let millis = |duration: Duration| {
             u32::try_from(duration.as_millis()).map_err(|_| GameRuntimeError::InvalidConfig)
         };
-        let weather = match weather {
-            pangya_domain::Weather::Clear => RetailWeather::Clear,
-            pangya_domain::Weather::Cloudy => RetailWeather::Cloudy,
-            pangya_domain::Weather::Rain => RetailWeather::Raining,
-        };
+        let weather = retail_weather(weather);
         let course = u8::try_from(course_id.saturating_sub(1)).unwrap_or(0);
         if grand_prix.is_some() {
             // A Rookie instance's start is acknowledged before the framing pair
@@ -7574,7 +7559,7 @@ where
             )
             .await?;
         }
-        Ok(RetailHoleAtmosphere { weather, wind })
+        Ok(RetailHoleAtmosphere { weather, seed })
     }
 
     /// Sends the three voice and effect rate tables that follow `0x0053`.
@@ -7593,25 +7578,16 @@ where
 
     /// Sends the weather and wind the hole is played under, once its players are all loaded.
     ///
-    /// Upstream never sends a wind strength of zero, so a still hole is reported as the
-    /// weakest breeze rather than as no wind at all.
+    /// `hole` is the one-based hole of the card being introduced; each one draws its own wind.
     async fn send_retail_hole_atmosphere(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
         atmosphere: RetailHoleAtmosphere,
+        hole: u8,
     ) -> Result<(), GameRuntimeError> {
-        let RetailHoleAtmosphere { weather, wind } = atmosphere;
+        let RetailHoleAtmosphere { weather, seed } = atmosphere;
         self.send(framed, &RetailHoleWeather { weather }).await?;
-        self.send(
-            framed,
-            &RetailHoleWind {
-                strength: u8::try_from(wind.speed_tenths() / 10)
-                    .unwrap_or(u8::MAX)
-                    .max(1),
-                direction: wind.angle_degrees(),
-            },
-        )
-        .await
+        self.send(framed, &retail_hole_wind_frame(seed, hole)).await
     }
 
     /// Puts the durable settlement of a two-player hole on a retail client's results screen.
@@ -8422,8 +8398,14 @@ where
             // with no hole waiting (a repeat) changes nothing.
             (GameState::InMatch, RETAIL_C2S_HOLE_LOAD_FINISHED) => {
                 if std::mem::take(&mut match_context.solo_intro_pending) {
+                    // Each hole of the card draws its own wind (`retail_hole_wind`).
                     if let Some(atmosphere) = match_context.atmosphere {
-                        self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                        self.send_retail_hole_atmosphere(
+                            framed,
+                            atmosphere,
+                            match_context.solo_hole,
+                        )
+                        .await?;
                     }
                     self.send(
                         framed,
@@ -15339,6 +15321,27 @@ fn observe_stroke_result(
     }
 }
 
+const fn retail_weather(weather: pangya_domain::Weather) -> RetailWeather {
+    match weather {
+        pangya_domain::Weather::Clear => RetailWeather::Clear,
+        pangya_domain::Weather::Cloudy => RetailWeather::Cloudy,
+        pangya_domain::Weather::Rain => RetailWeather::Raining,
+    }
+}
+
+/// The `0x005B` a hole of a retail card is introduced with.
+///
+/// Strength and heading are already in the wire's units — zero-based strength (`0` is 1 m) and
+/// 255ths of a turn — exactly as SuperSS-Dev writes them (`GAME/versus_base.cpp:237-243`,
+/// `GAME/tourney_base.cpp:220-225`). No metre or degree conversion happens here.
+fn retail_hole_wind_frame(seed: pangya_domain::MatchSeed, hole: u8) -> RetailHoleWind {
+    let wind = retail_hole_wind(seed, hole);
+    RetailHoleWind {
+        strength: wind.strength(),
+        direction: u16::from(wind.heading()),
+    }
+}
+
 const fn protocol_weather(weather: pangya_domain::Weather) -> ProtocolWeather {
     match weather {
         pangya_domain::Weather::Clear => ProtocolWeather::Clear,
@@ -15442,7 +15445,6 @@ struct RetailHoleIntro {
     hole_mode: u8,
     weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
-    natural_wind: bool,
     shot_timer: Duration,
     game_timer: Duration,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
@@ -16560,6 +16562,48 @@ mod tests {
     };
 
     use super::*;
+
+    fn hole_wind_bytes(seed: pangya_domain::MatchSeed, hole: u8) -> Vec<u8> {
+        encode_packet_payload(
+            &retail_hole_wind_frame(seed, hole),
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encode 0x005b")
+        .to_vec()
+    }
+
+    /// SuperSS-Dev `GAME/versus_base.cpp:237-243`: `u8 wind`, `u8 blue-wind flag`,
+    /// `u16 degree`, `u8 reset`, with wind zero-based and degree in `0..255`.
+    #[test]
+    fn hole_wind_frame_matches_the_reference_layout_for_a_known_seed() {
+        let seed = pangya_domain::MatchSeed::new([7; 32]);
+        let wind = retail_hole_wind(seed, 1);
+        // Pinned so a change to the draw is a visible decision: 3 m, heading 95/255.
+        assert_eq!((wind.strength(), wind.heading()), (2, 95));
+        assert_eq!(hole_wind_bytes(seed, 1), [2, 0, 95, 0, 1]);
+    }
+
+    #[test]
+    fn hole_wind_frame_changes_between_holes_of_one_card() {
+        let seed = pangya_domain::MatchSeed::new([7; 32]);
+        let frames: std::collections::BTreeSet<_> =
+            (1..=18).map(|hole| hole_wind_bytes(seed, hole)).collect();
+        assert!(frames.len() >= 15, "{frames:?}");
+    }
+
+    #[test]
+    fn hole_wind_frame_stays_in_the_retail_ranges() {
+        for byte in 0..32_u8 {
+            let seed = pangya_domain::MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                let bytes = hole_wind_bytes(seed, hole);
+                assert!(bytes[0] <= 8, "{bytes:?}");
+                assert_eq!(bytes[1], 0);
+                assert!(u16::from_le_bytes([bytes[2], bytes[3]]) < 255, "{bytes:?}");
+                assert_eq!(bytes[4], 1);
+            }
+        }
+    }
 
     /// Decodes the documented `0x0008` layout so timer validation covers the client wire shape,
     /// rather than a hand-built request.
