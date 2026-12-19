@@ -279,7 +279,7 @@ Same provenance and caveat. Implemented in `pangya-protocol::us852_match`.
 | `0x016a` | Mascot effect seed | `u32` |
 | `0x0052` | Match plan | course, UI type, hole mode, hole count, `u32` trophy, `u32` shot timer, `u32` game timer, the hole plan, `u32` seed, then **18** collectible counts |
 | `0x009e` | Hole weather | `u16` weather ordinal, one zero byte |
-| `0x005b` | Hole wind | `u8` strength, `u8` silent flag, `u16` bearing, `u8` 1 to set rather than accumulate |
+| `0x005b` | Hole wind | `u8` zero-based strength (`0..=8` is 1–9 m), `u8` blue-wind flag, `u16` bearing in 255ths of a turn, `u8` 1 to set rather than accumulate |
 | `0x0053` | Play a player's hole intro | `u32` connection id |
 | `0x0063` | Turn start | `u32` connection id |
 | `0x00cc` | Turn end | `u32` connection id, `u32` zero |
@@ -304,9 +304,11 @@ Four details that are easy to get wrong and were pinned by tests:
   early. See `pangbox/server` `game/room/room.go` `startHole`,
   `Acrisio-Filho/SuperSS-Dev` `versus_base.cpp` `checkAllLoadHole`, and
   `hsreina/pangya-server` `Game.pas` `HandlePlayerLoadOk`.
-- A wind strength of `0` is never sent; upstream picks `1..8`, so a still hole is reported
-  as the weakest breeze. With the room's natural-wind option enabled, the server derives a
-  deterministic per-hole strength in that same range while retaining the seed-derived bearing.
+- Every hole draws its own wind: strength `0..=8` (shown as 1–9 m) and bearing `0..255`,
+  keyed by the match seed and hole number so all players and a re-sent hole agree.
+  SuperSS-Dev `GAME/course.cpp` `shuffleWind` (range `{ 0, 9 }`, `% LIMIT_DEGREE` with
+  `LIMIT_DEGREE = 255` in `TYPE/hole_type.hpp`) is the reference; `versus_base.cpp` logs the
+  strength as `wind + 1` metres. Natural wind does not change the draw there.
 - Shots are relayed, not recomputed. The client owns trajectory; the server owns turn
   order, scoring, and persistence. The relay body is deliberately opaque.
 

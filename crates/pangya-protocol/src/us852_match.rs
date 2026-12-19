@@ -449,11 +449,14 @@ impl EncodePacket for RetailHoleWeather {
 }
 
 /// Hole wind, server opcode `0x005b`.
+///
+/// Layout and units from SuperSS-Dev `GAME/versus_base.cpp:237-243` and
+/// `TYPE/hole_type.hpp:22`; pangbox `game/packet/server.go` `ServerRoomSetWind`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RetailHoleWind {
-    /// Wind strength.
+    /// Zero-based wind strength: the client shows `strength + 1` metres, so `0..=8` is 1–9 m.
     pub strength: u8,
-    /// Wind bearing in degrees.
+    /// Wind bearing in 255ths of a turn (`0..255`), not degrees.
     pub direction: u16,
 }
 
