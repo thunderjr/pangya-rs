@@ -26,7 +26,11 @@ fn check_encode_profile(profile: &CompatibilityProfile) -> Result<(), PacketEnco
 /// Where a shot came to rest, client opcode `0x012f`.
 ///
 /// SuperSS `TourneyBase::requestShotEndData` reads one `ShotEndLocationData` and keeps it whole
-/// (`GAME/tourney_base.cpp:478-509`); nothing in it is trusted here either, so it stays opaque.
+/// (`GAME/tourney_base.cpp:478-509`); nothing in it is trusted here either, so it is relayed
+/// as it came. [`Self::fields`] reads it for the operator's live view only.
+///
+/// SuperSS notes the client sends it in tournament-style games (`TourneyBase`, which Practice
+/// also builds on) and not in the other modes (`GAME/coin_cube_location_update_system.cpp:64`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetailShotEndLocation {
     /// The client's `ShotEndLocationData`, unchanged.
@@ -48,6 +52,85 @@ impl DecodePacket for RetailShotEndLocation {
             return Err(reader.invalid("trailing bytes"));
         }
         Ok(Self { data })
+    }
+}
+
+/// The fields of a client `ShotEndLocationData`, in SuperSS order (`TYPE/game_type.hpp:366-401`,
+/// `#pragma pack(1)`), as the client computed them for its own shot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotEndFields {
+    /// Gauge fraction (`porcentagem`), 1.0 at full power.
+    pub gauge_fraction: f32,
+    /// Launch velocity, world units per second.
+    pub velocity: [f32; 3],
+    /// Where the shot started.
+    pub location: [f32; 3],
+    /// Wind the shot flew in.
+    pub wind_influence: [f32; 3],
+    /// Ball click: `[0]` curve, `[1]` spin, each from -1 to 1 (SuperSS feeds them to its
+    /// simulation as curve and spin, `UTIL/quad_tree3d.cpp:140-141`).
+    pub ball_point: [f32; 2],
+    /// Special shot bits (`uSpecialShot`).
+    pub special_shot: u32,
+    /// Club (`taco`), in the client's own order (see SuperSS
+    /// `GAME/coin_cube_location_update_system.cpp:336-345` for its mapping to the club table).
+    pub club: u8,
+    /// The club's launch power at full gauge for this player, world units per second
+    /// (`power_factor`): the client's own result of SuperSS `Club3D::getPower`.
+    pub power_factor: f32,
+    /// The gauge's range for this club and power shot, yards (`power_club`): the client's own
+    /// result of SuperSS `Club3D::getRange`.
+    pub power_club: f32,
+    /// `power_factor` after gauge, special shot and terrain (`power_factor_shot`).
+    pub power_factor_shot: f32,
+}
+
+impl RetailShotEndLocation {
+    /// Reads the fields. `None` when any of them is not a finite number.
+    #[must_use]
+    pub fn fields(&self) -> Option<ShotEndFields> {
+        let f = |at: usize| -> f32 {
+            f32::from_le_bytes([
+                self.data[at],
+                self.data[at + 1],
+                self.data[at + 2],
+                self.data[at + 3],
+            ])
+        };
+        let v = |at: usize| [f(at), f(at + 4), f(at + 8)];
+        let fields = ShotEndFields {
+            gauge_fraction: f(0),
+            velocity: v(4),
+            // 16: `option` (u8).
+            location: v(17),
+            wind_influence: v(29),
+            ball_point: [f(41), f(45)],
+            special_shot: u32::from_le_bytes([
+                self.data[49],
+                self.data[50],
+                self.data[51],
+                self.data[52],
+            ]),
+            // 53: rotation spin, 57: rotation curve, 61: an unknown byte.
+            club: self.data[62],
+            power_factor: f(63),
+            power_club: f(67),
+            // 71: rotation spin factor, 75: rotation curve factor.
+            power_factor_shot: f(79),
+        };
+        let finite = [
+            fields.gauge_fraction,
+            fields.power_factor,
+            fields.power_club,
+            fields.power_factor_shot,
+        ]
+        .into_iter()
+        .chain(fields.velocity)
+        .chain(fields.location)
+        .chain(fields.wind_influence)
+        .chain(fields.ball_point)
+        .all(f32::is_finite);
+        finite.then_some(fields)
     }
 }
 
@@ -298,6 +381,37 @@ mod tests {
     use crate::{ServiceKind, decode_packet_payload, encode_packet_payload};
 
     const PROFILE: CompatibilityProfile = CompatibilityProfile::US_852;
+
+    #[test]
+    fn shot_end_fields_read_superss_shot_end_location_data() {
+        let mut data = [0_u8; RETAIL_SHOT_END_LOCATION_BYTES];
+        let mut put = |at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &0.94_f32.to_le_bytes());
+        put(4, &[1.0_f32, 2.0, 3.0].map(f32::to_le_bytes).concat());
+        put(17, &[100.0_f32, 0.0, -800.0].map(f32::to_le_bytes).concat());
+        put(41, &[-0.1_f32, 0.3].map(f32::to_le_bytes).concat());
+        put(49, &(1_u32 << 6).to_le_bytes());
+        put(62, &[2]);
+        put(63, &325.27_f32.to_le_bytes());
+        put(67, &288.0_f32.to_le_bytes());
+        put(79, &410.5_f32.to_le_bytes());
+        let fields = RetailShotEndLocation { data }.fields().expect("fields");
+        assert_eq!(fields.gauge_fraction, 0.94);
+        assert_eq!(fields.velocity, [1.0, 2.0, 3.0]);
+        assert_eq!(fields.location, [100.0, 0.0, -800.0]);
+        assert_eq!(fields.ball_point, [-0.1, 0.3]);
+        assert_eq!((fields.special_shot, fields.club), (1 << 6, 2));
+        assert_eq!(
+            (
+                fields.power_factor,
+                fields.power_club,
+                fields.power_factor_shot
+            ),
+            (325.27, 288.0, 410.5)
+        );
+        data[67..71].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(RetailShotEndLocation { data }.fields(), None);
+    }
 
     #[test]
     fn shot_end_location_is_exactly_87_bytes() {
