@@ -365,6 +365,32 @@ struct PlayerState {
     departed: bool,
     /// Forfeited after finishing the last hole: still a quit, but the card's score stands.
     finished_card: bool,
+    /// Where this player's ball lies on the current hole, as the client last reported it.
+    ball: Option<BallPosition>,
+}
+
+/// A ball or pin position in course coordinates, as the client reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallPosition {
+    /// East-west axis.
+    pub x: f32,
+    /// Height.
+    pub y: f32,
+    /// North-south axis.
+    pub z: f32,
+}
+
+impl BallPosition {
+    /// Ground distance to another position, ignoring height, as SuperSS's `Location::diffXZ`
+    /// measures a ball against the pin (`Game Server/TYPE/pangya_game_st.h:1912-1918`).
+    #[must_use]
+    pub fn ground_distance(self, other: Self) -> f32 {
+        (self.x - other.x).hypot(self.z - other.z)
+    }
+
+    const fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
 }
 
 #[expect(
@@ -396,6 +422,8 @@ struct ActiveMatch {
     game_generation: u64,
     /// The continue-alone offer is due once the survivor's shot in flight lands.
     continue_offer_due: bool,
+    /// The current hole's pin, from the clients' hole information (`0x001A`).
+    pin: Option<BallPosition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -556,6 +584,7 @@ impl StrokeMatchState {
                 last_result: None,
                 departed: false,
                 finished_card: false,
+                ball: None,
             })
             .collect();
         self.active = Some(ActiveMatch {
@@ -568,6 +597,7 @@ impl StrokeMatchState {
             turn_generation: 0,
             game_generation: 0,
             continue_offer_due: false,
+            pin: None,
         });
         Ok(begin)
     }
@@ -861,6 +891,73 @@ impl StrokeMatchState {
         active.turn_generation = next_generation;
         active.phase = ActivePhase::AwaitAction;
         Ok(None)
+    }
+
+    /// Records the hole a participant's client loaded (`0x001A`): the pin, and the caller's ball
+    /// on the tee. SuperSS keeps both from this frame (`VersusBase::requestInitHole` and, for a
+    /// team, `Match::requestInitHole`, `Game Server/GAME/match.cpp:266-334`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no match, the caller is not a participant, or a position
+    /// is not finite.
+    pub fn hole_info(
+        &mut self,
+        caller: PlayerConnectionId,
+        tee: BallPosition,
+        pin: BallPosition,
+    ) -> Result<(), StrokeMatchError> {
+        let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
+        let index = player_index(active, caller)?;
+        if !tee.is_finite() || !pin.is_finite() {
+            return Err(StrokeMatchError::InvalidProgress);
+        }
+        active.pin = Some(pin);
+        active.players[index].ball = Some(tee);
+        Ok(())
+    }
+
+    /// Records where the caller's ball came to rest (`0x001B` shot sync, or a `0x0019` relief
+    /// drop). Only the shooter's own report moves its ball: SuperSS ignores a sync another
+    /// client sends about someone else (`Match::requestTranslateSyncShotData`,
+    /// `Game Server/GAME/match.cpp:745-770`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no match, the caller is not a participant, or the position
+    /// is not finite.
+    pub fn ball_moved(
+        &mut self,
+        caller: PlayerConnectionId,
+        position: BallPosition,
+    ) -> Result<(), StrokeMatchError> {
+        let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
+        let index = player_index(active, caller)?;
+        if !position.is_finite() {
+            return Err(StrokeMatchError::InvalidProgress);
+        }
+        active.players[index].ball = Some(position);
+        Ok(())
+    }
+
+    /// The current hole's pin, once a client has reported it.
+    #[must_use]
+    pub fn pin(&self) -> Option<BallPosition> {
+        self.active.as_ref().and_then(|active| active.pin)
+    }
+
+    /// Where a participant's ball lies on the current hole, once reported.
+    #[must_use]
+    pub fn ball(&self, connection_id: PlayerConnectionId) -> Option<BallPosition> {
+        let active = self.active.as_ref()?;
+        let index = player_index(active, connection_id).ok()?;
+        active.players[index].ball
+    }
+
+    /// A participant's ground distance to the pin, when both are known.
+    #[must_use]
+    pub fn distance_to_pin(&self, connection_id: PlayerConnectionId) -> Option<f32> {
+        Some(self.ball(connection_id)?.ground_distance(self.pin()?))
     }
 
     /// Records that a participant's ball is in the hole, without charging a stroke.
@@ -1324,6 +1421,11 @@ fn start_next_hole(active: &mut ActiveMatch) -> Result<(), StrokeMatchError> {
         player.last_action = None;
         player.last_result = None;
     }
+    // The next hole's tee and pin arrive with its hole information.
+    active.pin = None;
+    for player in &mut active.players {
+        player.ball = None;
+    }
     active.active = active
         .players
         .iter()
@@ -1785,6 +1887,60 @@ mod tests {
             state.disconnect(connection(2)),
             Ok(StrokeDeadlineOutcome::Settlement(_))
         ));
+    }
+
+    #[test]
+    fn balls_and_the_pin_are_tracked_per_hole() {
+        let plan = plan_for(2, 2);
+        let mut state = StrokeMatchState::new();
+        let at = |x: f32, z: f32| BallPosition { x, y: 0.0, z };
+        assert_eq!(
+            state.hole_info(connection(1), at(0.0, 0.0), at(0.0, 300.0)),
+            Err(StrokeMatchError::InvalidPhase)
+        );
+        playing_all(&mut state, &plan);
+        assert_eq!(
+            state.hole_info(connection(1), at(0.0, 0.0), at(0.0, 300.0)),
+            Ok(())
+        );
+        assert_eq!(
+            state.hole_info(connection(2), at(1.0, 0.0), at(0.0, 300.0)),
+            Ok(())
+        );
+        assert_eq!(state.distance_to_pin(connection(1)), Some(300.0));
+        assert_eq!(
+            state.ball_moved(
+                connection(1),
+                BallPosition {
+                    x: 30.0,
+                    y: 5.0,
+                    z: 260.0
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(state.distance_to_pin(connection(1)), Some(50.0));
+        assert_eq!(
+            state.ball_moved(connection(9), at(0.0, 0.0)),
+            Err(StrokeMatchError::NotParticipant)
+        );
+        assert_eq!(
+            state.ball_moved(
+                connection(2),
+                BallPosition {
+                    x: f32::NAN,
+                    y: 0.0,
+                    z: 0.0
+                }
+            ),
+            Err(StrokeMatchError::InvalidProgress)
+        );
+        // Finishing the hole clears both until the next hole's information arrives.
+        assert_eq!(shoot(&mut state, 1, 1, true), None);
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        assert_eq!(state.pin(), None);
+        assert_eq!(state.ball(connection(1)), None);
+        assert_eq!(state.distance_to_pin(connection(2)), None);
     }
 
     #[test]
