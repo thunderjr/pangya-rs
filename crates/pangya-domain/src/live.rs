@@ -47,6 +47,52 @@ pub struct LivePoint {
     pub z: f32,
 }
 
+/// What the client reported about its own shot once it came to rest (`0x012F`, sent in
+/// tournament-style games and Practice): its gauge, club, and the power figures the client
+/// itself computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveShotEnd {
+    /// Gauge fraction, 1.0 at full power.
+    pub gauge_fraction: f32,
+    /// Club, in the client's own order.
+    pub club: u8,
+    /// Launch power at full gauge, world units per second.
+    pub power_factor: f32,
+    /// Gauge range for the club and power shot, yards.
+    pub power_club: f32,
+    /// Launch power after gauge, special shot and terrain.
+    pub power_factor_shot: f32,
+    /// Special shot bits.
+    pub special_shot: u32,
+    /// Ball click, each from -1 to 1.
+    pub spin: f32,
+    /// Ball click, each from -1 to 1.
+    pub curve: f32,
+}
+
+/// The player's last shot, assembled from the client's own reports as they arrive: the committed
+/// shot (`0x0012`), its sync (`0x001B`) and, where the client sends it, its end data
+/// (`0x012F`). Every field is `None` until the frame that carries it arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveShot {
+    /// Club, as an index into SuperSS's club table (1W first, then 2W, 3W, 2I-9I, PW, SW, PT).
+    pub club_index: Option<u8>,
+    /// Gauge fraction from the committed shot.
+    pub gauge_fraction: Option<f32>,
+    /// Ball click for spin, from -1 to 1.
+    pub spin: Option<f32>,
+    /// Ball click for curve, from -1 to 1.
+    pub curve: Option<f32>,
+    /// Aim, radians.
+    pub aim: Option<f32>,
+    /// Special shot bits from the committed shot.
+    pub special_shot: Option<u32>,
+    /// Power shots spent: 0, 1 or 2, from the sync.
+    pub power_shots: Option<u8>,
+    /// The client's end data, when it sends it.
+    pub end: Option<LiveShotEnd>,
+}
+
 /// One player's current hole.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveHole {
@@ -78,6 +124,8 @@ pub struct LiveHole {
     pub lie: Option<u8>,
     /// Shots this player has reported on the hole.
     pub stroke: u16,
+    /// The player's last shot, kept across holes until the next one.
+    pub last_shot: Option<LiveShot>,
     /// Hole information arrived since the last hole start: the client sends it while it loads,
     /// ahead of the hole's introduction, so the next start keeps it.
     info_pending: bool,
@@ -100,6 +148,7 @@ impl LiveHole {
             ball: None,
             lie: None,
             stroke: 0,
+            last_shot: None,
             info_pending: false,
         }
     }
@@ -137,6 +186,7 @@ impl LiveBoard {
     ) {
         self.update(account, now, |hole| {
             let kept = hole.info_pending.then_some(*hole);
+            let last_shot = hole.last_shot;
             *hole = LiveHole {
                 room_id,
                 match_id,
@@ -144,6 +194,7 @@ impl LiveBoard {
                 hole_index: Some(hole_index),
                 weather: Some(weather),
                 wind: Some(wind),
+                last_shot,
                 ..LiveHole::empty(now)
             };
             if let Some(kept) = kept {
@@ -192,6 +243,28 @@ impl LiveBoard {
             hole.ball = Some(ball);
             hole.lie = lie;
             hole.stroke = hole.stroke.saturating_add(1);
+        });
+    }
+
+    /// Starts a player's last shot from its committed shot (`0x0012`), for a player already on
+    /// the board.
+    pub fn shot_committed(&self, account: AccountId, now: SystemTime, shot: LiveShot) {
+        self.update_existing(account, now, |hole| hole.last_shot = Some(shot));
+    }
+
+    /// Adds the power shots the sync (`0x001B`) reports to the last shot.
+    pub fn shot_synced(&self, account: AccountId, now: SystemTime, power_shots: u8) {
+        self.update_existing(account, now, |hole| {
+            hole.last_shot
+                .get_or_insert_with(LiveShot::default)
+                .power_shots = Some(power_shots);
+        });
+    }
+
+    /// Adds the client's end data (`0x012F`) to the last shot.
+    pub fn shot_ended(&self, account: AccountId, now: SystemTime, end: LiveShotEnd) {
+        self.update_existing(account, now, |hole| {
+            hole.last_shot.get_or_insert_with(LiveShot::default).end = Some(end);
         });
     }
 
@@ -250,6 +323,59 @@ impl LiveBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shot_is_assembled_from_its_frames_and_kept_across_holes() {
+        let board = LiveBoard::default();
+        let account = AccountId::new(8).expect("account");
+        let now = SystemTime::UNIX_EPOCH;
+        // Nothing is recorded for a player who is not on the board.
+        board.shot_committed(account, now, LiveShot::default());
+        assert_eq!(board.get(account), None);
+        board.begin_match(account, now, None, None, Some(1));
+        board.shot_committed(
+            account,
+            now,
+            LiveShot {
+                club_index: Some(0),
+                gauge_fraction: Some(0.9),
+                ..LiveShot::default()
+            },
+        );
+        board.shot_synced(account, now, 1);
+        let end = LiveShotEnd {
+            gauge_fraction: 0.9,
+            club: 0,
+            power_factor: 325.0,
+            power_club: 288.0,
+            power_factor_shot: 300.0,
+            special_shot: 0,
+            spin: 0.3,
+            curve: 0.0,
+        };
+        board.shot_ended(account, now, end);
+        board.start_hole(
+            account,
+            now,
+            None,
+            None,
+            Some(1),
+            1,
+            LiveWeather::Clear,
+            LiveWind {
+                strength: 0,
+                heading: 0,
+            },
+        );
+        let shot = board
+            .get(account)
+            .and_then(|hole| hole.last_shot)
+            .expect("shot");
+        assert_eq!(
+            (shot.club_index, shot.power_shots, shot.end),
+            (Some(0), Some(1), Some(end))
+        );
+    }
 
     #[test]
     fn a_hole_starts_fresh_and_keeps_what_it_is_told() {

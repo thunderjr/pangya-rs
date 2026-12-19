@@ -9932,9 +9932,25 @@ async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
         }
         body.extend_from_slice(&[2, 0, 0]);
         body.extend_from_slice(&[0; 12]);
+        // Shot flags: one power shot (SuperSS `ShotSyncData::state_shot.shot`).
+        body.extend_from_slice(&(1_u32 << 12).to_le_bytes());
+        body.extend_from_slice(&[0; 3]);
         body
     };
-    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &[0; 8]).await;
+    // The committed shot: subtype 0, then SuperSS `ShotData` for a 1W Tomahawk with the power
+    // bar at 490 (a 13/14 gauge), spin click 0.3 and curve click -0.1.
+    let mut commit = 0_u16.to_le_bytes().to_vec();
+    for value in [490.0_f32, 140.0, -0.1, 0.3] {
+        commit.extend_from_slice(&value.to_le_bytes());
+    }
+    commit.push(1);
+    commit.extend_from_slice(&(1_u32 << 4).to_le_bytes());
+    commit.extend_from_slice(&[0; 4]);
+    commit.extend_from_slice(&0.05_f32.to_le_bytes());
+    commit.extend_from_slice(&[0; 8]);
+    commit.push(0);
+    commit.extend_from_slice(&[0; 24]);
+    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &commit).await;
     send_packet(
         &mut pair.host,
         pair.host_key,
@@ -9958,6 +9974,37 @@ async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
         Some((30.0, Some(2.5), 50.0))
     );
     assert_eq!((hole.lie, hole.stroke), (Some(2), 1));
+    // The last shot as the client reported it: club, gauge, click, special shot and the power
+    // shot from the sync.
+    let shot = hole.last_shot.expect("last shot");
+    assert_eq!(
+        (shot.club_index, shot.special_shot, shot.power_shots),
+        (Some(0), Some(1 << 4), Some(1))
+    );
+    assert!((shot.gauge_fraction.expect("gauge") - 130.0 / 140.0).abs() < 1e-6);
+    assert_eq!(
+        (shot.spin, shot.curve, shot.aim),
+        (Some(0.3), Some(-0.1), Some(0.05))
+    );
+    // The client's end data, where it sends it, adds its own range and launch power.
+    let mut end = vec![0_u8; 87];
+    end[0..4].copy_from_slice(&0.94_f32.to_le_bytes());
+    end[63..67].copy_from_slice(&325.27_f32.to_le_bytes());
+    end[67..71].copy_from_slice(&288.0_f32.to_le_bytes());
+    send_packet(&mut pair.host, pair.host_key, 9, 0x012f, &end).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        let ended = pair
+            .live
+            .get(pair.host_account)
+            .and_then(|hole| hole.last_shot)
+            .and_then(|shot| shot.end);
+        if ended.is_some() || tokio::time::Instant::now() >= deadline {
+            break ended.expect("end data on the board");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!((ended.power_club, ended.power_factor), (288.0, 325.27));
     // Leaving the room ends the host's entry.
     drop(pair.host);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

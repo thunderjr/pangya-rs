@@ -159,19 +159,42 @@ where
     /// `GAME/tourney_base.cpp:478-509`); anywhere else it is accepted without a reply.
     pub(crate) async fn handle_retail_shot_end_location(
         &self,
-        connection_id: PlayerConnectionId,
+        identity: &RoomIdentity,
         match_context: &ConnectionMatchContext,
         payload: &[u8],
     ) -> Result<(), GameRuntimeError> {
-        if match_context.tourney.is_none() {
-            return Ok(());
-        }
-        let location = decode_packet_payload::<RetailShotEndLocation>(
+        let connection_id = identity.connection_id;
+        let decoded = decode_packet_payload::<RetailShotEndLocation>(
             payload,
             &CompatibilityProfile::US_852,
             ServiceKind::Game,
-        )
-        .map_err(|_| GameRuntimeError::Protocol)?;
+        );
+        // The operator's live view keeps what the client computed for its own shot, in any mode
+        // the client sends it. Read-only: nothing here changes how the frame is handled.
+        if let Some(fields) = decoded
+            .as_ref()
+            .ok()
+            .and_then(RetailShotEndLocation::fields)
+        {
+            self.live_board.shot_ended(
+                identity.account_id,
+                self.clock.now(),
+                pangya_domain::LiveShotEnd {
+                    gauge_fraction: fields.gauge_fraction,
+                    club: fields.club,
+                    power_factor: fields.power_factor,
+                    power_club: fields.power_club,
+                    power_factor_shot: fields.power_factor_shot,
+                    special_shot: fields.special_shot,
+                    spin: fields.ball_point[1],
+                    curve: fields.ball_point[0],
+                },
+            );
+        }
+        if match_context.tourney.is_none() {
+            return Ok(());
+        }
+        let location = decoded.map_err(|_| GameRuntimeError::Protocol)?;
         let announce = RetailShotEndAnnounce {
             connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
             hole: match_context.solo_hole,
