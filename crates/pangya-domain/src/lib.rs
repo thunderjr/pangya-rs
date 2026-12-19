@@ -1899,12 +1899,19 @@ impl WindConditions {
 }
 
 /// Immutable match plan carrying the selected course and hole progression.
+///
+/// Scoring is against each played hole's own par when the plan carries them
+/// ([`Self::with_hole_pars`]), as SuperSS-Dev scores every hole against `Course.iff`'s
+/// `par_hole` (`Game Server/GAME/hole.cpp:243-247`, `GAME/game.cpp:1708-1715`). Without them
+/// every hole is worth the plan's single configured par.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MatchPlan {
     course_id: CourseId,
     hole_count: u8,
     hole_mode: u8,
     par: u8,
+    /// Par of each played hole in play order; only the first `hole_count` entries are used.
+    hole_pars: Option<[u8; 18]>,
 }
 
 impl MatchPlan {
@@ -1941,10 +1948,57 @@ impl MatchPlan {
                 hole_count,
                 hole_mode,
                 par,
+                hole_pars: None,
             })
         } else {
             Err(MatchValueError::InvalidPar)
         }
+    }
+
+    /// Scores the plan against each played hole's own par, given in play order.
+    ///
+    /// # Errors
+    /// Returns [`MatchValueError::InvalidPar`] unless there is exactly one par per planned hole
+    /// and each is inside [`Self::par_in_range`].
+    pub fn with_hole_pars(mut self, pars: &[u8]) -> Result<Self, MatchValueError> {
+        if pars.len() != usize::from(self.hole_count)
+            || !pars.iter().all(|par| Self::par_in_range(*par))
+        {
+            return Err(MatchValueError::InvalidPar);
+        }
+        let mut played = [0; 18];
+        played[..pars.len()].copy_from_slice(pars);
+        self.hole_pars = Some(played);
+        Ok(self)
+    }
+
+    /// Par of each played hole in play order, when the plan carries them.
+    #[must_use]
+    pub fn hole_pars(&self) -> Option<&[u8]> {
+        self.hole_pars
+            .as_ref()
+            .map(|pars| &pars[..usize::from(self.hole_count)])
+    }
+
+    /// Summed par of the first `holes` played holes (at most the whole card).
+    #[must_use]
+    pub fn par_through(&self, holes: u8) -> u32 {
+        let holes = holes.min(self.hole_count);
+        self.hole_pars().map_or_else(
+            || u32::from(self.par) * u32::from(holes),
+            |pars| {
+                pars[..usize::from(holes)]
+                    .iter()
+                    .map(|par| u32::from(*par))
+                    .sum()
+            },
+        )
+    }
+
+    /// Summed par of the whole card.
+    #[must_use]
+    pub fn total_par(&self) -> u32 {
+        self.par_through(self.hole_count)
     }
 
     /// Configured course identifier.
@@ -2466,7 +2520,8 @@ impl SoloMatchResult {
 
 /// Computes synthetic reward formula `solo-v1` using checked integer arithmetic.
 ///
-/// Formula: `score = strokes - par`, `Pang = 10 + 2 * max(par - strokes, 0)`, `EXP = 5`.
+/// Formula: `score = strokes - par`, `Pang = 10 + 2 * max(par - strokes, 0)`, `EXP = 5`, where
+/// `par` is the card's [`MatchPlan::total_par`].
 ///
 /// # Errors
 /// Returns [`MatchValueError::ArithmeticOverflow`] if an intermediate cannot be represented.
@@ -2475,9 +2530,8 @@ pub fn synthetic_solo_reward_v1(
     strokes: StrokeCount,
 ) -> Result<SoloReward, MatchValueError> {
     let strokes_i32 = i32::from(strokes.get());
-    let par_i32 = i32::from(config.par())
-        .checked_mul(i32::from(config.hole_count()))
-        .ok_or(MatchValueError::ArithmeticOverflow)?;
+    let par_i32 =
+        i32::try_from(config.total_par()).map_err(|_| MatchValueError::ArithmeticOverflow)?;
     let score = strokes_i32
         .checked_sub(par_i32)
         .and_then(|value| i16::try_from(value).ok())
@@ -7428,6 +7482,37 @@ mod tests {
         assert_eq!(
             MatchPlan::with_holes(course, 18, 4, 4),
             Err(MatchValueError::InvalidHoleMode)
+        );
+    }
+
+    #[test]
+    fn hole_pars_score_each_hole_against_its_own_par() {
+        let course = CourseId::new(7).expect("course");
+        let uniform = MatchPlan::with_holes(course, 3, 0, 4).expect("plan");
+        assert_eq!(uniform.hole_pars(), None);
+        assert_eq!(uniform.total_par(), 12);
+        let plan = uniform.with_hole_pars(&[3, 5, 4]).expect("pars");
+        assert_eq!(plan.hole_pars(), Some([3, 5, 4].as_slice()));
+        assert_eq!(plan.par_through(2), 8);
+        assert_eq!(plan.par_through(9), 12);
+        assert_eq!(plan.total_par(), 12);
+        // 11 strokes on a par-12 card: one under, and two bonus Pang for it.
+        let reward = synthetic_solo_reward_v1(
+            plan.with_hole_pars(&[3, 3, 3]).expect("pars"),
+            StrokeCount::new(11).expect("strokes"),
+        )
+        .expect("reward");
+        assert_eq!((reward.score(), reward.pang()), (2, 10));
+        let reward =
+            synthetic_solo_reward_v1(plan, StrokeCount::new(11).expect("strokes")).expect("reward");
+        assert_eq!((reward.score(), reward.pang()), (-1, 12));
+        assert_eq!(
+            uniform.with_hole_pars(&[3, 5]),
+            Err(MatchValueError::InvalidPar)
+        );
+        assert_eq!(
+            uniform.with_hole_pars(&[3, 0, 4]),
+            Err(MatchValueError::InvalidPar)
         );
     }
 
