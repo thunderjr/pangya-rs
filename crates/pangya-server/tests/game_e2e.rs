@@ -34,18 +34,18 @@ use pangya_protocol::{
     GameChat, GameChatResponse, HoleResult, InventoryChanged, Lie, LoadingComplete, LoungeAction,
     LoungeActionResponse, LoungeEnterRequest, LoungeEnterResponse, MacroUpdate, MatchAbortReason,
     MatchAborted, MatchPhase, MatchStarted, NoteSend, PacketWriter, PurchaseCommitted,
-    PurchaseRequestPacket, RepairCommitted, RepairRequest, RetailEquipment,
-    RetailEquipmentAnnounce, RetailPangBalance, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRequest,
-    RoomKickRequest, RoomLeaveRequest, RoomListRequest, RoomListResponse, RoomMembershipEvent,
-    RoomMembershipKind, RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
-    ServiceKind as ProtocolServiceKind, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay,
-    ShotResult, ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase,
-    StartSolo, StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate,
-    StrokeCommand, StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandings, StrokeTurnStarted,
-    UserInfoRequest, Weather as ProtocolWeather, Whisper, WhisperRefusalResponse, WhisperResponse,
+    PurchaseRequestPacket, RepairCommitted, RepairRequest, RetailEquipment, RetailPangBalance,
+    RoomChatEvent, RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse,
+    RoomCreateRequest, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListRequest,
+    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomReadyRequest,
+    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, ServiceKind as ProtocolServiceKind,
+    ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay,
+    SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo,
+    StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
+    StrokeCommandResult, StrokeCompletion, StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted,
+    StrokeMatchStarted, StrokePhase, StrokePhaseKind, StrokeResultRelay, StrokeShotAction,
+    StrokeShotResult, StrokeStandings, StrokeTurnStarted, UserInfoRequest,
+    Weather as ProtocolWeather, Whisper, WhisperRefusalResponse, WhisperResponse,
     decode_packet_payload, encode_packet_payload,
 };
 
@@ -7412,24 +7412,13 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
     );
     // An exact retry produces one durable mutation and one room broadcast.
     send_packet(&mut host, host_key, 5, 0x000c, &room_change).await;
-    let expected = encode_packet_payload(
-        &RetailEquipmentAnnounce::Character {
-            connection_id: host_connection,
-            character_type_id: 0x0400_0000,
-            character_uid: u32::try_from(owner_character).expect("owner character"),
-        },
-        &CompatibilityProfile::US_852,
-    )
-    .expect("004b payload")
-    .to_vec();
-    assert_eq!(
-        receive_packet(&mut host, host_key).await,
-        (0x004b, expected.clone())
+    let expected = character_announce_prefix(
+        host_connection,
+        0x0400_0000,
+        u32::try_from(owner_character).expect("owner character"),
     );
-    assert_eq!(
-        receive_packet(&mut visitor, visitor_key).await,
-        (0x004b, expected.clone())
-    );
+    assert_character_announce(receive_packet(&mut host, host_key).await, &expected);
+    assert_character_announce(receive_packet(&mut visitor, visitor_key).await, &expected);
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0048);
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0048);
 
@@ -7441,23 +7430,18 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
             .to_le_bytes(),
     );
     send_packet(&mut host, host_key, 6, 0x000c, &intervening_change).await;
-    let intervening_expected = encode_packet_payload(
-        &RetailEquipmentAnnounce::Character {
-            connection_id: host_connection,
-            character_type_id: 0x0400_0000,
-            character_uid: u32::try_from(owner_third_character).expect("third character"),
-        },
-        &CompatibilityProfile::US_852,
-    )
-    .expect("004b payload")
-    .to_vec();
-    assert_eq!(
-        receive_packet(&mut host, host_key).await,
-        (0x004b, intervening_expected.clone())
+    let intervening_expected = character_announce_prefix(
+        host_connection,
+        0x0400_0000,
+        u32::try_from(owner_third_character).expect("third character"),
     );
-    assert_eq!(
+    assert_character_announce(
+        receive_packet(&mut host, host_key).await,
+        &intervening_expected,
+    );
+    assert_character_announce(
         receive_packet(&mut visitor, visitor_key).await,
-        (0x004b, intervening_expected)
+        &intervening_expected,
     );
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0048);
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0048);
@@ -7468,23 +7452,15 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
             .to_le_bytes(),
     );
     send_packet(&mut host, host_key, 7, 0x000c, &final_change).await;
-    let final_expected = encode_packet_payload(
-        &RetailEquipmentAnnounce::Character {
-            connection_id: host_connection,
-            character_type_id: 0x0400_0000,
-            character_uid: u32::try_from(owner_alt_character).expect("alternate character"),
-        },
-        &CompatibilityProfile::US_852,
-    )
-    .expect("004b payload")
-    .to_vec();
-    assert_eq!(
-        receive_packet(&mut host, host_key).await,
-        (0x004b, final_expected.clone())
+    let final_expected = character_announce_prefix(
+        host_connection,
+        0x0400_0000,
+        u32::try_from(owner_alt_character).expect("alternate character"),
     );
-    assert_eq!(
+    assert_character_announce(receive_packet(&mut host, host_key).await, &final_expected);
+    assert_character_announce(
         receive_packet(&mut visitor, visitor_key).await,
-        (0x004b, final_expected)
+        &final_expected,
     );
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0048);
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0048);
@@ -12888,6 +12864,121 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+/// Issue #5/#90: a card slotted while seated in a room reaches the other members without a
+/// rejoin. Each gets `0x004B` type 4 with the whole character block, card slots included, as
+/// SuperSS sends for an in-room character change (`GAME/channel.cpp:5052-5061`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
+    let owner = create_account(&pool, "CardRoomHost", 0, 0x1000_0000).await;
+    let guest = create_account(&pool, "CardRoomGuest", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    let (character_id, character_type): (i64, i64) = sqlx::query_as(
+        "SELECT id, item_type_id FROM characters WHERE account_id = $1 ORDER BY id LIMIT 1",
+    )
+    .bind(account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("character");
+    let card: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.room.card', 1, 'card') RETURNING id",
+    )
+    .bind(account.get())
+    .bind(i64::from(CARDS_BOOK_ONE[1]))
+    .fetch_one(&pool)
+    .await
+    .expect("card row");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            card_catalog("room"),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("card room service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut host, host_key, _, _) =
+        connect_retail_cards(&pool, address, account, "CardRoomHost").await;
+    let (mut visitor, visitor_key, _, _) =
+        connect_retail_cards(&pool, address, guest.account.id, "CardRoomGuest").await;
+
+    let mut create = PacketWriter::default();
+    create.u8(0);
+    create.u32_le(30_000);
+    create.u32_le(600_000);
+    create.u8(4);
+    create.u8(0);
+    create.u8(3);
+    create.u8(1);
+    create.bytes(&[0; 5]);
+    create.pstring(b"Card Room", 64).expect("name");
+    create.pstring(b"", 64).expect("password");
+    send_packet(&mut host, host_key, 3, 0x0008, &create.into_inner()).await;
+    let (_, room_record) = receive_packet(&mut host, host_key).await;
+    let _ = receive_packet(&mut host, host_key).await;
+    let room_id = u16::from_le_bytes([
+        room_record[2 + 64 + 5 + 17 + 3],
+        room_record[2 + 64 + 5 + 17 + 4],
+    ]);
+    let mut join = PacketWriter::default();
+    join.u16_le(room_id);
+    join.pstring(b"", 64).expect("password");
+    send_packet(&mut visitor, visitor_key, 3, 0x0009, &join.into_inner()).await;
+    assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0049);
+    let _ = drain_frames(&mut visitor, visitor_key, Duration::from_millis(100)).await;
+    let _ = drain_frames(&mut host, host_key, Duration::from_millis(100)).await;
+
+    let character = u32::try_from(character_id).expect("character id");
+    let equip = [
+        u32::try_from(character_type).expect("character type"),
+        character,
+        CARDS_BOOK_ONE[1],
+        u32::try_from(card).expect("card id"),
+        1,
+    ]
+    .iter()
+    .flat_map(|value| value.to_le_bytes())
+    .collect::<Vec<u8>>();
+    send_packet(&mut host, host_key, 4, 0x018a, &equip).await;
+
+    let cards_at = 9 + 465;
+    for (stream, key) in [(&mut host, host_key), (&mut visitor, visitor_key)] {
+        let frames = drain_frames(stream, key, Duration::from_millis(400)).await;
+        let announces: Vec<&Vec<u8>> = frames
+            .iter()
+            .filter(|(opcode, _)| *opcode == 0x004b)
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(announces.len(), 1, "one announce per member: {frames:?}");
+        let body = announces[0];
+        assert_eq!(&body[..5], &[0, 0, 0, 0, 4]);
+        assert_eq!(&body[13..17], &character.to_le_bytes());
+        assert_eq!(
+            &body[cards_at..cards_at + 4],
+            &CARDS_BOOK_ONE[1].to_le_bytes(),
+            "slot 1 carries the new card"
+        );
+    }
+    drop(visitor);
+    drop(host);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// Issue #5: three cards and the exact rarity fee become one new card; the replies follow
 /// SuperSS (`0x00C8`, `0x0216`, `0x0229`, `0x022A`), a replayed frame charges nothing twice, and a
 /// wrong fee, a Secret card or a card not owned is refused with `0x022A` and changes nothing.
@@ -16243,4 +16334,20 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
+}
+
+/// The first 17 bytes of a `0x004b` type-4 announce: zero status, type, connection, then the
+/// character block's catalog id and inventory id. The rest of the block is the stored character.
+fn character_announce_prefix(connection_id: u32, type_id: u32, uid: u32) -> Vec<u8> {
+    let mut prefix = vec![0, 0, 0, 0, 4];
+    prefix.extend_from_slice(&connection_id.to_le_bytes());
+    prefix.extend_from_slice(&type_id.to_le_bytes());
+    prefix.extend_from_slice(&uid.to_le_bytes());
+    prefix
+}
+
+fn assert_character_announce(frame: (u16, Vec<u8>), prefix: &[u8]) {
+    assert_eq!(frame.0, 0x004b);
+    assert_eq!(&frame.1[..prefix.len()], prefix);
+    assert_eq!(frame.1.len(), 9 + pangya_protocol::CHARACTER_BLOCK_BYTES);
 }
