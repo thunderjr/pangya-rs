@@ -6,6 +6,7 @@
 //! Bounded synthetic GameService handover, bootstrap, lobby, and room runtime.
 
 mod achievements;
+mod artifacts;
 mod boxes;
 mod caddies;
 mod cards;
@@ -21,6 +22,7 @@ mod sale_shop;
 mod scratchy;
 mod statistics;
 pub mod stroke_state;
+mod team_match;
 mod tiki;
 pub mod tourney;
 mod tourney_play;
@@ -163,27 +165,27 @@ use pangya_protocol::{
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
     RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
     RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
-    RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd, RetailTurnStart,
-    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
-    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
-    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat, RetailTeamChatMessage,
+    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
+    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
+    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
+    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -916,6 +918,10 @@ struct ConnectionMatchContext {
     practice_report_due: bool,
     /// This connection's card in a running tournament (issue #24).
     tourney: Option<tourney_play::TourneyCard>,
+    /// The room master's artifact mana, owed once this game ends (#132). Like
+    /// [`Self::settled`], it waits for the client's end-of-game `0x0006` and survives the
+    /// return to the room for that reason.
+    artifact_charge: Option<artifacts::ArtifactCharge>,
 }
 
 /// A Grand Prix match in play: its event and the AI field drawn for it.
@@ -2294,6 +2300,7 @@ where
                                 settled: match_context.settled.take(),
                                 pending_achievements: match_context.pending_achievements.take(),
                                 practice_report_due: match_context.practice_report_due,
+                                artifact_charge: match_context.artifact_charge.take(),
                                 ..ConnectionMatchContext::default()
                             };
                         }
@@ -3515,6 +3522,28 @@ where
                                     break Err(GameRuntimeError::Protocol);
                                 }
                                 self.observer.unknown(GameUnknownObservation::Ignored);
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode == <RetailTeamChat as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                let Ok(chat) = decode_packet_payload::<RetailTeamChat>(
+                                    &frame.payload,
+                                    &CompatibilityProfile::US_852,
+                                    ServiceKind::Game,
+                                ) else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                // Outside a Match room SuperSS-Dev refuses the message without a
+                                // reply (`room.cpp:1571-1574`); so does the room actor.
+                                let _routed = self
+                                    .lobby
+                                    .route(
+                                        established.connection_id,
+                                        LobbyRoomCommand::TeamChat(chat.message),
+                                    )
+                                    .await;
                             } else if self.config.retail_bootstrap
                                 && is_retail_explicit_social_refusal(frame.opcode)
                             {
@@ -5529,6 +5558,7 @@ where
             .stroke_commit(GameCommitObservation::Committed);
         self.observer
             .stroke_commit_identity(committed.match_id(), committed.result_key());
+        let committed = self.with_card_bonuses(committed).await;
         self.lobby
             .apply_stroke_commit_by_room(room_id, committed)
             .await
@@ -5536,6 +5566,105 @@ where
         self.observer
             .stroke_match_event(GameMatchObservation::Finished);
         Ok(())
+    }
+
+    /// Pang % and EXP % the account's cards add at settlement: an NPC card in slots 9–12 of
+    /// the equipped character (effect 1 Pang, 2 EXP) and a running special card (effect 2 Pang,
+    /// 3 EXP), as SuperSS adds them to the player's rates (`GAME/game.cpp:2003-2024`).
+    async fn card_rates(&self, account_id: AccountId) -> pangya_domain::CardRates {
+        let (mut pang, mut experience) = (0_u64, 0_u64);
+        if let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await
+            && let Some(character) = snapshot
+                .characters
+                .iter()
+                .find(|character| character.id == snapshot.equipment.character_id)
+        {
+            for card in character.progress.cards.iter().skip(8) {
+                let Some(info) = self
+                    .catalog
+                    .card(ItemTypeId::new(*card))
+                    .filter(|info| info.kind == pangya_data::CardKind::Npc)
+                else {
+                    continue;
+                };
+                match info.effect {
+                    1 => pang += u64::from(info.effect_amount),
+                    2 => experience += u64::from(info.effect_amount),
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(running) = self.repository.active_special_cards(account_id).await {
+            for card in running {
+                match card.effect {
+                    2 => pang += u64::from(card.amount),
+                    3 => experience += u64::from(card.amount),
+                    _ => {}
+                }
+            }
+        }
+        pangya_domain::CardRates {
+            pang_percent: pang,
+            experience_percent: experience,
+        }
+    }
+
+    /// Pays each player's card bonus on top of a settled stroke match, and returns the result
+    /// with those bonuses and the balances after them. A settlement seen again reports the
+    /// bonus already paid. SuperSS's bonus is the match reward times the rate above 100%
+    /// (`Game::requestCalculePang`, `GAME/game.cpp:1251-1265`; the EXP step in
+    /// `GAME/match.cpp:1156`).
+    async fn with_card_bonuses(&self, result: StrokeMatchResult) -> StrokeMatchResult {
+        let mut players = Vec::with_capacity(result.players().len());
+        for player in result.players() {
+            let account_id = player.participant().account_id();
+            let (pang, experience) = self
+                .card_rates(account_id)
+                .await
+                .bonus(player.pang_reward(), player.experience_reward());
+            let request = pangya_domain::MatchCardBonus {
+                match_id: result.match_id(),
+                account_id,
+                pang,
+                experience,
+            };
+            match self.repository.grant_match_card_bonus(request).await {
+                Ok(Some(granted)) => players.push(player.with_card_bonus(granted)),
+                Ok(None) => players.push(*player),
+                Err(error) => {
+                    tracing::warn!(?error, "match card bonus not paid");
+                    players.push(*player);
+                }
+            }
+        }
+        match pangya_domain::StrokeSeats::from_slice(&players) {
+            Ok(players) => StrokeMatchResult::new(result.match_id(), result.result_key(), players),
+            Err(_) => result,
+        }
+    }
+
+    /// [`Self::with_card_bonuses`] for a single-player card: practice, a tournament card and a
+    /// Grand Prix card all settle through `commit_solo_hole`. SuperSS applies the same rates in
+    /// every mode (`GAME/practice.cpp:297`, `GAME/tourney.cpp:535-555`, `GAME/grand_prix.cpp:1466`).
+    async fn with_solo_card_bonus(&self, result: SoloMatchResult) -> SoloMatchResult {
+        let (pang, experience) = self
+            .card_rates(result.account_id())
+            .await
+            .bonus(result.pang_reward(), result.experience_reward());
+        let request = pangya_domain::MatchCardBonus {
+            match_id: result.match_id(),
+            account_id: result.account_id(),
+            pang,
+            experience,
+        };
+        match self.repository.grant_match_card_bonus(request).await {
+            Ok(Some(granted)) => result.with_card_bonus(granted),
+            Ok(None) => result,
+            Err(error) => {
+                tracing::warn!(?error, "match card bonus not paid");
+                result
+            }
+        }
     }
 
     async fn persist_stroke_abort_by_room(
@@ -5566,6 +5695,7 @@ where
             Ok(AbortStrokeMatchOutcome::AlreadyCommitted(result)) => {
                 self.observer
                     .stroke_commit(GameCommitObservation::Idempotent);
+                let result = self.with_card_bonuses(result).await;
                 self.lobby
                     .apply_stroke_commit_by_room(room_id, result)
                     .await
@@ -5744,6 +5874,7 @@ where
             return Err(GameRuntimeError::MatchPersistence);
         };
         self.observer.commit(GameCommitObservation::Committed);
+        let committed = self.with_solo_card_bonus(committed).await;
         match self
             .lobby
             .route_solo(connection_id, LobbySoloCommand::ApplyCommit(committed))
@@ -6166,6 +6297,17 @@ where
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::TeamChat { nickname, message } => {
+                    self.send(
+                        framed,
+                        &RetailTeamChatMessage {
+                            nickname: nickname.clone(),
+                            message: message.clone(),
+                        },
+                    )
+                    .await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::Atmosphere { weather, wind } => {
                     if let Some(weather) = weather {
                         let weather = match weather {
@@ -6193,7 +6335,11 @@ where
                     // The previous match's report never came; settle it before this one.
                     self.settle_pending_achievements(framed, match_context)
                         .await?;
+                    self.settle_artifact_charge(framed, match_context).await?;
                     let begin = plan.begin();
+                    match_context.artifact_charge = self
+                        .retail_artifact_charge(connection_id, begin.match_id())
+                        .await;
                     // A solo hole has no turn arbitration, so the client's own timers are the
                     // only ones, and it is told the same defaults it shows for practice.
                     let roster = self.retail_match_roster(connection_id).await;
@@ -6227,7 +6373,7 @@ where
                                 weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
-                                wind_card: self.retail_wind_card(connection_id).await,
+                                wind_card: cards::WindCard::None,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6238,6 +6384,12 @@ where
                         )
                         .await?,
                     );
+                    // The card is read once the intro is out, so the loading screen is not held
+                    // up; the wind it calms is sent only after every player has loaded.
+                    let wind_card = self.retail_wind_card(connection_id).await;
+                    if let Some(atmosphere) = match_context.atmosphere.as_mut() {
+                        atmosphere.wind_card = wind_card;
+                    }
                     return Ok(RoomEventEffect::EnterLoading);
                 }
                 RoomEvent::SoloPhase { phase, .. } => {
@@ -6335,7 +6487,11 @@ where
                     // The previous match's report never came; settle it before this one.
                     self.settle_pending_achievements(framed, match_context)
                         .await?;
+                    self.settle_artifact_charge(framed, match_context).await?;
                     let begin = plan.begin();
+                    match_context.artifact_charge = self
+                        .retail_artifact_charge(connection_id, begin.match_id())
+                        .await;
                     // The timers the client counts down with are the ones the room actor will
                     // actually enforce, so a shot that runs out on screen is the shot the
                     // server forfeits.
@@ -6361,13 +6517,18 @@ where
                                 weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
-                                wind_card: self.retail_wind_card(connection_id).await,
+                                wind_card: cards::WindCard::None,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
                             },
                         )
                         .await?;
+                    // Read once the intro is out, as for a solo card.
+                    let atmosphere = RetailHoleAtmosphere {
+                        wind_card: self.retail_wind_card(connection_id).await,
+                        ..atmosphere
+                    };
                     match_context.atmosphere = Some(atmosphere);
                     match_context.stroke = Some(ConnectionStrokeContext {
                         match_id: begin.match_id(),
@@ -6702,7 +6863,9 @@ where
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
-                            own.experience_reward(),
+                            own.participant().account_id(),
+                            own.experience_reward()
+                                .saturating_add(own.card_experience_bonus()),
                             own.experience_balance(),
                         )
                         .await?;
@@ -6779,6 +6942,7 @@ where
             // in-game persistence request is consumed by the connection loop.
             RoomEvent::MatchParticipantLeft { .. }
             | RoomEvent::StrokeInGameRequested(_)
+            | RoomEvent::TeamChat { .. }
             | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
@@ -7201,8 +7365,23 @@ where
                     .ok_or(())
             })
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
-        MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
-            .map_err(|_| GameRuntimeError::InvalidConfig)
+        let plan =
+            MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
+                .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        // Each played hole is scored against its own `Course.iff` par (SuperSS-Dev
+        // `Game Server/GAME/hole.cpp:243-247`, `GAME/game.cpp:1708-1715`), taken in the same
+        // order the card is played. A course without a usable par table keeps the single par.
+        let Some(course_pars) = self.catalog.course_hole_pars(profile.course) else {
+            return Ok(plan);
+        };
+        Self::retail_hole_pars(
+            &course_pars,
+            course_id.get(),
+            profile.hole_count,
+            profile.hole_progression,
+        )
+        .and_then(|pars| plan.with_hole_pars(&pars).ok())
+        .ok_or(GameRuntimeError::InvalidConfig)
     }
 
     /// Starts this connection's achievement tally for a card, from the same hole order the
@@ -7414,13 +7593,131 @@ where
         }
     }
 
-    /// The wind strengths this connection's room draws from: its artifact, or for a Grand
-    /// Prix room the event's rule, which the room stores in the same field.
-    ///
-    /// Ordinary rooms cannot select an artifact yet (#132), so today only Grand Prix rules
-    /// narrow the range. SuperSS-Dev also caps rooms in rookie channels at 1–5 m
-    /// (`GAME/course.cpp:418-419`), but this server's channels carry no rookie restriction
-    /// yet (#133), so that input is always off.
+    /// Whether `account_id` may put `artifact_id` on its room: an artifact whose effect this
+    /// server applies, owned together with at least one unit of its mana.
+    async fn retail_artifact_selectable(&self, account_id: AccountId, artifact_id: u32) -> bool {
+        if !artifacts::is_supported(artifact_id) {
+            return false;
+        }
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return false;
+        };
+        let owns = |type_id: u32| {
+            snapshot
+                .inventory
+                .iter()
+                .any(|item| item.item_type_id.get() == type_id && item.quantity > 0)
+        };
+        owns(artifact_id) && owns(artifacts::mana_of(artifact_id))
+    }
+
+    /// The artifact mana this connection will owe for `match_id`: only the master of an
+    /// ordinary room with an artifact on it pays (SuperSS-Dev `GAME/game.cpp:1600`).
+    async fn retail_artifact_charge(
+        &self,
+        connection_id: PlayerConnectionId,
+        match_id: MatchId,
+    ) -> Option<artifacts::ArtifactCharge> {
+        let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        else {
+            return None;
+        };
+        let profile = snapshot.summary().profile();
+        if profile.grand_prix.is_some() || !artifacts::is_supported(profile.artifact_id) {
+            return None;
+        }
+        let master = snapshot
+            .members()
+            .iter()
+            .find(|member| member.connection_id() == connection_id && member.is_owner())?;
+        Some(artifacts::ArtifactCharge {
+            account_id: master.account_id(),
+            match_id,
+            artifact_id: profile.artifact_id,
+        })
+    }
+
+    /// Takes the master's artifact mana for a finished game and tells their client, as SuperSS
+    /// does at game end (`GAME/game.cpp:1597-1620`). A master with no mana left is logged and
+    /// let go, as there; a storage failure leaves the session alone.
+    async fn settle_artifact_charge(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(charge) = match_context.artifact_charge.take() else {
+            return Ok(());
+        };
+        let Some(economy) = self.config.economy else {
+            return Ok(());
+        };
+        let Ok(snapshot) = self
+            .repository
+            .load_player_snapshot(charge.account_id)
+            .await
+        else {
+            tracing::warn!("artifact mana not charged: player snapshot unavailable");
+            return Ok(());
+        };
+        let mana = artifacts::mana_of(charge.artifact_id);
+        let Some(item) = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.item_type_id.get() == mana && item.quantity > 0)
+        else {
+            tracing::warn!(
+                artifact = charge.artifact_id,
+                "room master finished a game with an artifact but no mana"
+            );
+            return Ok(());
+        };
+        let Some(definition) = self.catalog.item_definition(item.item_type_id).copied() else {
+            return Ok(());
+        };
+        let consumed = timeout(
+            economy.command_timeout,
+            self.repository.consume_one(ConsumeItem {
+                account_id: charge.account_id,
+                operation_id: charge.operation_id(),
+                catalog: self.catalog.fingerprint(),
+                item: EconomyItemSelector {
+                    inventory_id: item.id,
+                    definition,
+                },
+            }),
+        )
+        .await;
+        let result = match consumed {
+            Ok(Ok(EconomyCommit::Committed(result))) => result,
+            // A replay was already reported when it committed.
+            Ok(Ok(EconomyCommit::Replayed(_))) => return Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "artifact mana not charged");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!("artifact mana charge timed out");
+                return Ok(());
+            }
+        };
+        self.send(
+            framed,
+            &RetailCardItemsUpdate {
+                unix_time: unix_seconds(self.clock.now()),
+                items: vec![RetailCardItemChange {
+                    item_type_id: mana,
+                    inventory_id: u32::try_from(result.inventory_id.get()).unwrap_or(0),
+                    quantity_before: item.quantity,
+                    quantity_after: result.quantity_after,
+                }],
+            },
+        )
+        .await
+    }
+
     /// The caddie wind card this connection's player wears: the first caddie card in slots
     /// 5–8 of the equipped character with a wind effect (SuperSS `Game::getPlayerWindFlag`,
     /// `GAME/game.cpp:869-902`, read once as the game starts, `:3369`).
@@ -7458,6 +7755,11 @@ where
         })
     }
 
+    /// The wind strengths this connection's room draws from: its artifact, or for a Grand
+    /// Prix room the event's rule, which the room stores in the same field. An ordinary room's
+    /// artifact is one its master owns and pays mana for (see [`artifacts`]). SuperSS-Dev also
+    /// caps rooms in rookie channels at 1–5 m (`GAME/course.cpp:418-419`), but this server's
+    /// channels carry no rookie restriction yet (#133), so that input is always off.
     async fn retail_wind_range(&self, connection_id: PlayerConnectionId) -> WindRange {
         match self
             .lobby
@@ -7470,6 +7772,23 @@ where
             }
             _ => WindRange::RETAIL_DEFAULT,
         }
+    }
+
+    /// Each played hole's par, in the order the card plays them.
+    fn retail_hole_pars(
+        course_pars: &[u8; 18],
+        course_id: u32,
+        hole_count: u8,
+        hole_mode: u8,
+    ) -> Option<Vec<u8>> {
+        Self::retail_hole_order(course_id, hole_count, hole_mode)
+            .iter()
+            .map(|hole| {
+                usize::from(*hole)
+                    .checked_sub(1)
+                    .and_then(|index| course_pars.get(index).copied())
+            })
+            .collect()
     }
 
     /// Builds a deterministic full-course hole order for the retail card.
@@ -7683,9 +8002,10 @@ where
         } = atmosphere;
         self.send(framed, &RetailHoleWeather { weather }).await?;
         let mut wind = retail_hole_wind_frame(seed, hole, wind_range);
-        // The hole's wind is the room's; a caddie wind card only calms what this player is sent.
+        // The hole's wind is the room's, already inside its artifact range; a caddie wind card
+        // then calms only what this player is sent.
         let cut = wind_card.reduction(wind.strength);
-        wind.strength -= cut;
+        wind.strength = wind.strength.saturating_sub(cut);
         wind.card_calmed = cut > 0;
         self.send(framed, &wind).await
     }
@@ -7873,6 +8193,7 @@ where
     async fn send_retail_level_up(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
         experience_reward: u64,
         experience_balance: u64,
     ) -> Result<(), GameRuntimeError> {
@@ -7884,6 +8205,8 @@ where
         if gained == 0 {
             return Ok(());
         }
+        self.mail_level_up_prizes(account_id, before.level, after.level)
+            .await;
         tracing::info!(
             from = before.level,
             to = after.level,
@@ -7898,6 +8221,38 @@ where
             },
         )
         .await
+    }
+
+    /// Mails the `LevelUpPrizeItem.iff` prizes of every level above `before` up to `after`, one
+    /// mail per level, as SuperSS-Dev's `player::addExp` does (`SESSION/player.cpp:128-176`),
+    /// from `@GM` as K4T sends them (`Functions/EXP/EXPCoreSystem.cs:45-50`).
+    ///
+    /// Each mail's operation id is derived from the account and the level, so a settlement
+    /// replay, or a level reached again after any correction, never mails a prize twice. A
+    /// failure is logged and leaves the level-up itself untouched: the experience is already
+    /// durable.
+    pub(crate) async fn mail_level_up_prizes(&self, account_id: AccountId, before: u8, after: u8) {
+        let mut delivered = false;
+        for level in before.saturating_add(1)..=after {
+            let attachments = mail::level_up_prize_attachments(&self.catalog, u16::from(level));
+            if attachments.is_empty() {
+                continue;
+            }
+            let mail = pangya_domain::SystemMail {
+                operation_id: mail::level_up_prize_operation_id(account_id, level),
+                sender_name: mail::LEVEL_UP_PRIZE_SENDER.to_owned(),
+                recipient: account_id,
+                message: mail::LEVEL_UP_PRIZE_MESSAGE.to_vec(),
+                attachments,
+            };
+            match self.repository.send_system_mail(mail).await {
+                Ok(commit) => delivered |= !commit.replayed,
+                Err(error) => tracing::warn!(%error, level, "level-up prize not mailed"),
+            }
+        }
+        if delivered {
+            self.social.notify_mail(account_id);
+        }
     }
 
     async fn send_retail_stroke_committed(
@@ -7924,9 +8279,16 @@ where
                     .score()
                     .and_then(|score| i8::try_from(score).ok())
                     .unwrap_or(0),
-                experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
+                experience: u16::try_from(
+                    player
+                        .experience_reward()
+                        .saturating_add(player.card_experience_bonus()),
+                )
+                .unwrap_or(u16::MAX),
                 pang: player.pang_reward(),
-                bonus_pang: 0,
+                // SuperSS's `bonus_pang` is the rate bonus on top of the match Pang
+                // (`GAME/game.cpp:1264`); cards are the only rate this server applies.
+                bonus_pang: player.card_pang_bonus(),
             })
             .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
@@ -8315,6 +8677,11 @@ where
             }
             return Ok(state);
         }
+        if opcode == RetailMatchStatisticsReport::OPCODE {
+            // SuperSS takes the master's artifact mana as their game finishes
+            // (`GAME/game.cpp:1597-1620`), whichever kind of game it was.
+            self.settle_artifact_charge(framed, match_context).await?;
+        }
         if opcode == RetailMatchStatisticsReport::OPCODE
             && std::mem::take(&mut match_context.practice_report_due)
         {
@@ -8689,10 +9056,14 @@ where
                                     i8::MAX
                                 },
                             ),
-                            experience: u16::try_from(committed.experience_reward())
-                                .unwrap_or(u16::MAX),
+                            experience: u16::try_from(
+                                committed
+                                    .experience_reward()
+                                    .saturating_add(committed.card_experience_bonus()),
+                            )
+                            .unwrap_or(u16::MAX),
                             pang: committed.pang_reward(),
-                            bonus_pang: 0,
+                            bonus_pang: committed.card_pang_bonus(),
                         }],
                     },
                 )
@@ -8706,7 +9077,10 @@ where
                 .await?;
                 self.send_retail_level_up(
                     framed,
-                    committed.experience_reward(),
+                    identity.account_id,
+                    committed
+                        .experience_reward()
+                        .saturating_add(committed.card_experience_bonus()),
                     committed.experience_balance(),
                 )
                 .await?;
@@ -8823,6 +9197,26 @@ where
                         "retail two-player match start refused"
                     );
                     return Ok(Some(GameState::InRoom));
+                }
+                let summary = snapshot.summary();
+                if team_match::is_team_mode(summary.profile().mode) {
+                    let teams: Vec<u8> = snapshot
+                        .members()
+                        .iter()
+                        .map(MemberSnapshot::team)
+                        .collect();
+                    if !team_match::may_start(&teams, summary.max_members()) {
+                        // SuperSS-Dev refuses an unbalanced Match start with `0x0253`
+                        // (`room.cpp:3566-3591`, `:3777-3781`); the room actor refuses it too.
+                        self.send(
+                            framed,
+                            &RetailGrandPrixRoomRefused {
+                                code: team_match::START_REFUSED,
+                            },
+                        )
+                        .await?;
+                        return Ok(Some(GameState::InRoom));
+                    }
                 }
                 *strokes = 0;
                 // The client's own button reads Start for the room master and Ready for
@@ -11958,6 +12352,8 @@ where
                         },
                     )
                     .await?;
+                    self.mail_level_up_prizes(account_id, before.level, after.level)
+                        .await;
                 }
                 self.send(
                     framed,
@@ -14253,7 +14649,14 @@ where
                     hole_progression: 0,
                     shot_timer_ms: request.shot_timer_ms,
                     game_timer_ms: request.game_timer_ms,
-                    artifact_id: 0,
+                    artifact_id: if self
+                        .retail_artifact_selectable(identity.account_id, request.artifact_id)
+                        .await
+                    {
+                        request.artifact_id
+                    } else {
+                        0
+                    },
                     natural_wind: false,
                     grand_prix: None,
                 });
@@ -14522,13 +14925,20 @@ where
                             self.observer.unknown(GameUnknownObservation::Ignored);
                             return Ok(state);
                         }
-                        RetailRoomSettingChange::Artifact(_artifact_id) => {
-                            // PacketDoc carries the catalog id, but the checked gameplay
-                            // references provide no authoritative effect or reward semantics.
-                            // Refuse it without mutating the room rather than advertising a
-                            // cosmetic setting the match would silently discard.
-                            self.observer.unknown(GameUnknownObservation::Ignored);
-                            return Ok(state);
+                        RetailRoomSettingChange::Artifact(artifact_id) => {
+                            // SuperSS stores the master's choice (`GAME/room.cpp:1514-1515`).
+                            // Only an artifact whose effect applies here, which the master owns
+                            // with mana to spend, is kept; anything else leaves the room as it
+                            // was rather than charging mana for nothing.
+                            if artifact_id != 0
+                                && !self
+                                    .retail_artifact_selectable(identity.account_id, artifact_id)
+                                    .await
+                            {
+                                self.observer.unknown(GameUnknownObservation::Ignored);
+                                return Ok(state);
+                            }
+                            profile_update.artifact_id = artifact_id;
                         }
                         RetailRoomSettingChange::RepeatHole(_)
                         | RetailRoomSettingChange::FixedRepeatHole(_) => {
@@ -15506,6 +15916,7 @@ fn stroke_error_outcome(error: StrokeMatchError) -> StrokeCommandOutcome {
         | StrokeMatchError::NotOwner
         | StrokeMatchError::NotExactlyTwo
         | StrokeMatchError::NotReady
+        | StrokeMatchError::UnbalancedTeams
         | StrokeMatchError::RosterMismatch => StrokeCommandOutcome::InvalidPhase,
     }
 }
@@ -16384,7 +16795,7 @@ fn retail_room_from_summary(summary: &RoomSummary, request: &RetailRoomCreate) -
         shot_timer_ms: request.shot_timer_ms,
         game_timer_ms: request.game_timer_ms,
         owner_uid: 0,
-        artifact_id: 0,
+        artifact_id: summary.profile().artifact_id,
         natural_wind: false,
         grand_prix: None,
     }
@@ -16472,7 +16883,10 @@ fn retail_room_has_valid_timers(room_type: u8, shot_timer_ms: u32, game_timer_ms
         return false;
     }
     match RetailRoomType::from_wire(room_type) {
-        Some(RetailRoomType::Versus | RetailRoomType::Chat) => shot_timer_ms != 0,
+        // Match rooms run on the shot timer, as Versus does (SuperSS-Dev `channel.cpp:2007`).
+        Some(RetailRoomType::Versus | RetailRoomType::Match | RetailRoomType::Chat) => {
+            shot_timer_ms != 0
+        }
         Some(RetailRoomType::Tournament | RetailRoomType::Battle | RetailRoomType::Practice) => {
             game_timer_ms != 0
         }
@@ -16483,7 +16897,9 @@ fn retail_room_has_valid_timers(room_type: u8, shot_timer_ms: u32, game_timer_ms
 /// Selects the actor's whole-game deadline without changing the room's announced wire profile.
 fn retail_stroke_game_timeout(profile: RoomProfile, configured_game_timeout: Duration) -> Duration {
     match RetailRoomType::from_wire(profile.mode) {
-        Some(RetailRoomType::Versus | RetailRoomType::Chat) => configured_game_timeout,
+        Some(RetailRoomType::Versus | RetailRoomType::Match | RetailRoomType::Chat) => {
+            configured_game_timeout
+        }
         Some(RetailRoomType::Tournament | RetailRoomType::Battle | RetailRoomType::Practice)
         | None => Duration::from_millis(u64::from(profile.game_timer_ms)),
     }
@@ -17118,6 +17534,31 @@ mod tests {
         assert!(
             matches!(first_events.try_recv(), Ok(SocialEvent::Lounge { action, .. }) if action == vec![7, 1, 2])
         );
+    }
+
+    #[test]
+    fn retail_hole_pars_follow_the_played_hole_order() {
+        let course: [u8; 18] = [4, 3, 4, 4, 5, 4, 3, 4, 5, 4, 5, 4, 3, 4, 4, 3, 5, 4];
+        assert_eq!(
+            GameService::<FakeRepository>::retail_hole_pars(&course, 1, 3, 0),
+            Some(vec![4, 3, 4])
+        );
+        assert_eq!(
+            GameService::<FakeRepository>::retail_hole_pars(&course, 1, 9, 1),
+            Some(course[9..].to_vec())
+        );
+        let order = GameService::<FakeRepository>::retail_hole_order(7, 18, 3);
+        let shuffled = GameService::<FakeRepository>::retail_hole_pars(&course, 7, 18, 3)
+            .expect("shuffled pars");
+        let expected: Vec<u8> = order
+            .iter()
+            .map(|hole| course[usize::from(*hole) - 1])
+            .collect();
+        assert_eq!(shuffled, expected);
+        let plan = MatchPlan::with_holes(CourseId::new(1).expect("course"), 3, 0, 4)
+            .and_then(|plan| plan.with_hole_pars(&[4, 3, 4]))
+            .expect("plan");
+        assert_eq!(plan.total_par(), 11);
     }
 
     #[test]

@@ -589,6 +589,10 @@ fn pak_achievement_and_course_tables_read_their_own_layout() {
     let pars = [4, 3, 4, 4, 5, 4, 3, 4, 5, 4, 5, 4, 3, 4, 4, 3, 5, 4];
     let at = pangya_data::CLIENT_PAK_COURSE_HOLE_PARS_OFFSET;
     course[at..at + 18].copy_from_slice(&pars);
+    // Three stars with a difficulty flag in the high nibble, and a 1.1 Pang rate.
+    course[pangya_data::CLIENT_PAK_COURSE_STAR_OFFSET] = 0x23;
+    let at = pangya_data::CLIENT_PAK_COURSE_PANG_RATE_OFFSET;
+    course[at..at + 4].copy_from_slice(&1.1_f32.to_le_bytes());
     let placeholder = client_record(0x2800_0011, pangya_data::CLIENT_PAK_COURSE_RECORD_BYTES);
     manifest += &client_table(
         &base,
@@ -615,6 +619,15 @@ fn pak_achievement_and_course_tables_read_their_own_layout() {
     assert_eq!(catalog.course_hole_pars(2), Some(pars));
     assert_eq!(catalog.course_hole_pars(0x11), None, "placeholder row");
     assert_eq!(catalog.course_hole_pars(5), None, "absent row");
+    let reward = catalog.course_reward(2);
+    assert_eq!(reward.star_num, 3, "low nibble only");
+    assert!((reward.pang_rate - 1.1).abs() < f32::EPSILON);
+    assert_eq!(reward.clear_bonus, 55, "Sepia Wind");
+    assert_eq!(
+        catalog.course_reward(5),
+        pangya_domain::RetailCourseReward::plain(5),
+        "absent row"
+    );
     fs::remove_dir_all(base).expect("cleanup");
 }
 
@@ -746,4 +759,62 @@ fn magic_box_tables_read_recipes_by_index_and_draws_by_box() {
         vec![(0x0800_0001, 1, 10), (0x0800_0003, 2, 30)]
     );
     fs::remove_dir_all(base).expect("cleanup");
+}
+
+#[test]
+fn level_up_prizes_are_read_by_level_and_skip_empty_slots() {
+    let base = std::env::temp_dir().join(format!("pangya-catalog-level-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("temp");
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    for (filename, kind, type_id) in [
+        ("character.bin", "character", 0x0400_0000),
+        ("club_set.bin", "club_set", 0x1000_0000),
+        ("ball.bin", "ball", 0x1400_0000),
+    ] {
+        manifest += &client_table(&base, filename, kind, 16, &[client_record(type_id, 16)]);
+    }
+    let width = pangya_data::CLIENT_LEVEL_UP_PRIZE_RECORD_BYTES;
+    // `active:u8, name[33], level:u16, typeid[2], qntd[2], time[2], description[132]`.
+    let row = |active: u8, level: u16, prizes: [(u32, u32, u32); 2]| {
+        let mut row = vec![0_u8; width];
+        row[0] = active;
+        row[34..36].copy_from_slice(&level.to_le_bytes());
+        for (slot, (type_id, quantity, time)) in prizes.into_iter().enumerate() {
+            row[36 + 4 * slot..40 + 4 * slot].copy_from_slice(&type_id.to_le_bytes());
+            row[44 + 4 * slot..48 + 4 * slot].copy_from_slice(&quantity.to_le_bytes());
+            row[52 + 4 * slot..56 + 4 * slot].copy_from_slice(&time.to_le_bytes());
+        }
+        row
+    };
+    manifest += &client_table(
+        &base,
+        "level_up_prize.bin",
+        "level_up_prize",
+        width,
+        &[
+            row(1, 0, [(0, 0, 0), (0, 0, 0)]),
+            row(1, 1, [(0x1800_0008, 10, 0), (0x1800_0007, 10, 0)]),
+            row(1, 3, [(0x1a00_0011, 60, 0), (0, 0, 0)]),
+            row(1, 13, [(0x4000_0003, 1, 4), (0x1400_0001, 18, 0)]),
+            row(0, 14, [(0x1a00_0010, 500, 0), (0, 0, 0)]),
+        ],
+    );
+    fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("level-up catalog");
+    let prize = |type_id, quantity, time| pangya_data::LevelUpPrize {
+        type_id,
+        quantity,
+        time,
+    };
+    assert!(catalog.level_up_prizes(0).is_empty());
+    assert_eq!(
+        catalog.level_up_prizes(1),
+        [prize(0x1800_0008, 10, 0), prize(0x1800_0007, 10, 0)]
+    );
+    assert_eq!(catalog.level_up_prizes(3), [prize(0x1a00_0011, 60, 0)]);
+    assert_eq!(catalog.level_up_prizes(13)[0], prize(0x4000_0003, 1, 4));
+    assert!(catalog.level_up_prizes(14).is_empty(), "inactive row");
+    assert!(catalog.level_up_prizes(2).is_empty(), "absent level");
+    fs::remove_dir_all(&base).expect("cleanup");
 }

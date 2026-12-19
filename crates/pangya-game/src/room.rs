@@ -41,6 +41,7 @@ use crate::{
         StrokeDeadline, StrokeDeadlineOutcome, StrokeHoleOutOutcome, StrokeLoadingOutcome,
         StrokeMatchError, StrokeMatchPhase, StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan,
     },
+    team_match,
     tourney::{
         self, Tourney, TourneyCommand, TourneyEvent, TourneyReply, TourneySetup, TourneyStanding,
     },
@@ -246,6 +247,13 @@ pub enum RoomEvent {
     Kicked {
         /// Authoritative owner projection.
         by: MemberSnapshot,
+    },
+    /// A teammate's team chat (server `0x00B0`).
+    TeamChat {
+        /// Sender's nickname.
+        nickname: Vec<u8>,
+        /// Message, as the sender's client wrote it.
+        message: Vec<u8>,
     },
     /// A member changed teams in a team-capable room.
     TeamChanged {
@@ -1138,13 +1146,19 @@ impl RoomState {
         {
             return Err(RoomError::InvalidPassword);
         }
+        let team = if team_match::is_team_mode(self.settings.profile().mode) {
+            let teams: Vec<u8> = self.members.iter().map(|member| member.team).collect();
+            team_match::joining_team(&teams).ok_or(RoomError::Full)?
+        } else {
+            0
+        };
         let joined_order = self.next_join_order;
         self.next_join_order = self.next_join_order.saturating_add(1);
         self.members.push(Member {
             identity,
             owner: false,
             ready: false,
-            team: 0,
+            team,
             joined_order,
             outbound,
             cancellation,
@@ -1174,6 +1188,16 @@ impl RoomState {
                 .map(|(index, _)| index);
             if let Some(index) = next_owner {
                 self.members[index].owner = true;
+            }
+            // An artifact is the master's own item, paid for with the master's mana at the
+            // end of the game (SuperSS-Dev `GAME/game.cpp:1597-1620`). A new master does not
+            // inherit it. A Grand Prix room's "artifact" is the event's rule and stays.
+            let profile = self.settings.profile();
+            if profile.grand_prix.is_none() && profile.artifact_id != 0 {
+                self.settings = self.settings.with_profile(pangya_domain::RoomProfile {
+                    artifact_id: 0,
+                    ..profile
+                });
             }
         }
         Ok(Some(self.snapshot()))
@@ -1240,6 +1264,19 @@ impl RoomState {
             return Err(RoomError::InvalidTeam);
         }
         let index = self.member_index(caller).ok_or(RoomError::NotMember)?;
+        if team_match::is_team_mode(self.settings.profile().mode) {
+            let others: Vec<u8> = self
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, member)| member.team)
+                .collect();
+            if !team_match::may_change_to(&others, team) {
+                // A full team leaves the request unanswered, as SuperSS-Dev answers no refusal.
+                return Ok(self.snapshot());
+            }
+        }
         self.members[index].team = team;
         for member in &self.members {
             let _delivered = self.deliver(
@@ -1276,6 +1313,29 @@ impl RoomState {
             text,
         };
         for member in &self.members {
+            let _delivered = self.deliver(member, event.clone());
+        }
+        Ok(())
+    }
+
+    /// Team chat, before or during a match: only the sender's team hears it, the sender
+    /// included (SuperSS-Dev `room::requestChatTeam`, `Game Server/GAME/room.cpp:1571-1641`).
+    fn team_chat(&self, caller: PlayerConnectionId, message: Vec<u8>) -> Result<(), RoomError> {
+        if !team_match::is_team_mode(self.settings.profile().mode) {
+            return Err(RoomError::InvalidTeam);
+        }
+        let caller = self.member_index(caller).ok_or(RoomError::NotMember)?;
+        let team = self.members[caller].team;
+        let event = RoomEvent::TeamChat {
+            nickname: self.members[caller]
+                .identity
+                .nickname
+                .display()
+                .as_bytes()
+                .to_vec(),
+            message,
+        };
+        for member in self.members.iter().filter(|member| member.team == team) {
             let _delivered = self.deliver(member, event.clone());
         }
         Ok(())
@@ -1515,7 +1575,7 @@ impl RoomState {
         let phase = card.phase();
         let progress = card
             .start_plan()
-            .map(|plan| plan.begin().config().par())
+            .map(|plan| plan.begin().config().par_through(completed_hole))
             .zip(card.total_strokes());
         if let Some(commit) = commit {
             self.deliver_solo_to(
@@ -1534,7 +1594,7 @@ impl RoomState {
                 connection_id: u32::try_from(caller.get()).unwrap_or(0),
                 hole: completed_hole,
                 strokes: u8::try_from(strokes).unwrap_or(u8::MAX),
-                score: tourney::score_against_par(strokes, completed_hole, par),
+                score: tourney::score_against_par(strokes, par),
                 pang: 0,
                 bonus_pang: 0,
                 hole_finished: true,
@@ -1664,7 +1724,9 @@ impl RoomState {
             connection_id,
             score,
             pang: result.pang_reward(),
-            experience: result.experience_reward(),
+            experience: result
+                .experience_reward()
+                .saturating_add(result.card_experience_bonus()),
         };
         let recorded = self
             .tourney
@@ -1686,7 +1748,7 @@ impl RoomState {
             strokes: u8::try_from(result.strokes().get()).unwrap_or(u8::MAX),
             score,
             pang: result.pang_reward(),
-            bonus_pang: 0,
+            bonus_pang: result.card_pang_bonus(),
             hole_finished: true,
         }));
         self.broadcast_tourney(TourneyEvent::Finished {
@@ -1790,6 +1852,12 @@ impl RoomState {
         }
         if self.members.iter().any(|member| !member.ready) {
             return Err(StrokeMatchError::NotReady);
+        }
+        if team_match::is_team_mode(self.settings.profile().mode) {
+            let teams: Vec<u8> = self.members.iter().map(|member| member.team).collect();
+            if !team_match::may_start(&teams, self.settings.max_members()) {
+                return Err(StrokeMatchError::UnbalancedTeams);
+            }
         }
         let mut order: Vec<usize> = (0..self.members.len()).collect();
         order.sort_by_key(|index| {
@@ -2715,6 +2783,11 @@ enum RoomCommand {
         text: ChatText,
         reply: oneshot::Sender<Result<(), RoomError>>,
     },
+    TeamChat {
+        caller: PlayerConnectionId,
+        message: Vec<u8>,
+        reply: oneshot::Sender<Result<(), RoomError>>,
+    },
     SaleShop {
         caller: PlayerConnectionId,
         command: SaleShopCommand,
@@ -3206,6 +3279,21 @@ impl RoomHandle {
         self.send_normal(RoomCommand::Chat {
             caller,
             text,
+            reply,
+        })?;
+        receive.await.map_err(|_| RoomError::Closed)?
+    }
+
+    /// Sends a team chat message to the caller's own team.
+    pub async fn team_chat(
+        &self,
+        caller: PlayerConnectionId,
+        message: Vec<u8>,
+    ) -> Result<(), RoomError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_normal(RoomCommand::TeamChat {
+            caller,
+            message,
             reply,
         })?;
         receive.await.map_err(|_| RoomError::Closed)?
@@ -3967,6 +4055,14 @@ async fn handle_normal(
             reply,
         } => {
             let _ignored = reply.send(state.chat(caller, text));
+            true
+        }
+        RoomCommand::TeamChat {
+            caller,
+            message,
+            reply,
+        } => {
+            let _ignored = reply.send(state.team_chat(caller, message));
             true
         }
         RoomCommand::SaleShop {
@@ -4959,6 +5055,49 @@ mod tests {
         );
     }
 
+    /// The artifact is the departing master's item and mana (SuperSS-Dev
+    /// `GAME/game.cpp:1597-1620`), so the new master does not inherit it.
+    #[test]
+    fn pure_owner_transfer_clears_the_artifact() {
+        let (mut state, _rx) = state(4, None);
+        let (tx, _receiver) = mpsc::channel(8);
+        assert!(state.join(identity(2), None, tx).is_ok());
+        let settings = state.settings.with_profile(pangya_domain::RoomProfile {
+            artifact_id: 0x1A00_01A6,
+            ..state.settings.profile()
+        });
+        assert!(state.update_settings(id(1), settings).is_ok());
+        let snapshot = state
+            .remove(id(1))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(snapshot.summary().profile().artifact_id, 0);
+    }
+
+    #[test]
+    fn pure_owner_departure_keeps_a_grand_prix_rule() {
+        let (mut state, _rx) = state(4, None);
+        let (tx, _receiver) = mpsc::channel(8);
+        assert!(state.join(identity(2), None, tx).is_ok());
+        let settings = state.settings.with_profile(pangya_domain::RoomProfile {
+            artifact_id: 0x1A00_0266,
+            grand_prix: Some(pangya_domain::RoomGrandPrix {
+                event_type_id: 1,
+                link: 0,
+                hole_time_ms: 0,
+            }),
+            ..state.settings.profile()
+        });
+        state.settings = settings;
+        let snapshot = state
+            .remove(id(1))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(snapshot.summary().profile().artifact_id, 0x1A00_0266);
+    }
+
     #[test]
     fn pure_owner_transfer_tie_uses_connection_id() {
         let (mut state, _rx) = state(4, None);
@@ -5039,6 +5178,84 @@ mod tests {
             Err(RoomError::QueueFull)
         );
         sleeper.abort();
+    }
+
+    #[tokio::test]
+    async fn match_rooms_balance_teams_cap_them_at_two_and_keep_team_chat_inside_the_team() {
+        let settings = RoomSettings::new(6).unwrap_or_else(|_| unreachable!());
+        let settings = settings.with_profile(pangya_domain::RoomProfile {
+            mode: team_match::MATCH_MODE,
+            ..settings.profile()
+        });
+        let (owner_tx, mut owner_rx) = mpsc::channel(32);
+        let (handle, _) = spawn_room(
+            RoomId::new(1).unwrap_or_else(|_| unreachable!()),
+            RoomName::parse("match").unwrap_or_else(|_| unreachable!()),
+            None,
+            settings,
+            identity(1),
+            owner_tx,
+            RoomActorLimits::default(),
+        );
+        let mut receivers = Vec::new();
+        for member in 2..=4 {
+            let (tx, rx) = mpsc::channel(32);
+            assert!(handle.join(identity(member), None, tx).await.is_ok());
+            receivers.push(rx);
+        }
+        let teams = |snapshot: &RoomSnapshot| -> Vec<u8> {
+            snapshot
+                .members()
+                .iter()
+                .map(MemberSnapshot::team)
+                .collect()
+        };
+        let snapshot = handle.state().await.unwrap_or_else(|_| unreachable!());
+        assert_eq!(teams(&snapshot), [0, 1, 0, 1]);
+        let (extra_tx, _extra_rx) = mpsc::channel(32);
+        assert_eq!(
+            handle.join(identity(5), None, extra_tx).await.map(|_| ()),
+            Err(RoomError::Full)
+        );
+        // Red already holds two: the move is ignored.
+        let snapshot = handle
+            .change_team(id(2), 0)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(teams(&snapshot), [0, 1, 0, 1]);
+        while owner_rx.try_recv().is_ok() {}
+        for rx in &mut receivers {
+            while rx.try_recv().is_ok() {}
+        }
+        assert_eq!(handle.team_chat(id(1), b"go red".to_vec()).await, Ok(()));
+        let heard = |rx: &mut mpsc::Receiver<RoomEvent>| {
+            let mut heard = false;
+            while let Ok(event) = rx.try_recv() {
+                heard |= matches!(event, RoomEvent::TeamChat { ref message, .. } if message == b"go red");
+            }
+            heard
+        };
+        assert!(heard(&mut owner_rx));
+        let heard: Vec<bool> = receivers.iter_mut().map(heard).collect();
+        assert_eq!(heard, [false, true, false]);
+    }
+
+    #[tokio::test]
+    async fn team_chat_is_refused_outside_a_match_room() {
+        let (owner_tx, _owner_rx) = mpsc::channel(32);
+        let (handle, _) = spawn_room(
+            RoomId::new(1).unwrap_or_else(|_| unreachable!()),
+            RoomName::parse("versus").unwrap_or_else(|_| unreachable!()),
+            None,
+            RoomSettings::new(2).unwrap_or_else(|_| unreachable!()),
+            identity(1),
+            owner_tx,
+            RoomActorLimits::default(),
+        );
+        assert_eq!(
+            handle.team_chat(id(1), b"hi".to_vec()).await,
+            Err(RoomError::InvalidTeam)
+        );
     }
 
     #[tokio::test]

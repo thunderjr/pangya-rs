@@ -167,12 +167,16 @@ SERVER_TABLE_KINDS = {
     "AuxPart.iff": "aux_part",
     # Grand Prix (client 0x0176-0x017A, issue #16): the events, their equipment conditions, rank
     # rewards, special hole cards and the AI golfers who fill the field. Server-only tables, kept
-    # by position; shipped verbatim. Thirty-two tables, under the server's 48-file bound.
+    # by position; shipped verbatim.
     "GrandPrixData.iff": "grand_prix_data",
     "GrandPrixConditionEquip.iff": "grand_prix_condition_equip",
     "GrandPrixRankReward.iff": "grand_prix_rank_reward",
     "GrandPrixSpecialHole.iff": "grand_prix_special_hole",
     "GrandPrixAIOptionalData.sff": "grand_prix_ai_optional_data",
+    # Level-up prizes (issue #125): the items mailed for each level reached (SuperSS-Dev
+    # `player::addExp`, `SESSION/player.cpp:128-176`). Keyed by level, kept by position.
+    # Thirty-three tables in all, under the server's 48-file bound.
+    "LevelUpPrizeItem.iff": "level_up_prize",
 }
 
 

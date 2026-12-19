@@ -480,10 +480,18 @@ fn economy_service(pool: PgPool, metrics: Arc<M2Metrics>) -> Arc<GameService<PgR
 }
 
 fn retail_economy_service(pool: PgPool, metrics: Arc<M2Metrics>) -> Arc<GameService<PgRepository>> {
+    retail_economy_service_with_catalog(pool, metrics, economy_catalog())
+}
+
+fn retail_economy_service_with_catalog(
+    pool: PgPool,
+    metrics: Arc<M2Metrics>,
+    catalog: Catalog,
+) -> Arc<GameService<PgRepository>> {
     Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool)),
-            economy_catalog(),
+            catalog,
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -994,6 +1002,41 @@ async fn drain_frames_until(
         if done {
             seen.extend(drain_frames_with_grace(stream, key, Duration::from_millis(400)).await);
             break;
+        }
+    }
+    seen
+}
+
+/// Reads one frame, or `None` once the stream closes or a frame does not decrypt.
+async fn receive_frame(stream: &mut TcpStream, key: u8) -> Option<(u16, Vec<u8>)> {
+    let mut header = [0_u8; 3];
+    stream.read_exact(&mut header).await.ok()?;
+    let total = usize::from(u16::from_le_bytes([header[1], header[2]])) + 3;
+    let mut frame = vec![0_u8; total];
+    frame[..3].copy_from_slice(&header);
+    stream.read_exact(&mut frame[3..]).await.ok()?;
+    let plain = pangya_crypto::server_decrypt(&frame, key, 8 * 1024 * 1024, 128).ok()?;
+    Some((
+        u16::from_le_bytes([plain[0], plain[1]]),
+        plain.get(2..).unwrap_or_default().to_vec(),
+    ))
+}
+
+/// Collects frames until `done` holds for everything seen so far, or `budget` elapses. Unlike
+/// [`drain_frames_until`] it keeps no tail, so the next frame stays for the caller.
+async fn drain_frames_until_seen(
+    stream: &mut TcpStream,
+    key: u8,
+    budget: Duration,
+    done: impl Fn(&[(u16, Vec<u8>)]) -> bool,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + budget;
+    while !done(&seen) && tokio::time::Instant::now() < deadline {
+        let remaining = deadline - tokio::time::Instant::now();
+        match tokio::time::timeout(remaining, receive_frame(stream, key)).await {
+            Ok(Some(frame)) => seen.push(frame),
+            Ok(None) | Err(_) => break,
         }
     }
     seen
@@ -8500,6 +8543,16 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
         .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
         .expect("one-hole course");
     let account = create_account(&pool, "RetailGolfer", 1, 0x1000_0000).await;
+    // A running Pang % special card (effect 2, 50%) pays half the reward again (issues #5/#90).
+    sqlx::query(
+        "INSERT INTO special_card_effects \
+         (account_id, effect, card_type_id, amount, started_at, expires_at) \
+         VALUES ($1, 2, 2088763395, 50, now(), now() + interval '1 hour')",
+    )
+    .bind(account.account.id.get())
+    .execute(&pool)
+    .await
+    .expect("running special card");
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -8646,8 +8699,9 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
     let (opcode, wind) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x005b, "wind");
-    // No reference server ever reports a still hole as zero wind.
-    assert!(wind.first().is_some_and(|&strength| strength >= 1));
+    // The strength byte is zero-based, shown as `strength + 1` metres, and a default room
+    // draws `0..=8` (SuperSS-Dev `GAME/course.cpp:35`, `:128-151`; `versus_base.cpp:360`).
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
     let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0053, "hole intro");
     let connection_id = u32::from_le_bytes(
@@ -8748,6 +8802,23 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert_eq!(strokes, 1, "one physical shot counted once");
     assert_eq!(currency_rows, 1, "exactly one immutable Pang ledger row");
     assert_eq!(progression_rows, 1, "exactly one immutable EXP ledger row");
+    let pang_reward: i64 =
+        sqlx::query_scalar("SELECT pang_reward FROM match_players WHERE account_id = $1")
+            .bind(account.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("reward");
+    let bonus: (i64, i64) =
+        sqlx::query_as("SELECT pang_bonus, experience_bonus FROM match_card_bonuses")
+            .fetch_one(&pool)
+            .await
+            .expect("card bonus row");
+    assert_eq!(bonus, (pang_reward / 2, 0), "the card pays half the reward");
+    assert_eq!(
+        u64::from_le_bytes(standings[18..26].try_into().expect("bonus")),
+        u64::try_from(pang_reward / 2).expect("bonus"),
+        "the standing shows the card bonus Pang"
+    );
 
     drop(stream);
     shutdown.cancel();
@@ -8905,8 +8976,9 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
     let (opcode, wind) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x005b, "wind");
-    // No reference server ever reports a still hole as zero wind.
-    assert!(wind.first().is_some_and(|&strength| strength >= 1));
+    // The strength byte is zero-based, shown as `strength + 1` metres, and a default room
+    // draws `0..=8` (SuperSS-Dev `GAME/course.cpp:35`, `:128-151`; `versus_base.cpp:360`).
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
     let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0053, "hole intro");
     let connection_id = u32::from_le_bytes(
@@ -9104,6 +9176,340 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
     assert!(task.await.expect("join").is_ok());
 }
 
+fn artifact_catalog() -> Catalog {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pangya-data/tests/fixtures/synthetic-catalog-artifacts");
+    Catalog::load(&root, std::path::Path::new("manifest.toml")).expect("artifact catalog")
+}
+
+/// Penne Abacus, the odd-wind artifact (SuperSS-Dev `GAME/course.cpp:21`), and its mana.
+const PENNE_ABACUS: u32 = 0x1A00_01A6;
+const PENNE_ABACUS_MANA: u32 = 0x1A00_01A7;
+
+/// A one-hole practice room whose master holds an artifact: the room carries it, the hole's
+/// wind obeys it, and the master's end-of-game report spends one mana (#132; SuperSS-Dev
+/// `GAME/channel.cpp:1465`, `GAME/course.cpp:368-370`, `GAME/game.cpp:1597-1620`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool) {
+    let catalog = artifact_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
+        .expect("one-hole course");
+    let account = create_account(&pool, "ArtifactHost", 1, 0x1000_0000).await;
+    for (type_id, key, quantity) in [
+        (PENNE_ABACUS, "e2e.artifact", 1_i32),
+        (PENNE_ABACUS_MANA, "e2e.artifact.mana", 3),
+    ] {
+        sqlx::query(
+            "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, $4, 'consumable')",
+        )
+        .bind(account.account.id.get())
+        .bind(i64::from(type_id))
+        .bind(key)
+        .bind(quantity)
+        .execute(&pool)
+        .await
+        .expect("artifact inventory");
+    }
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(2),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail match service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"ArtifactHost".to_vec(),
+            user_id: u32::try_from(account.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    let (character_id, clubset_id): (i64, i64) = sqlx::query_as(
+        "SELECT character_id, COALESCE(club_item_id, 0) FROM equipment_sets WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("equipped practice items");
+
+    // Room create carries the artifact in its trailing four bytes.
+    let mut writer = pangya_protocol::PacketWriter::default();
+    writer.u8(0);
+    writer.u32_le(30_000);
+    writer.u32_le(600_000);
+    writer.u8(1);
+    writer.u8(0x13);
+    writer.u8(1);
+    writer.u8(1);
+    writer.bytes(&[0; 5]);
+    writer.pstring(b"Odd Wind", 64).expect("name");
+    writer.pstring(b"", 64).expect("password");
+    writer.u32_le(PENNE_ABACUS);
+    send_packet(&mut stream, key, 3, 0x0008, &writer.into_inner()).await;
+    let (opcode, created) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0049, "room created");
+    assert!(
+        created
+            .windows(4)
+            .any(|window| window == PENNE_ABACUS.to_le_bytes()),
+        "the room record carries the artifact"
+    );
+    let _census = receive_packet(&mut stream, key).await;
+
+    let mut practice_start = pangya_protocol::PacketWriter::default();
+    practice_start.u8(7);
+    practice_start.u32_le(u32::try_from(character_id).expect("character id"));
+    practice_start.u32_le(0);
+    practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
+    practice_start.u32_le(0);
+    send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
+    let start: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+        .await
+        .into_iter()
+        .map(|(opcode, _)| opcode)
+        .collect();
+    assert!(start.contains(&0x0052), "match plan in {start:04x?}");
+
+    send_packet(&mut stream, key, 5, 0x0011, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
+    let (opcode, wind) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x005b, "wind");
+    // Penne Abacus allows odd metres only; the byte is metres minus one.
+    assert!(
+        wind.first()
+            .is_some_and(|&strength| strength % 2 == 0 && strength <= 8),
+        "odd-metre wind, got {wind:?}"
+    );
+    let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0053, "hole intro");
+    let connection_id = u32::from_le_bytes(
+        hole_intro[..4]
+            .try_into()
+            .expect("hole intro connection ID"),
+    );
+    for _ in 0..3 {
+        assert_eq!(receive_packet(&mut stream, key).await.0, 0x0115);
+    }
+    let mut shot = vec![0, 0];
+    shot.extend_from_slice(&[1; 77]);
+    send_packet(&mut stream, key, 6, 0x0012, &shot).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0055);
+    let mut sync = pangya_protocol::PacketWriter::default();
+    sync.u32_le(connection_id);
+    sync.f32_le(1.0);
+    sync.f32_le(0.0);
+    sync.f32_le(1.0);
+    sync.bytes(&[2, 0, 0]);
+    sync.u32_le(1);
+    sync.u32_le(1);
+    sync.u32_le(0);
+    sync.u32_le(0);
+    sync.u16_le(10);
+    sync.u8(0);
+    send_packet(&mut stream, key, 7, 0x001b, &sync.into_inner()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x006e);
+    send_packet(&mut stream, key, 8, 0x001c, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
+    send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0065);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0066, "settled");
+    let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
+
+    let mana = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+        )
+        .bind(account.account.id.get())
+        .bind(i64::from(PENNE_ABACUS_MANA))
+        .fetch_one(&pool)
+        .await
+        .expect("mana")
+    };
+    assert_eq!(
+        mana(pool.clone()).await,
+        3,
+        "nothing is spent before the game ends"
+    );
+
+    // The end-of-game report spends one mana and tells the client, before the statistics.
+    send_packet(&mut stream, key, 10, 0x0006, &[0; 239]).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216, "mana update");
+    assert!(
+        update
+            .windows(4)
+            .any(|window| window == PENNE_ABACUS_MANA.to_le_bytes()),
+        "the update names the mana"
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0045,
+        "statistics"
+    );
+    assert_eq!(mana(pool.clone()).await, 2, "one mana spent");
+
+    // A repeated report spends nothing more.
+    send_packet(&mut stream, key, 11, 0x0006, &[0; 239]).await;
+    let _ = drain_available(&mut stream, key, Duration::from_millis(600)).await;
+    assert_eq!(mana(pool.clone()).await, 2, "spent once");
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Without the mana to pay for it, the artifact is not put on the room.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_room_artifact_needs_mana(pool: PgPool) {
+    let account = create_account(&pool, "NoMana", 1, 0x1000_0000).await;
+    sqlx::query(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.artifact', 1, 'consumable')",
+    )
+    .bind(account.account.id.get())
+    .bind(i64::from(PENNE_ABACUS))
+    .execute(&pool)
+    .await
+    .expect("artifact");
+    let service = retail_economy_service_with_catalog(
+        pool.clone(),
+        Arc::new(M2Metrics::default()),
+        artifact_catalog(),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"NoMana".to_vec(),
+            user_id: u32::try_from(account.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+    let mut writer = pangya_protocol::PacketWriter::default();
+    writer.u8(0);
+    writer.u32_le(30_000);
+    writer.u32_le(600_000);
+    writer.u8(4);
+    writer.u8(0);
+    writer.u8(3);
+    writer.u8(1);
+    writer.bytes(&[0; 5]);
+    writer.pstring(b"No Mana", 64).expect("name");
+    writer.pstring(b"", 64).expect("password");
+    writer.u32_le(PENNE_ABACUS);
+    send_packet(&mut stream, key, 3, 0x0008, &writer.into_inner()).await;
+    let (opcode, created) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0049, "room still created");
+    assert!(
+        !created
+            .windows(4)
+            .any(|window| window == PENNE_ABACUS.to_le_bytes()),
+        "no artifact without mana"
+    );
+    let _ = drain_available(&mut stream, key, Duration::from_millis(500)).await;
+
+    // The `0x000A` artifact setting (tag 13) is refused the same way...
+    let mut edit = vec![0xff, 0xff, 1, 13];
+    edit.extend_from_slice(&PENNE_ABACUS.to_le_bytes());
+    send_packet(&mut stream, key, 4, 0x000a, &edit).await;
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(500))
+            .await
+            .is_empty(),
+        "refused without mana"
+    );
+    // ...and accepted once the master holds mana for it.
+    sqlx::query(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.artifact.mana', 1, 'consumable')",
+    )
+    .bind(account.account.id.get())
+    .bind(i64::from(PENNE_ABACUS_MANA))
+    .execute(&pool)
+    .await
+    .expect("mana");
+    send_packet(&mut stream, key, 5, 0x000a, &edit).await;
+    // `0x004A` has no artifact field (PacketDoc `server/004a.ksy`, SuperSS `pacote04A`); the
+    // room list does. The accepted edit is announced like any other.
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(800)).await;
+    assert!(
+        frames.iter().any(|(opcode, _)| *opcode == 0x004a),
+        "accepted edit is announced: {:04x?}",
+        frames.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>()
+    );
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// A real client cannot start a versus room holding fewer players than its capacity, and the
 /// smallest capacity its Make Room dialog offers is two. So the only match a real client can ever
 /// begin is a two-player one, and this drives exactly that over TCP: two authenticated retail
@@ -9218,13 +9624,35 @@ async fn retail_two_player_match_with(
     let _ = drain_available(&mut guest, guest_key, Duration::from_millis(600)).await;
     let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
     send_packet(&mut host, host_key, 4, 0x000e, &0_u32.to_le_bytes()).await;
-    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
-    let _ = drain_available(&mut guest, guest_key, Duration::from_millis(1200)).await;
+    // Each start sequence ends with the census modification addressed to that player
+    // (`0x0048` kind 3). Waiting for it, rather than for a fixed window, keeps a late start
+    // frame from landing in a caller's first assertion on a loaded runner (#140).
+    let started = |frames: &[(u16, Vec<u8>)]| {
+        frames
+            .iter()
+            .any(|(opcode, body)| *opcode == 0x0048 && body.first() == Some(&3))
+    };
+    for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
+        let frames = drain_frames_until_seen(stream, key, Duration::from_secs(15), started).await;
+        assert!(started(&frames), "start sequence: {frames:04x?}");
+    }
     if loaded {
         send_packet(&mut host, host_key, 5, 0x0011, &[]).await;
         send_packet(&mut guest, guest_key, 5, 0x0011, &[]).await;
-        let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
-        let _ = drain_available(&mut guest, guest_key, Duration::from_millis(1200)).await;
+        // The hole opens with weather, wind, `0x0053` and three `0x0115` rate tables, the
+        // last frame before play.
+        let opened = |frames: &[(u16, Vec<u8>)]| {
+            frames
+                .iter()
+                .filter(|(opcode, _)| *opcode == 0x0115)
+                .count()
+                == 3
+        };
+        for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
+            let frames =
+                drain_frames_until_seen(stream, key, Duration::from_secs(15), opened).await;
+            assert!(opened(&frames), "hole opening: {frames:04x?}");
+        }
     }
     RetailPair {
         shutdown,
@@ -10045,6 +10473,18 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("fund purchase");
+    // The host has a Pang % card (effect 2) and an EXP % card (effect 3) running: each doubles
+    // its part of the reward at settlement (issues #5/#90).
+    sqlx::query(
+        "INSERT INTO special_card_effects \
+         (account_id, effect, card_type_id, amount, started_at, expires_at) \
+         VALUES ($1, 2, 2088763395, 100, now(), now() + interval '1 hour'), \
+                ($1, 3, 2088763398, 100, now(), now() + interval '1 hour')",
+    )
+    .bind(owner.account.id.get())
+    .execute(&pool)
+    .await
+    .expect("running special cards");
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -10720,6 +11160,59 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         "one immutable EXP ledger row per player"
     );
 
+    // Only the host's cards pay: the bonus equals its match reward, once, and it is the host's
+    // bonus Pang in both clients' standings and part of the experience shown.
+    let (pang_reward, experience_reward): (i64, i64) = sqlx::query_as(
+        "SELECT pang_reward, experience_reward FROM match_players WHERE account_id = $1",
+    )
+    .bind(owner.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("host reward");
+    let bonuses: Vec<(i64, i64, i64)> =
+        sqlx::query_as("SELECT account_id, pang_bonus, experience_bonus FROM match_card_bonuses")
+            .fetch_all(&pool)
+            .await
+            .expect("card bonuses");
+    assert_eq!(
+        bonuses,
+        vec![(owner.account.id.get(), pang_reward, experience_reward)]
+    );
+    for (who, history) in [
+        ("host", &host_final_history),
+        ("visitor", &visitor_final_history),
+    ] {
+        let finish = &history
+            .iter()
+            .find(|(opcode, _)| *opcode == 0x0066)
+            .expect("standings")
+            .1;
+        let mut shown: Vec<(u16, u64, u64)> = finish[1..]
+            .as_chunks::<33>()
+            .0
+            .iter()
+            .map(|line| {
+                (
+                    u16::from_le_bytes([line[7], line[8]]),
+                    u64::from_le_bytes(line[9..17].try_into().expect("pang")),
+                    u64::from_le_bytes(line[17..25].try_into().expect("bonus")),
+                )
+            })
+            .collect();
+        shown.sort_by_key(|line| line.2);
+        let host_line = shown[1];
+        assert_eq!(shown[0].2, 0, "{who}: the guest has no bonus");
+        assert_eq!(
+            host_line,
+            (
+                u16::try_from(experience_reward * 2).expect("experience"),
+                u64::try_from(pang_reward).expect("pang"),
+                u64::try_from(pang_reward).expect("bonus")
+            ),
+            "{who}: the host's line carries its card bonus"
+        );
+    }
+
     // Recent-player history is produced by the completed authenticated match, not by a fixture
     // insert. Both durable rows and the reference 260-byte response are pinned.
     let recent_rows: i64 = sqlx::query_scalar(
@@ -10755,6 +11248,11 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     send_packet(&mut host, host_key, salt.wrapping_add(1), 0x0031, &[]).await;
     send_packet(&mut visitor, visitor_key, salt.wrapping_add(1), 0x0031, &[]).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
+    let bonus_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM match_card_bonuses")
+        .fetch_one(&pool)
+        .await
+        .expect("bonus rows");
+    assert_eq!(bonus_rows, 1, "a replayed finish pays no second bonus");
 
     // SPEC 19.6 step 12: neither client's handover bearer may reach a log line.
     // The database commit key and both player payload keys prove that the settlement identity

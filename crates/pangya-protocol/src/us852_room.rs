@@ -42,6 +42,8 @@ fn check_encode_profile(profile: &CompatibilityProfile) -> Result<(), PacketEnco
 pub enum RetailRoomType {
     /// Standard versus play.
     Versus = 0x00,
+    /// Two-team match play, Red against Blue (SuperSS-Dev `RoomInfo::TIPO::MATCH`).
+    Match = 0x01,
     /// Chat-only lounge room.
     Chat = 0x02,
     /// Tournament play.
@@ -58,6 +60,7 @@ impl RetailRoomType {
     pub const fn from_wire(value: u8) -> Option<Self> {
         match value {
             0x00 => Some(Self::Versus),
+            0x01 => Some(Self::Match),
             0x02 => Some(Self::Chat),
             0x04 => Some(Self::Tournament),
             0x0a => Some(Self::Battle),
@@ -394,6 +397,54 @@ impl DecodePacket for RetailRoomInvite {
     }
 }
 
+/// Longest team chat message accepted or sent, in bytes.
+pub const TEAM_CHAT_BYTES: usize = 256;
+
+/// Team chat, client opcode `0x0054`: the message alone (SuperSS-Dev
+/// `Game Server/PACKET/packet_func_sv.cpp:1389-1397`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailTeamChat {
+    /// Message bytes as the client wrote them.
+    pub message: Vec<u8>,
+}
+
+impl DecodePacket for RetailTeamChat {
+    const OPCODE: u16 = 0x0054;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let message = reader.pstring(TEAM_CHAT_BYTES)?.to_vec();
+        Ok(Self { message })
+    }
+}
+
+/// Team chat delivered to the sender's team, server opcode `0x00b0`: nickname, then message
+/// (SuperSS-Dev `room::requestChatTeam`, `Game Server/GAME/room.cpp:1631-1640`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailTeamChatMessage {
+    /// Sender's nickname.
+    pub nickname: Vec<u8>,
+    /// Message bytes.
+    pub message: Vec<u8>,
+}
+
+impl EncodePacket for RetailTeamChatMessage {
+    const OPCODE: u16 = 0x00b0;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.pstring(&self.nickname, ROOM_NAME_BYTES)?;
+        writer.pstring(&self.message, TEAM_CHAT_BYTES)
+    }
+}
+
 /// Server team-change announce, opcode `0x007d`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetailTeamChangeAnnounce {
@@ -532,6 +583,12 @@ pub struct RetailRoomCreate {
     pub name: Vec<u8>,
     /// Password; empty means public.
     pub password: Vec<u8>,
+    /// Artifact the creator selected, or zero for none.
+    ///
+    /// PacketDoc `gameservice/client/0008.ksy` leaves the trailing four bytes as `unknown_c`;
+    /// SuperSS-Dev reads them as the room's artifact (`GAME/channel.cpp:1465`,
+    /// `ri.artefato = _packet->readUint32()`). A frame without them selects none.
+    pub artifact_id: u32,
 }
 
 impl DecodePacket for RetailRoomCreate {
@@ -552,6 +609,11 @@ impl DecodePacket for RetailRoomCreate {
         let _unknown_b = reader.array::<5>()?;
         let name = reader.pstring(ROOM_NAME_BYTES)?.to_vec();
         let password = reader.pstring(ROOM_NAME_BYTES)?.to_vec();
+        let artifact_id = if reader.remaining() >= 4 {
+            reader.u32_le()?
+        } else {
+            0
+        };
         Ok(Self {
             shot_timer_ms,
             game_timer_ms,
@@ -561,6 +623,7 @@ impl DecodePacket for RetailRoomCreate {
             course,
             name,
             password,
+            artifact_id,
         })
     }
 }
@@ -2918,6 +2981,29 @@ mod tests {
         assert_eq!(decoded.course, 1);
         assert_eq!(decoded.name, b"My Room");
         assert!(decoded.password.is_empty());
+        assert_eq!(decoded.artifact_id, 0);
+    }
+
+    /// SuperSS-Dev `GAME/channel.cpp:1465` reads the trailing `u32` as the artifact.
+    #[test]
+    fn room_create_decodes_the_trailing_artifact() {
+        let mut writer = PacketWriter::default();
+        writer.u8(0);
+        writer.u32_le(30_000);
+        writer.u32_le(600_000);
+        writer.u8(4);
+        writer.u8(RetailRoomType::Versus as u8);
+        writer.u8(3);
+        writer.u8(1);
+        writer.bytes(&[0; 5]);
+        writer.pstring(b"My Room", ROOM_NAME_BYTES).expect("name");
+        writer.pstring(b"", ROOM_NAME_BYTES).expect("password");
+        writer.u32_le(0x1A00_01A6);
+        let payload = writer.into_inner();
+        let decoded =
+            decode_packet_payload::<RetailRoomCreate>(&payload, &profile(), ServiceKind::Game)
+                .expect("decode");
+        assert_eq!(decoded.artifact_id, 0x1A00_01A6);
     }
 
     /// `pangbox--packetdoc` `gameservice/client/000a.ksy` defines this tagged sequence;
@@ -3108,6 +3194,38 @@ mod tests {
                 .expect("new invite");
         assert_eq!(invite.nickname, b"Bob");
         assert_eq!(invite.account_id, 42);
+    }
+
+    #[test]
+    fn team_chat_round_trips_through_0054_and_00b0() {
+        let chat = decode_packet_payload::<RetailTeamChat>(
+            &[2, 0, b'g', b'o'],
+            &profile(),
+            ServiceKind::Game,
+        )
+        .expect("team chat");
+        assert_eq!(chat.message, b"go");
+        assert!(
+            decode_packet_payload::<RetailTeamChat>(
+                &[3, 0, b'g', b'o'],
+                &profile(),
+                ServiceKind::Game
+            )
+            .is_err()
+        );
+        let delivered = encode_packet_payload(
+            &RetailTeamChatMessage {
+                nickname: b"Ann".to_vec(),
+                message: b"go".to_vec(),
+            },
+            &profile(),
+        )
+        .expect("team chat message");
+        assert_eq!(
+            delivered.as_slice(),
+            [3, 0, b'A', b'n', b'n', 2, 0, b'g', b'o']
+        );
+        assert_eq!(RetailRoomType::from_wire(1), Some(RetailRoomType::Match));
     }
 
     #[test]
@@ -3345,7 +3463,7 @@ mod tests {
             RetailRoomType::from_wire(0x13),
             Some(RetailRoomType::Practice)
         );
-        assert_eq!(RetailRoomType::from_wire(0x01), None);
+        assert_eq!(RetailRoomType::from_wire(0x03), None);
         assert_eq!(RetailRoomType::from_wire(0xff), None);
     }
 

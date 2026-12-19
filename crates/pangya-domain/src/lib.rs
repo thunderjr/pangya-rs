@@ -19,8 +19,13 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod match_reward;
 mod player_level;
 
+pub use match_reward::{
+    LAST_LEVEL, NEUTRAL_RATE_PERCENT, RETAIL_REWARD_FORMULA, RetailCourseReward, RetailReward,
+    RetailRewardInput, RetailRewardMode, RetailRewardRates, clear_bonus, retail_reward_v1,
+};
 pub use player_level::{MAX_PLAYER_LEVEL, PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
 
 /// Failure converting a database or external identifier into a domain ID.
@@ -1970,12 +1975,19 @@ impl WindConditions {
 }
 
 /// Immutable match plan carrying the selected course and hole progression.
+///
+/// Scoring is against each played hole's own par when the plan carries them
+/// ([`Self::with_hole_pars`]), as SuperSS-Dev scores every hole against `Course.iff`'s
+/// `par_hole` (`Game Server/GAME/hole.cpp:243-247`, `GAME/game.cpp:1708-1715`). Without them
+/// every hole is worth the plan's single configured par.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MatchPlan {
     course_id: CourseId,
     hole_count: u8,
     hole_mode: u8,
     par: u8,
+    /// Par of each played hole in play order; only the first `hole_count` entries are used.
+    hole_pars: Option<[u8; 18]>,
 }
 
 impl MatchPlan {
@@ -2012,10 +2024,57 @@ impl MatchPlan {
                 hole_count,
                 hole_mode,
                 par,
+                hole_pars: None,
             })
         } else {
             Err(MatchValueError::InvalidPar)
         }
+    }
+
+    /// Scores the plan against each played hole's own par, given in play order.
+    ///
+    /// # Errors
+    /// Returns [`MatchValueError::InvalidPar`] unless there is exactly one par per planned hole
+    /// and each is inside [`Self::par_in_range`].
+    pub fn with_hole_pars(mut self, pars: &[u8]) -> Result<Self, MatchValueError> {
+        if pars.len() != usize::from(self.hole_count)
+            || !pars.iter().all(|par| Self::par_in_range(*par))
+        {
+            return Err(MatchValueError::InvalidPar);
+        }
+        let mut played = [0; 18];
+        played[..pars.len()].copy_from_slice(pars);
+        self.hole_pars = Some(played);
+        Ok(self)
+    }
+
+    /// Par of each played hole in play order, when the plan carries them.
+    #[must_use]
+    pub fn hole_pars(&self) -> Option<&[u8]> {
+        self.hole_pars
+            .as_ref()
+            .map(|pars| &pars[..usize::from(self.hole_count)])
+    }
+
+    /// Summed par of the first `holes` played holes (at most the whole card).
+    #[must_use]
+    pub fn par_through(&self, holes: u8) -> u32 {
+        let holes = holes.min(self.hole_count);
+        self.hole_pars().map_or_else(
+            || u32::from(self.par) * u32::from(holes),
+            |pars| {
+                pars[..usize::from(holes)]
+                    .iter()
+                    .map(|par| u32::from(*par))
+                    .sum()
+            },
+        )
+    }
+
+    /// Summed par of the whole card.
+    #[must_use]
+    pub fn total_par(&self) -> u32 {
+        self.par_through(self.hole_count)
     }
 
     /// Configured course identifier.
@@ -2463,6 +2522,7 @@ pub struct SoloMatchResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl SoloMatchResult {
@@ -2486,7 +2546,29 @@ impl SoloMatchResult {
             experience_reward: reward.experience(),
             pang_balance: balances.pang(),
             experience_balance: balances.experience(),
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Match ID.
     #[must_use]
@@ -2537,7 +2619,8 @@ impl SoloMatchResult {
 
 /// Computes synthetic reward formula `solo-v1` using checked integer arithmetic.
 ///
-/// Formula: `score = strokes - par`, `Pang = 10 + 2 * max(par - strokes, 0)`, `EXP = 5`.
+/// Formula: `score = strokes - par`, `Pang = 10 + 2 * max(par - strokes, 0)`, `EXP = 5`, where
+/// `par` is the card's [`MatchPlan::total_par`].
 ///
 /// # Errors
 /// Returns [`MatchValueError::ArithmeticOverflow`] if an intermediate cannot be represented.
@@ -2546,9 +2629,8 @@ pub fn synthetic_solo_reward_v1(
     strokes: StrokeCount,
 ) -> Result<SoloReward, MatchValueError> {
     let strokes_i32 = i32::from(strokes.get());
-    let par_i32 = i32::from(config.par())
-        .checked_mul(i32::from(config.hole_count()))
-        .ok_or(MatchValueError::ArithmeticOverflow)?;
+    let par_i32 =
+        i32::try_from(config.total_par()).map_err(|_| MatchValueError::ArithmeticOverflow)?;
     let score = strokes_i32
         .checked_sub(par_i32)
         .and_then(|value| i16::try_from(value).ok())
@@ -3319,6 +3401,7 @@ pub struct StrokePlayerResult {
     experience_reward: u64,
     pang_balance: u64,
     experience_balance: u64,
+    card_bonus: MatchCardBonusGranted,
 }
 
 impl StrokePlayerResult {
@@ -3339,7 +3422,29 @@ impl StrokePlayerResult {
             experience_reward: reward.experience,
             pang_balance: balances.pang,
             experience_balance: balances.experience,
+            card_bonus: MatchCardBonusGranted::NONE,
         }
+    }
+    /// The same result with the card bonus paid on top of it; the balances become the ones
+    /// after that bonus.
+    #[must_use]
+    pub const fn with_card_bonus(self, bonus: MatchCardBonusGranted) -> Self {
+        Self {
+            pang_balance: bonus.pang_balance,
+            experience_balance: bonus.experience_balance,
+            card_bonus: bonus,
+            ..self
+        }
+    }
+    /// Pang the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_pang_bonus(self) -> u64 {
+        self.card_bonus.pang
+    }
+    /// Experience the player's cards added on top of the reward.
+    #[must_use]
+    pub const fn card_experience_bonus(self) -> u64 {
+        self.card_bonus.experience
     }
     /// Participant authority.
     #[must_use]
@@ -3386,6 +3491,71 @@ impl StrokePlayerResult {
     pub const fn experience_balance(self) -> u64 {
         self.experience_balance
     }
+}
+
+/// Pang and experience a player's cards add to one settled match, once per match and player.
+///
+/// SuperSS raises the player's rates by an NPC card on the equipped character and by a running
+/// special card (`GAME/game.cpp:2003-2024`) and pays the Pang part as the result's bonus Pang
+/// (`Game::requestCalculePang`, `:1251-1265`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MatchCardBonus {
+    /// Settled match.
+    pub match_id: MatchId,
+    /// The player paid.
+    pub account_id: AccountId,
+    /// Bonus Pang.
+    pub pang: u64,
+    /// Bonus experience.
+    pub experience: u64,
+}
+
+/// Pang % and EXP % a player's cards add on top of a match reward.
+///
+/// This is a multiplier step applied after any reward contract: it takes the contract's settled
+/// Pang and EXP and returns only the bonus, so a reward model can change without touching it.
+/// SuperSS starts each rate at 100 and multiplies the reward by `rate / 100`
+/// (`TYPE/game_type.hpp:552-559`, `GAME/game.cpp:1251-1265`); the part above 100 is the bonus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CardRates {
+    /// Pang percentage added.
+    pub pang_percent: u64,
+    /// EXP percentage added.
+    pub experience_percent: u64,
+}
+
+impl CardRates {
+    /// Bonus `(pang, experience)` on top of a settled reward.
+    #[must_use]
+    pub const fn bonus(self, pang: u64, experience: u64) -> (u64, u64) {
+        (
+            pang.saturating_mul(self.pang_percent) / 100,
+            experience.saturating_mul(self.experience_percent) / 100,
+        )
+    }
+}
+
+/// A paid card bonus and the balances after it, or the stored one on replay.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MatchCardBonusGranted {
+    /// Bonus Pang.
+    pub pang: u64,
+    /// Bonus experience.
+    pub experience: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
+    /// Experience total afterwards.
+    pub experience_balance: u64,
+}
+
+impl MatchCardBonusGranted {
+    /// No bonus.
+    pub const NONE: Self = Self {
+        pang: 0,
+        experience: 0,
+        pang_balance: 0,
+        experience_balance: 0,
+    };
 }
 
 /// Exact persisted exactly-two aggregate result in captured roster order.
@@ -5030,6 +5200,18 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
+    /// Pays one match card bonus, or returns the one already paid for that match and player
+    /// whatever the request now asks; `None` when nothing was or is paid. Repositories without
+    /// durable balances refuse it without mutating.
+    fn grant_match_card_bonus(
+        &self,
+        _request: MatchCardBonus,
+    ) -> RepositoryFuture<'_, Result<Option<MatchCardBonusGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
     /// Plays Papel once, or exactly replays the committed result. Repositories without durable
     /// inventory refuse it without mutating.
     fn play_papel(
@@ -5531,6 +5713,39 @@ pub enum MailKind {
     Letter,
     /// A shop gift (`0x001f`): the attachments were bought for the recipient.
     Gift,
+    /// Sent by the server itself, such as a level-up prize (issue #125): no sending account
+    /// and nothing paid.
+    System,
+}
+
+/// The Pang Pouch (`Item.iff` `0x1A000010`): claiming one adds its quantity to the Pang balance
+/// instead of the inventory (SuperSS-Dev `item_manager::addItem`,
+/// `Game Server/GAME/item_manager.cpp:1597-1617`).
+pub const PANG_POUCH: ItemTypeId = ItemTypeId::new(0x1a00_0010);
+
+/// A mail the server sends on its own behalf. Replaying the same `operation_id` returns the
+/// original mail, which is what makes a prize exactly-once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemMail {
+    /// Idempotency key.
+    pub operation_id: EconomyOperationId,
+    /// Sender display name shown to the recipient.
+    pub sender_name: String,
+    /// Recipient account.
+    pub recipient: AccountId,
+    /// Raw message bytes.
+    pub message: Vec<u8>,
+    /// Items the recipient will claim.
+    pub attachments: Vec<MailAttachment>,
+}
+
+/// What claiming a mail's attachments did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MailClaim {
+    /// Inventory rows the attachments created or stacked onto.
+    pub items: Vec<MailClaimedItem>,
+    /// The Pang balance after a Pang Pouch was credited, when one was.
+    pub pang_balance: Option<u64>,
 }
 
 /// A mail to commit: the sender is debited `pang_cost` and the recipient receives the mail in
@@ -6651,16 +6866,28 @@ pub trait PlayerRepository: Send + Sync {
         ))))
     }
 
-    /// Moves every unclaimed attachment of one mail into the account's inventory atomically.
+    /// Delivers a mail from the server itself, replaying a repeated operation.
+    fn send_system_mail(
+        &self,
+        _mail: SystemMail,
+    ) -> RepositoryFuture<'_, Result<MailSendCommit, RepositoryError>> {
+        Box::pin(std::future::ready(Err(RepositoryError::Storage(
+            StorageFault::Other,
+        ))))
+    }
+
+    /// Moves every unclaimed attachment of one mail into the account's inventory atomically; a
+    /// [`PANG_POUCH`] attachment is credited to the Pang balance instead.
     ///
     /// `definitions` are the catalog definitions of the attachments the caller read; the claim
-    /// is refused with [`RepositoryError::CorruptData`] unless they cover every unclaimed one.
+    /// is refused with [`RepositoryError::CorruptData`] unless they cover every unclaimed one
+    /// other than a Pang Pouch.
     fn claim_mail(
         &self,
         _account_id: AccountId,
         _mail_id: i64,
         _definitions: Vec<ItemDefinition>,
-    ) -> RepositoryFuture<'_, Result<Vec<MailClaimedItem>, RepositoryError>> {
+    ) -> RepositoryFuture<'_, Result<MailClaim, RepositoryError>> {
         Box::pin(std::future::ready(Err(RepositoryError::NotFound)))
     }
 
@@ -7550,6 +7777,21 @@ pub const fn crate_boundary() -> &'static str {
 }
 
 #[cfg(test)]
+mod card_rate_tests {
+    use super::CardRates;
+
+    #[test]
+    fn card_rates_pay_only_the_part_above_the_reward() {
+        let rates = CardRates {
+            pang_percent: 10,
+            experience_percent: 50,
+        };
+        assert_eq!(rates.bonus(205, 9), (20, 4));
+        assert_eq!(CardRates::default().bonus(205, 9), (0, 0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -7579,6 +7821,37 @@ mod tests {
         assert_eq!(
             MatchPlan::with_holes(course, 18, 4, 4),
             Err(MatchValueError::InvalidHoleMode)
+        );
+    }
+
+    #[test]
+    fn hole_pars_score_each_hole_against_its_own_par() {
+        let course = CourseId::new(7).expect("course");
+        let uniform = MatchPlan::with_holes(course, 3, 0, 4).expect("plan");
+        assert_eq!(uniform.hole_pars(), None);
+        assert_eq!(uniform.total_par(), 12);
+        let plan = uniform.with_hole_pars(&[3, 5, 4]).expect("pars");
+        assert_eq!(plan.hole_pars(), Some([3, 5, 4].as_slice()));
+        assert_eq!(plan.par_through(2), 8);
+        assert_eq!(plan.par_through(9), 12);
+        assert_eq!(plan.total_par(), 12);
+        // 11 strokes on a par-12 card: one under, and two bonus Pang for it.
+        let reward = synthetic_solo_reward_v1(
+            plan.with_hole_pars(&[3, 3, 3]).expect("pars"),
+            StrokeCount::new(11).expect("strokes"),
+        )
+        .expect("reward");
+        assert_eq!((reward.score(), reward.pang()), (2, 10));
+        let reward =
+            synthetic_solo_reward_v1(plan, StrokeCount::new(11).expect("strokes")).expect("reward");
+        assert_eq!((reward.score(), reward.pang()), (-1, 12));
+        assert_eq!(
+            uniform.with_hole_pars(&[3, 5]),
+            Err(MatchValueError::InvalidPar)
+        );
+        assert_eq!(
+            uniform.with_hole_pars(&[3, 0, 4]),
+            Err(MatchValueError::InvalidPar)
         );
     }
 

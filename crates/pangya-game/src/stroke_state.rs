@@ -335,6 +335,9 @@ pub enum StrokeMatchError {
     /// Every member must be ready.
     #[error("stroke match requires every member ready")]
     NotReady,
+    /// A team match needs one or two players on each side, the same on both.
+    #[error("team match teams are unbalanced")]
+    UnbalancedTeams,
     /// Account identities must be distinct and match the plan roster.
     #[error("stroke match roster does not match room authority")]
     RosterMismatch,
@@ -364,6 +367,10 @@ struct PlayerState {
     finished_card: bool,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the retained settlement is a plain value held once per match"
+)]
 #[derive(Clone, Debug, PartialEq)]
 enum ActivePhase {
     Starting,
