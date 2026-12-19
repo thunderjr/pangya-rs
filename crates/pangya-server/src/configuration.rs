@@ -131,6 +131,16 @@ section_default!(EconomySection {
     page_size: usize = 50,
     max_purchase_quantity: u32 = 99
 });
+section_default!(RetailRewardsSection {
+    // Settle retail matches under retail-v1 (SuperSS's Pang and experience). Applies only with
+    // `game.retail_bootstrap`; the synthetic client keeps the synthetic contracts.
+    enabled: bool = true,
+    max_pang_per_sync: u32 = 4_000,
+    max_pang_per_hole: u32 = 1_500,
+    experience_rate: u32 = 100,
+    pang_rate: u32 = 100,
+    rain_rate: u32 = 100
+});
 section_default!(GameSection {
     enabled: bool = false,
     retail_bootstrap: bool = false,
@@ -154,7 +164,8 @@ section_default!(GameSection {
     command_timeout: String = "3s".to_owned(),
     solo_practice: SoloPracticeSection = SoloPracticeSection::default(),
     stroke_two: StrokeTwoSection = StrokeTwoSection::default(),
-    economy: EconomySection = EconomySection::default()
+    economy: EconomySection = EconomySection::default(),
+    rewards: RetailRewardsSection = RetailRewardsSection::default()
 });
 section_default!(MessageSection {
     bind: String = "127.0.0.1:30303".to_owned(),
@@ -392,6 +403,8 @@ pub struct AppConfig {
     pub economy: Option<ValidatedEconomy>,
     /// Emits the reference-derived retail bootstrap instead of the synthetic one.
     pub retail_bootstrap: bool,
+    /// The `retail-v1` reward bounds and rates, when retail matches settle under it.
+    pub retail_rewards: Option<pangya_game::RetailRewardConfig>,
     /// Admin HTTP listener.
     pub http_bind: SocketAddr,
     /// Optional validated client patch/theme web service.
@@ -1741,6 +1754,17 @@ fn validate(
         stroke_two,
         economy,
         retail_bootstrap: raw.game.retail_bootstrap,
+        retail_rewards: (raw.game.retail_bootstrap && raw.game.rewards.enabled).then_some(
+            pangya_game::RetailRewardConfig {
+                max_pang_per_sync: raw.game.rewards.max_pang_per_sync,
+                max_pang_per_hole: raw.game.rewards.max_pang_per_hole,
+                rates: pangya_domain::RetailRewardRates {
+                    experience_percent: raw.game.rewards.experience_rate,
+                    pang_percent: raw.game.rewards.pang_rate,
+                },
+                rain_rate: raw.game.rewards.rain_rate,
+            },
+        ),
         http_bind: required(http_bind)?,
         client_web,
         admin_api,

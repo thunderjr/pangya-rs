@@ -144,6 +144,7 @@ async fn game_retail_letter_attaches_owned_mailable_items(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )

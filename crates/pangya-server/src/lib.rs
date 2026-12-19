@@ -641,6 +641,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                     economy,
                     login_bonus,
                     retail_bootstrap: config.retail_bootstrap,
+                    retail_rewards: config.retail_rewards,
                 },
                 pangya_protocol::MessageServerEntry {
                     name: b"PangYa-RS Message".to_vec(),
@@ -885,7 +886,8 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                         rate_window: settings.rate_window,
                     },
                 )
-                .with_live_board(live_board.clone()),
+                .with_live_board(live_board.clone())
+                .with_players(Arc::clone(&repository) as Arc<dyn pangya_admin::LoadoutRepository>),
             ))
         }
         None => None,

@@ -1136,6 +1136,14 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.active_special_cards_economy(account_id)))
     }
 
+    fn change_rental(
+        &self,
+        request: pangya_domain::RentalChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::RentalChanged>, EconomyError>>
+    {
+        Box::pin(self.observed(self.change_rental_economy(request)))
+    }
+
     fn open_card_pack(
         &self,
         request: pangya_domain::CardPackOpen,
