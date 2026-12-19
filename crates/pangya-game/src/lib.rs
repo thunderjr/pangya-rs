@@ -34,7 +34,7 @@ pub use lobby::{
 };
 pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
-    SoloMatchState, SoloStartPlan, deterministic_conditions, deterministic_conditions_for_gameplay,
+    SoloMatchState, SoloStartPlan, deterministic_conditions, retail_hole_wind,
 };
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
@@ -75,11 +75,12 @@ use pangya_domain::{
     PurchaseRequest, RecentPlayer, RepairItem, RepositoryError, RetailEquipmentChange,
     RetailEquipmentState, RoomError, RoomGrandPrix, RoomId, RoomName, RoomPassword, RoomProfile,
     RoomSettings, RoomSnapshot, RoomSummary, ServiceKind as DomainServiceKind, ShopOverlay,
-    SoloMatchResult, SourceAddressPrefix, StrokeCompletion as DomainStrokeCompletion,
-    StrokeMatchResult, StrokeParticipant, StrokeRosterOrder,
+    SoloMatchResult, SourceAddressPrefix, SpecialCardEffect, SpecialCardUse,
+    StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
+    StrokeRosterOrder,
 };
 use pangya_domain::{BoxOpen, MailAttachment};
-use pangya_domain::{GrandPrixFinish, SaleShopPurchase};
+use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
 use pangya_domain::{QuestCounter, QuestObjective, QuestRewardGrant, QuestSubmitOutcome};
@@ -103,31 +104,34 @@ use pangya_protocol::{
     PacketWriter, PlayerInfo, PurchaseCommitted, PurchaseRequestPacket,
     RETAIL_C2S_FIRST_SHOT_READY, RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES,
     RETAIL_CONSUMABLE_SLOTS, RETAIL_MASTERY_CARD_FAILED, RETAIL_MASTERY_EXPAND_NO_TABLE,
-    RETAIL_RECENT_PLAYERS, RepairCommitted, RepairRequest, RetailAimRotate, RetailAimRotateRequest,
-    RetailBigPapelPlay, RetailBigPapelPlayed, RetailBoxBalances, RetailBoxOpen, RetailBoxOpened,
-    RetailBoxSpent, RetailBoxSpentItems, RetailCaddie, RetailCard, RetailCardExchange,
-    RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
-    RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
-    RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
-    RetailCardSlotRequest, RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice,
-    RetailChannelJoined, RetailCharacter, RetailCharacterMasteryCardApply,
-    RetailCharacterMasteryCardApplyResult, RetailCharacterMasteryExpand,
-    RetailCharacterMasteryExpandResult, RetailCharacterStatAction, RetailCharacterStatDowngrade,
-    RetailCharacterStatRequest, RetailCharacterStatResult, RetailCharacterStatUpgrade,
-    RetailCharacterStatusUpdate, RetailClientException, RetailClubChangeAnnounce,
-    RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
-    RetailContinueAloneAnswer, RetailContinueAloneOffer, RetailCookieBalanceRequest,
-    RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested,
-    RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard,
-    RetailEquippedCards, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
-    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleProgression,
-    RetailHoleWeather, RetailHoleWind, RetailInventoryClass, RetailInventoryItem,
-    RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest, RetailLoadProgress,
-    RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt, RetailLockerCombinationResponse,
-    RetailLockerDeposit, RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
-    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
-    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RETAIL_RECENT_PLAYERS, RETAIL_SPECIAL_CARD_FAILED, RETAIL_SPECIAL_CARD_NOT_OWNED,
+    RETAIL_SPECIAL_CARD_NOT_SPECIAL, RETAIL_SPECIAL_CARD_UNKNOWN,
+    RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT, RETAIL_SPECIAL_CARD_ZERO, RepairCommitted, RepairRequest,
+    RetailAimRotate, RetailAimRotateRequest, RetailBigPapelPlay, RetailBigPapelPlayed,
+    RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,
+    RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
+    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
+    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
+    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
+    RetailCardSlotUpdate, RetailChannel, RetailChannelJoinNotice, RetailChannelJoined,
+    RetailCharacter, RetailCharacterMasteryCardApply, RetailCharacterMasteryCardApplyResult,
+    RetailCharacterMasteryExpand, RetailCharacterMasteryExpandResult, RetailCharacterStatAction,
+    RetailCharacterStatDowngrade, RetailCharacterStatRequest, RetailCharacterStatResult,
+    RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
+    RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCometReliefAnnounce,
+    RetailCometReliefRequest, RetailContinueAloneAnswer, RetailContinueAloneOffer,
+    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
+    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
+    RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
+    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
+    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
+    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
+    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
+    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -157,28 +161,29 @@ use pangya_protocol::{
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailStanding,
-    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
-    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
-    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
-    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
-    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
-    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
-    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
-    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
-    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
-    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
-    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
-    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
-    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
-    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
-    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
-    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
-    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
-    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
-    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
+    RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd, RetailTurnStart,
+    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
+    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
+    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
+    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
+    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
+    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
+    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
+    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
+    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
+    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
+    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
+    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
+    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
+    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
+    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
+    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
+    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
+    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
+    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -986,10 +991,13 @@ impl RetailItemUses {
 }
 
 /// The weather and wind frames a hole is introduced with, once its players are all loaded.
+///
+/// The wind is not stored: each hole draws its own from the match seed when it is introduced
+/// (see [`retail_hole_wind`]).
 #[derive(Clone, Copy, Debug)]
 struct RetailHoleAtmosphere {
     weather: RetailWeather,
-    wind: pangya_domain::WindConditions,
+    seed: pangya_domain::MatchSeed,
 }
 
 /// Connection-local order state for a retail stroke's opaque wire phases.
@@ -1051,7 +1059,6 @@ struct ConnectionStrokeContext {
     match_id: MatchId,
     roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
-    natural_wind: bool,
     /// One-based hole whose opening frame was last emitted.
     hole: u8,
     /// The participant this connection was last told owns the turn, so a handover can name
@@ -2959,6 +2966,7 @@ where
                                         | <RetailScratchyPlay as DecodePacket>::OPCODE
                                         | <RetailBoxOpen as DecodePacket>::OPCODE
                                         | <RetailCardExchange as DecodePacket>::OPCODE
+                                        | <RetailSpecialCardUse as DecodePacket>::OPCODE
                                 )
                             {
                                 let Some(established) = identity.as_ref() else {
@@ -3031,8 +3039,21 @@ where
                                     .refresh_social_projection(connection_id, account_id)
                                     .await
                                     .map_err(|_| GameRuntimeError::Snapshot)?;
+                                let fresh_card = member_card(&fresh);
+                                // A census record is not enough for members already seated:
+                                // they redraw a character, cards and the stat bonuses those
+                                // carry, from `0x004B` type 4.
+                                let changed = identity.as_ref().is_some_and(|established| {
+                                    established.card.character_uid != fresh_card.character_uid
+                                        || established.card.character_progress
+                                            != fresh_card.character_progress
+                                });
+                                if changed {
+                                    self.announce_equipped_character(connection_id, account_id)
+                                        .await?;
+                                }
                                 if let Some(established) = identity.as_mut() {
-                                    established.card = member_card(&fresh);
+                                    established.card = fresh_card;
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode
@@ -5901,7 +5922,8 @@ where
                         &UserStatisticsInfoResponse {
                             request_type,
                             user_id,
-                            experience: card.experience,
+                            experience: card.level().experience,
+                            level: card.level().level,
                             pang: card.pang,
                         },
                     )
@@ -6195,7 +6217,6 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
-                                natural_wind: self.retail_natural_wind(connection_id).await,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6217,7 +6238,12 @@ where
                     {
                         let connection = u32::try_from(connection_id.get()).unwrap_or(0);
                         if let Some(atmosphere) = match_context.atmosphere {
-                            self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                            self.send_retail_hole_atmosphere(
+                                framed,
+                                atmosphere,
+                                match_context.solo_hole,
+                            )
+                            .await?;
                         }
                         // `0x0053` already names whose turn the hole opens on, so no
                         // `0x0063` follows it. See the stroke path for why sending one here
@@ -6323,7 +6349,6 @@ where
                                 hole_mode: begin.config().hole_mode(),
                                 weather: begin.weather(),
                                 seed: begin.seed(),
-                                natural_wind: self.retail_natural_wind(connection_id).await,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
@@ -6335,7 +6360,6 @@ where
                         match_id: begin.match_id(),
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
-                        natural_wind: self.retail_natural_wind(connection_id).await,
                         hole: 1,
                         active: None,
                     });
@@ -6354,20 +6378,15 @@ where
                     // Keep this check before the active-player comparison so every subsequent
                     // hole receives the required 0x0053 and never an early 0x0063.
                     if context.active.is_some() && hole != context.hole {
-                        let (weather, wind) = deterministic_conditions_for_gameplay(
-                            context.seed,
-                            context.natural_wind,
-                            hole,
-                        )
-                        .map_err(|_| GameRuntimeError::InvalidConfig)?;
-                        let weather = match weather {
-                            pangya_domain::Weather::Clear => RetailWeather::Clear,
-                            pangya_domain::Weather::Cloudy => RetailWeather::Cloudy,
-                            pangya_domain::Weather::Rain => RetailWeather::Raining,
-                        };
+                        let (weather, _) = deterministic_conditions(context.seed)
+                            .map_err(|_| GameRuntimeError::InvalidConfig)?;
                         self.send_retail_hole_atmosphere(
                             framed,
-                            RetailHoleAtmosphere { weather, wind },
+                            RetailHoleAtmosphere {
+                                weather: retail_weather(weather),
+                                seed: context.seed,
+                            },
+                            hole,
                         )
                         .await?;
                         self.send(
@@ -6400,7 +6419,12 @@ where
                             // `HandlePlayerLoadOk` likewise sends no `0x63`.
                             None => {
                                 if let Some(atmosphere) = match_context.atmosphere.take() {
-                                    self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                                    self.send_retail_hole_atmosphere(
+                                        framed,
+                                        atmosphere,
+                                        context.hole,
+                                    )
+                                    .await?;
                                 }
                                 self.send(
                                     framed,
@@ -6649,8 +6673,23 @@ where
                             },
                         )
                     });
+                    let own_result = match_context.stroke.and_then(|context| {
+                        let index = context
+                            .roster
+                            .iter()
+                            .position(|candidate| *candidate == connection_id)?;
+                        result.players().get(index).copied()
+                    });
                     self.send_retail_stroke_committed(framed, *result, match_context.stroke)
                         .await?;
+                    if let Some(own) = own_result {
+                        self.send_retail_level_up(
+                            framed,
+                            own.experience_reward(),
+                            own.experience_balance(),
+                        )
+                        .await?;
+                    }
                     match_context.stroke = None;
                     let tally = std::mem::take(&mut match_context.tally);
                     let own = tally.account_id.and_then(|account_id| {
@@ -6929,7 +6968,6 @@ where
                     match_id: begin.match_id(),
                     roster,
                     seed: begin.seed(),
-                    natural_wind: false,
                     hole: 1,
                     active: None,
                 });
@@ -7356,17 +7394,6 @@ where
         }
     }
 
-    async fn retail_natural_wind(&self, connection_id: PlayerConnectionId) -> bool {
-        match self
-            .lobby
-            .route(connection_id, LobbyRoomCommand::GetState)
-            .await
-        {
-            Ok(LobbyRouteResult::Snapshot(snapshot)) => snapshot.summary().profile().natural_wind,
-            _ => false,
-        }
-    }
-
     /// Builds a deterministic full-course hole order for the retail card.
     ///
     /// Front/back use the contiguous ranges from the retail UI. RandomStart is a deterministic
@@ -7443,21 +7470,14 @@ where
             hole_mode,
             weather,
             seed,
-            natural_wind,
             shot_timer,
             game_timer,
             grand_prix,
         } = hole;
-        let (_, wind) = deterministic_conditions_for_gameplay(seed, natural_wind, 1)
-            .map_err(|_| GameRuntimeError::InvalidConfig)?;
         let millis = |duration: Duration| {
             u32::try_from(duration.as_millis()).map_err(|_| GameRuntimeError::InvalidConfig)
         };
-        let weather = match weather {
-            pangya_domain::Weather::Clear => RetailWeather::Clear,
-            pangya_domain::Weather::Cloudy => RetailWeather::Cloudy,
-            pangya_domain::Weather::Rain => RetailWeather::Raining,
-        };
+        let weather = retail_weather(weather);
         let course = u8::try_from(course_id.saturating_sub(1)).unwrap_or(0);
         if grand_prix.is_some() {
             // A Rookie instance's start is acknowledged before the framing pair
@@ -7500,7 +7520,7 @@ where
             self.send(
                 framed,
                 &RetailPlayerStatisticsReport {
-                    statistics: statistics::retail_statistics(&totals, card.experience, card.pang),
+                    statistics: statistics::retail_statistics(&totals, card.level(), card.pang),
                 },
             )
             .await?;
@@ -7544,7 +7564,7 @@ where
             )
             .await?;
         }
-        Ok(RetailHoleAtmosphere { weather, wind })
+        Ok(RetailHoleAtmosphere { weather, seed })
     }
 
     /// Sends the three voice and effect rate tables that follow `0x0053`.
@@ -7563,25 +7583,16 @@ where
 
     /// Sends the weather and wind the hole is played under, once its players are all loaded.
     ///
-    /// Upstream never sends a wind strength of zero, so a still hole is reported as the
-    /// weakest breeze rather than as no wind at all.
+    /// `hole` is the one-based hole of the card being introduced; each one draws its own wind.
     async fn send_retail_hole_atmosphere(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
         atmosphere: RetailHoleAtmosphere,
+        hole: u8,
     ) -> Result<(), GameRuntimeError> {
-        let RetailHoleAtmosphere { weather, wind } = atmosphere;
+        let RetailHoleAtmosphere { weather, seed } = atmosphere;
         self.send(framed, &RetailHoleWeather { weather }).await?;
-        self.send(
-            framed,
-            &RetailHoleWind {
-                strength: u8::try_from(wind.speed_tenths() / 10)
-                    .unwrap_or(u8::MAX)
-                    .max(1),
-                direction: wind.angle_degrees(),
-            },
-        )
-        .await
+        self.send(framed, &retail_hole_wind_frame(seed, hole)).await
     }
 
     /// Puts the durable settlement of a two-player hole on a retail client's results screen.
@@ -7657,7 +7668,7 @@ where
             &RetailPlayerStatisticsReport {
                 statistics: statistics::retail_statistics(
                     &recorded.totals,
-                    u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    snapshot.profile.level(),
                     snapshot.profile.pang,
                 ),
             },
@@ -7690,7 +7701,7 @@ where
             &RetailPlayerStatisticsReport {
                 statistics: statistics::retail_statistics(
                     &totals,
-                    u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    snapshot.profile.level(),
                     snapshot.profile.pang,
                 ),
             },
@@ -7756,6 +7767,42 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Announces a level-up (`0x010F`) when a settlement's experience carried the player past
+    /// one or more levels; nothing otherwise. The experience itself is already durable: the
+    /// level is derived from the settled total, so the notice only reports what storage holds.
+    /// SuperSS-Dev sends this from `player::addExp` at match end (`SESSION/player.cpp:128-190`,
+    /// called from `GAME/match.cpp:1774` and `GAME/practice.cpp:432`), without the in-game
+    /// `0x01D9` refresh it reserves for mail and tickets (`player.cpp:193-200`).
+    async fn send_retail_level_up(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        experience_reward: u64,
+        experience_balance: u64,
+    ) -> Result<(), GameRuntimeError> {
+        let before = PlayerLevel::from_total_experience(
+            experience_balance.saturating_sub(experience_reward),
+        );
+        let after = PlayerLevel::from_total_experience(experience_balance);
+        let gained = before.levels_gained(after);
+        if gained == 0 {
+            return Ok(());
+        }
+        tracing::info!(
+            from = before.level,
+            to = after.level,
+            rank = after.rank_name(),
+            "player levelled up"
+        );
+        self.send(
+            framed,
+            &RetailLevelUp {
+                gained,
+                level: after.level,
+            },
+        )
+        .await
     }
 
     async fn send_retail_stroke_committed(
@@ -8356,8 +8403,14 @@ where
             // with no hole waiting (a repeat) changes nothing.
             (GameState::InMatch, RETAIL_C2S_HOLE_LOAD_FINISHED) => {
                 if std::mem::take(&mut match_context.solo_intro_pending) {
+                    // Each hole of the card draws its own wind (`retail_hole_wind`).
                     if let Some(atmosphere) = match_context.atmosphere {
-                        self.send_retail_hole_atmosphere(framed, atmosphere).await?;
+                        self.send_retail_hole_atmosphere(
+                            framed,
+                            atmosphere,
+                            match_context.solo_hole,
+                        )
+                        .await?;
                     }
                     self.send(
                         framed,
@@ -8554,6 +8607,12 @@ where
                     &RetailPangBalance {
                         pang: committed.pang_balance(),
                     },
+                )
+                .await?;
+                self.send_retail_level_up(
+                    framed,
+                    committed.experience_reward(),
+                    committed.experience_balance(),
                 )
                 .await?;
                 let tally = std::mem::take(&mut match_context.tally);
@@ -9281,16 +9340,17 @@ where
         if !event.is_rookie_instance() {
             return Err(GRAND_PRIX_NOT_OPEN);
         }
-        // Player level is not modelled (every account reads as level zero), so a level floor
-        // above zero can never be met. No Rookie event sets one.
-        if event.level.0 > 0 {
-            return Err(GRAND_PRIX_LEVEL);
-        }
         let snapshot = self
             .repository
             .load_player_snapshot(account_id)
             .await
             .map_err(|_| GRAND_PRIX_ROOM_REFUSED)?;
+        // The level window, a zero maximum meaning none (`channel.cpp:4410-4411`).
+        let level = snapshot.profile.level().level;
+        let (minimum, maximum) = event.level;
+        if level < minimum || (maximum > 0 && level > maximum) {
+            return Err(GRAND_PRIX_LEVEL);
+        }
         let required = self.catalog.grand_prix_required_equipment(event.link);
         if !required.is_empty() {
             let worn = self
@@ -9989,7 +10049,7 @@ where
                             slot: 0,
                             character_iff_id: character.iff_id,
                             flags: RoomPlayerFlags::new(false, false),
-                            level: 1,
+                            level: snapshot.profile.level().level,
                             user_id: u32::try_from(target.get()).unwrap_or(0),
                             character,
                             sale_shop: None,
@@ -10262,8 +10322,7 @@ where
                 should_announce = result.was_applied();
                 RetailEquipmentAnnounce::Character {
                     connection_id: u32::try_from(identity.connection_id.get()).unwrap_or(0),
-                    character_type_id: character.item_type_id.get(),
-                    character_uid,
+                    character: Box::new(self.equipped_retail_character(identity.account_id).await?),
                 }
             }
             RetailRoomEquipmentUpdate::UnknownSeven {
@@ -11656,7 +11715,11 @@ where
                     .load_character_parts(account_id, character.id)
                     .await
                     .map_err(|_| GameRuntimeError::Snapshot)?;
-                let slots = character_stat_slots(&self.catalog, &part_iff_ids, &part_uids, stat);
+                let mut slots =
+                    character_stat_slots(&self.catalog, &part_iff_ids, &part_uids, stat);
+                if stat == CharacterStat::Power {
+                    slots += level_power_slots(snapshot.profile.level());
+                }
                 if u32::from(level) >= slots {
                     tracing::debug!(
                         stage = "no_slot",
@@ -11720,6 +11783,110 @@ where
     /// SuperSS requires (`GAME/channel.cpp:12930-12935`). On success the replies follow SuperSS's
     /// order (`:12999-13037`): `0x00C8` Pang, `0x0216` items, `0x0229` rarity, `0x022A` card.
     /// Any refusal is `0x022A` with SuperSS's fallback code.
+    /// Uses one special card (client `0x00BD`) and answers `0x0160`, as SuperSS
+    /// `channel::requestUseCardSpecial` does (`GAME/channel.cpp:13054-13320`). Experience and
+    /// Pang cards then report the new balance, `0x01D9` (`SESSION/player.cpp:192-198`) or
+    /// `0x00C8` (K4T `Functions/CardCoreSystem.cs:424-436`); a timed card's effect runs until
+    /// its end date and is listed in the next login's `0x0137`.
+    async fn use_retail_special_card(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        request: RetailSpecialCardUse,
+    ) -> Result<(), GameRuntimeError> {
+        let refuse = |status| RetailSpecialCardUseResult::Refused(status);
+        if request.card_type_id == 0 {
+            return self.send(framed, &refuse(RETAIL_SPECIAL_CARD_ZERO)).await;
+        }
+        let card_type = ItemTypeId::new(request.card_type_id);
+        let Some(info) = self.catalog.card(card_type) else {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_UNKNOWN))
+                .await;
+        };
+        if info.kind != pangya_data::CardKind::Special {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_NOT_SPECIAL))
+                .await;
+        }
+        let Some(effect) = cards::special_card_effect(&info, &mut OsRng) else {
+            return self
+                .send(framed, &refuse(RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT))
+                .await;
+        };
+        let used = match self
+            .repository
+            .use_special_card(SpecialCardUse {
+                account_id,
+                operation_id,
+                card_type_id: card_type,
+                effect,
+            })
+            .await
+        {
+            Ok(EconomyCommit::Committed(used) | EconomyCommit::Replayed(used)) => used,
+            Err(EconomyError::NotOwned | EconomyError::Depleted) => {
+                return self
+                    .send(framed, &refuse(RETAIL_SPECIAL_CARD_NOT_OWNED))
+                    .await;
+            }
+            Err(error) => {
+                tracing::debug!(?error, "special card use refused");
+                return self.send(framed, &refuse(RETAIL_SPECIAL_CARD_FAILED)).await;
+            }
+        };
+        self.send(
+            framed,
+            &RetailSpecialCardUseResult::Used {
+                inventory_id: u32::try_from(used.card.inventory_id.get()).unwrap_or(0),
+                card_type_id: request.card_type_id,
+                window: used.timed.map(|timed| (timed.started_at, timed.expires_at)),
+            },
+        )
+        .await?;
+        match effect {
+            SpecialCardEffect::Experience(amount) => {
+                // SuperSS announces a level-up first, then the level and the experience within
+                // it (`SESSION/player.cpp:182-198`).
+                let before = PlayerLevel::from_total_experience(
+                    used.experience.saturating_sub(amount.into()),
+                );
+                let after = PlayerLevel::from_total_experience(used.experience);
+                let gained = before.levels_gained(after);
+                if gained > 0 {
+                    self.send(
+                        framed,
+                        &RetailLevelUp {
+                            gained,
+                            level: after.level,
+                        },
+                    )
+                    .await?;
+                }
+                self.send(
+                    framed,
+                    &RetailExperienceUpdate {
+                        level: u32::from(after.level),
+                        experience: after.experience,
+                    },
+                )
+                .await
+            }
+            SpecialCardEffect::Pang(_) => {
+                self.send(
+                    framed,
+                    &RetailPangSpent {
+                        remaining: used.pang,
+                        spent: 0,
+                    },
+                )
+                .await
+            }
+            SpecialCardEffect::Timed { .. } => Ok(()),
+        }
+    }
+
     async fn exchange_retail_cards(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -13177,6 +13344,25 @@ where
                     }
                 }
             }
+            <RetailSpecialCardUse as DecodePacket>::OPCODE => {
+                match decode_packet_payload::<RetailSpecialCardUse>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.use_retail_special_card(framed, account_id, operation_id, request)
+                            .await
+                    }
+                    Err(_) => {
+                        self.send(
+                            framed,
+                            &RetailSpecialCardUseResult::Refused(RETAIL_SPECIAL_CARD_FAILED),
+                        )
+                        .await
+                    }
+                }
+            }
             <RetailCardPackOpen as DecodePacket>::OPCODE => {
                 let reply = match decode_packet_payload::<RetailCardPackOpen>(
                     payload,
@@ -13812,6 +13998,49 @@ where
             }
         }
         Ok(snapshot)
+    }
+
+    /// The account's equipped character as one whole `CharacterInfo` block, read back from
+    /// storage: parts, rings, stats, mastery and card slots.
+    async fn equipped_retail_character(
+        &self,
+        account_id: AccountId,
+    ) -> Result<RetailCharacter, GameRuntimeError> {
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        let state = self
+            .repository
+            .load_retail_equipment(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        retail_character_from_snapshot(&snapshot, &state)
+    }
+
+    /// Shows the room the caller's equipped character again after its stats or card slots
+    /// changed, as SuperSS does for an in-room character change: `0x004B` type 4 with the
+    /// whole block (`GAME/channel.cpp:5052-5061`, `PACKET/packet_func_sv.cpp:4838-4842`).
+    /// Outside a room there is nobody to tell.
+    async fn announce_equipped_character(
+        &self,
+        connection_id: PlayerConnectionId,
+        account_id: AccountId,
+    ) -> Result<(), GameRuntimeError> {
+        let character = self.equipped_retail_character(account_id).await?;
+        let announce = RetailEquipmentAnnounce::Character {
+            connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+            character: Box::new(character),
+        };
+        match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::EquipmentAnnounce(announce))
+            .await
+        {
+            Ok(_) | Err(RoomError::NotMember | RoomError::RoomNotFound) => Ok(()),
+            Err(_) => Err(GameRuntimeError::Protocol),
+        }
     }
 
     /// Reads an account's current balances straight from storage.
@@ -14634,7 +14863,8 @@ where
                     user_id: narrow(snapshot.account.id.get())?,
                 },
                 statistics: RetailPlayerStatistics {
-                    experience: u32::try_from(snapshot.profile.experience).unwrap_or(u32::MAX),
+                    experience: snapshot.profile.level().experience,
+                    level: snapshot.profile.level().level,
                     pang: snapshot.profile.pang,
                     ..RetailPlayerStatistics::default()
                 },
@@ -14866,9 +15096,30 @@ where
                     card_type_id: card,
                     slot,
                     kind: card_slot_kind(slot),
+                    effect: (0, 0),
+                    window: None,
                 })
             })
             .collect::<Result<Vec<_>, GameRuntimeError>>()?;
+        // Running special cards follow, with no character or slot, their effect and dates, as
+        // SuperSS keeps them in the same list (`GAME/channel.cpp:13253-13270`).
+        let mut equipped = equipped;
+        equipped.extend(
+            self.repository
+                .active_special_cards(snapshot.account.id)
+                .await
+                .map_err(|_| GameRuntimeError::Snapshot)?
+                .into_iter()
+                .map(|card| RetailEquippedCard {
+                    character_type_id: 0,
+                    character_id: 0,
+                    card_type_id: card.card_type_id.get(),
+                    slot: 0,
+                    kind: 2,
+                    effect: (u32::from(card.effect), u32::from(card.amount)),
+                    window: Some((card.started_at, card.expires_at)),
+                }),
+        );
         self.send(framed, &RetailEquippedCards { cards: equipped })
             .await?;
 
@@ -15219,6 +15470,27 @@ fn observe_stroke_result(
     }
 }
 
+const fn retail_weather(weather: pangya_domain::Weather) -> RetailWeather {
+    match weather {
+        pangya_domain::Weather::Clear => RetailWeather::Clear,
+        pangya_domain::Weather::Cloudy => RetailWeather::Cloudy,
+        pangya_domain::Weather::Rain => RetailWeather::Raining,
+    }
+}
+
+/// The `0x005B` a hole of a retail card is introduced with.
+///
+/// Strength and heading are already in the wire's units — zero-based strength (`0` is 1 m) and
+/// 255ths of a turn — exactly as SuperSS-Dev writes them (`GAME/versus_base.cpp:237-243`,
+/// `GAME/tourney_base.cpp:220-225`). No metre or degree conversion happens here.
+fn retail_hole_wind_frame(seed: pangya_domain::MatchSeed, hole: u8) -> RetailHoleWind {
+    let wind = retail_hole_wind(seed, hole);
+    RetailHoleWind {
+        strength: wind.strength(),
+        direction: u16::from(wind.heading()),
+    }
+}
+
 const fn protocol_weather(weather: pangya_domain::Weather) -> ProtocolWeather {
     match weather {
         pangya_domain::Weather::Clear => ProtocolWeather::Clear,
@@ -15322,7 +15594,6 @@ struct RetailHoleIntro {
     hole_mode: u8,
     weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
-    natural_wind: bool,
     shot_timer: Duration,
     game_timer: Duration,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
@@ -15444,7 +15715,8 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 user_id: u32::try_from(member.account_id().get()).unwrap_or(0),
             },
             statistics: RetailPlayerStatistics {
-                experience: card.experience,
+                experience: card.level().experience,
+                level: card.level().level,
                 pang: card.pang,
                 ..RetailPlayerStatistics::default()
             },
@@ -15484,7 +15756,7 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
 fn retail_room_information_user(member: &MemberSnapshot) -> RetailRoomInformationUser {
     RetailRoomInformationUser::new(
         u32::try_from(member.connection_id().get()).unwrap_or(0),
-        1,
+        member.card().level().level,
         0,
     )
 }
@@ -15496,7 +15768,7 @@ fn retail_room_player(slot: usize, member: &MemberSnapshot) -> RetailRoomPlayer 
         slot: u8::try_from(slot.saturating_add(1)).unwrap_or(u8::MAX),
         character_iff_id: member.character_iff_id().unwrap_or(0),
         flags: RoomPlayerFlags::new(member.is_owner(), member.is_ready()),
-        level: 1,
+        level: member.card().level().level,
         user_id: u32::try_from(member.account_id().get()).unwrap_or(0),
         // The client builds every player's model from this block when the hole loads, so
         // the catalog id has to be one its own Character.iff holds. Fitted parts are not
@@ -15629,11 +15901,10 @@ struct CharacterStatOperation {
 ///
 /// SuperSS-Dev sums four sources (`channel.cpp:7297-7333`): worn parts' `slot[stat]`, aux
 /// parts, the set-effect table, and character cards, then adds one power slot per five levels
-/// and one per unlocked `CharacterMastery.iff` row naming the stat. Only the first is durable
+/// and one per unlocked `CharacterMastery.iff` row naming the stat. Only the first is counted
 /// here: aux parts and character cards have no storage yet, SuperSS-Dev's own set-effect
-/// helper never adds anything (`pangya_st.h:450-470`), the level this server reports is the
-/// rookie level (where `(level - 1) / 5` is zero), and the U.S. 851 client ships no
-/// `CharacterMastery.iff`. A part counts only when it is an owned row, as SuperSS-Dev's
+/// helper never adds anything (`pangya_st.h:450-470`), the level's power slots are added by the
+/// caller ([`level_power_slots`]), and the U.S. 851 client ships no `CharacterMastery.iff`. A part counts only when it is an owned row, as SuperSS-Dev's
 /// `parts_id[i] != 0` test requires.
 fn character_stat_slots(
     catalog: &Catalog,
@@ -15746,10 +16017,16 @@ impl CardSlotAction {
 }
 
 /// Derives the durable key of one card slot frame on this transport.
-/// The player level mastery steps are gated on. Levels are not modelled yet: the lifetime record
-/// (`0x0045`) reports zero, so a step that needs any level stays locked until they are.
-fn retail_player_level(_snapshot: &PlayerSnapshot) -> u32 {
-    0
+/// The player level mastery steps are gated on, derived from the profile's experience.
+fn retail_player_level(snapshot: &PlayerSnapshot) -> u32 {
+    u32::from(snapshot.profile.level().level)
+}
+
+/// Power slots a player's level opens: one per five levels past Rookie A (SuperSS-Dev
+/// `channel::requestCharacterStatsUp`, `channel.cpp:7322-7324`, `(level - 1) / 5`, which reads
+/// zero for every Rookie level).
+fn level_power_slots(level: PlayerLevel) -> u32 {
+    u32::from(level.level.saturating_sub(1) / 5)
 }
 
 /// Derives the exactly-once key of one `0x0187` frame on one transport.
@@ -16435,6 +16712,48 @@ mod tests {
 
     use super::*;
 
+    fn hole_wind_bytes(seed: pangya_domain::MatchSeed, hole: u8) -> Vec<u8> {
+        encode_packet_payload(
+            &retail_hole_wind_frame(seed, hole),
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encode 0x005b")
+        .to_vec()
+    }
+
+    /// SuperSS-Dev `GAME/versus_base.cpp:237-243`: `u8 wind`, `u8 blue-wind flag`,
+    /// `u16 degree`, `u8 reset`, with wind zero-based and degree in `0..255`.
+    #[test]
+    fn hole_wind_frame_matches_the_reference_layout_for_a_known_seed() {
+        let seed = pangya_domain::MatchSeed::new([7; 32]);
+        let wind = retail_hole_wind(seed, 1);
+        // Pinned so a change to the draw is a visible decision: 3 m, heading 95/255.
+        assert_eq!((wind.strength(), wind.heading()), (2, 95));
+        assert_eq!(hole_wind_bytes(seed, 1), [2, 0, 95, 0, 1]);
+    }
+
+    #[test]
+    fn hole_wind_frame_changes_between_holes_of_one_card() {
+        let seed = pangya_domain::MatchSeed::new([7; 32]);
+        let frames: std::collections::BTreeSet<_> =
+            (1..=18).map(|hole| hole_wind_bytes(seed, hole)).collect();
+        assert!(frames.len() >= 15, "{frames:?}");
+    }
+
+    #[test]
+    fn hole_wind_frame_stays_in_the_retail_ranges() {
+        for byte in 0..32_u8 {
+            let seed = pangya_domain::MatchSeed::new([byte; 32]);
+            for hole in 1..=18 {
+                let bytes = hole_wind_bytes(seed, hole);
+                assert!(bytes[0] <= 8, "{bytes:?}");
+                assert_eq!(bytes[1], 0);
+                assert!(u16::from_le_bytes([bytes[2], bytes[3]]) < 255, "{bytes:?}");
+                assert_eq!(bytes[4], 1);
+            }
+        }
+    }
+
     /// Decodes the documented `0x0008` layout so timer validation covers the client wire shape,
     /// rather than a hand-built request.
     fn decoded_retail_room_create(
@@ -16719,6 +17038,21 @@ mod tests {
                 .len(),
             18
         );
+    }
+
+    #[test]
+    fn level_opens_one_power_slot_per_five_levels_past_rookie() {
+        let at = |level: u8| {
+            level_power_slots(PlayerLevel {
+                level,
+                experience: 0,
+            })
+        };
+        // SuperSS-Dev's `(level - 1) / 5`: none for any Rookie level, one from
+        // Beginner E (6), two from Junior E (11), thirteen at Infinite Legend A (70).
+        assert_eq!((at(0), at(1), at(5)), (0, 0, 0));
+        assert_eq!((at(6), at(10), at(11)), (1, 1, 2));
+        assert_eq!(at(70), 13);
     }
 
     #[test]

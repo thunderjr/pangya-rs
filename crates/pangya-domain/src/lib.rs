@@ -19,6 +19,10 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod player_level;
+
+pub use player_level::{MAX_PLAYER_LEVEL, PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
+
 /// Failure converting a database or external identifier into a domain ID.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum IdError {
@@ -548,8 +552,16 @@ pub struct Profile {
     pub pang: u64,
     /// Nonnegative point balance.
     pub points: u64,
-    /// Nonnegative experience.
+    /// Nonnegative lifetime experience total.
     pub experience: u64,
+}
+
+impl Profile {
+    /// The level this profile's experience reaches.
+    #[must_use]
+    pub fn level(&self) -> PlayerLevel {
+        PlayerLevel::from_total_experience(self.experience)
+    }
 }
 
 /// Authentication projection loaded by normalized username.
@@ -1144,6 +1156,65 @@ pub struct CardSlotChanged {
     pub card: CardStack,
     /// The tool row after one unit was used, when one was.
     pub tool: Option<CardStack>,
+}
+
+/// What using one special card does, decided by the server from `Card.iff`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecialCardEffect {
+    /// Adds experience now (effect 1).
+    Experience(u32),
+    /// Adds Pang now (effect 4, or the server's draw for effect 17).
+    Pang(u32),
+    /// Starts, renews or extends a timed effect.
+    Timed {
+        /// Effect type, one active card per type.
+        effect: u16,
+        /// Effect amount.
+        amount: u16,
+        /// Minutes it lasts.
+        minutes: u16,
+    },
+}
+
+/// Use one owned special card (client `0x00BD`), once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialCardUse {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The card used.
+    pub card_type_id: ItemTypeId,
+    /// Its effect.
+    pub effect: SpecialCardEffect,
+}
+
+/// A special card's timed effect that is running.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveSpecialCard {
+    /// Card catalog id.
+    pub card_type_id: ItemTypeId,
+    /// Effect type.
+    pub effect: u16,
+    /// Effect amount.
+    pub amount: u16,
+    /// When it was last started, Unix seconds.
+    pub started_at: i64,
+    /// When it runs out, Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Durable result of using one special card.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpecialCardUsed {
+    /// The card row after one unit was used.
+    pub card: CardStack,
+    /// The timed effect as it now runs, for a timed card.
+    pub timed: Option<ActiveSpecialCard>,
+    /// Pang balance afterwards.
+    pub pang: u64,
+    /// Experience total afterwards.
+    pub experience: u64,
 }
 
 /// Exchange three owned cards and a Pang fee for one new card, once per operation.
@@ -4225,7 +4296,8 @@ pub struct AdminAccountSummary {
     pub role: AccountRole,
     /// Progress through first-login setup.
     pub setup_state: SetupState,
-    /// Rank. There is no separate level column; the retail wire hardcodes level 1.
+    /// Persisted player level (`profiles.rank`), kept equal to the level [`PlayerLevel`]
+    /// derives from `experience`.
     pub rank: u32,
     /// Accumulated experience.
     pub experience: u64,
@@ -4936,6 +5008,26 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))
+    }
+
+    /// Uses one special card, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn use_special_card(
+        &self,
+        _request: SpecialCardUse,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<SpecialCardUsed>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// The account's special-card effects that have not run out. Repositories without durable
+    /// inventory have none.
+    fn active_special_cards(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<ActiveSpecialCard>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     /// Plays Papel once, or exactly replays the committed result. Repositories without durable
@@ -7145,12 +7237,20 @@ pub struct MemberCard {
     pub club_set_iff_id: u32,
     /// Equipped ball's catalog id.
     pub comet_iff_id: u32,
-    /// Accumulated experience.
+    /// Lifetime experience total.
     pub experience: u32,
     /// Pang balance.
     pub pang: u64,
     /// Equipped character's durable stat levels and mastery.
     pub character_progress: CharacterProgress,
+}
+
+impl MemberCard {
+    /// The level this member's experience reaches.
+    #[must_use]
+    pub fn level(&self) -> PlayerLevel {
+        PlayerLevel::from_total_experience(u64::from(self.experience))
+    }
 }
 
 /// Immutable public member projection.

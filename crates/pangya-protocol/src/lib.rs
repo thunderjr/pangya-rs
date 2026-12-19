@@ -152,7 +152,7 @@ pub use us852_bootstrap::{
     MAX_SERVER_CHANNELS, PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES,
     RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter, RetailClubSetState,
     RetailCourseStatistics, RetailEquipment, RetailGameAuth, RetailInventoryClass,
-    RetailInventoryItem, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
+    RetailInventoryItem, RetailLevelUp, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
     RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
     STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };
@@ -165,11 +165,14 @@ pub use us852_caddie::{
     RetailMagicBoxIngredient, RetailMagicBoxResult,
 };
 pub use us852_card::{
-    MAX_RETAIL_CARD_ENTRIES, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
-    RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
-    RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
-    RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
-    RetailCardSlotUpdate, RetailEquippedCard, RetailEquippedCards,
+    MAX_RETAIL_CARD_ENTRIES, RETAIL_SPECIAL_CARD_FAILED, RETAIL_SPECIAL_CARD_NOT_OWNED,
+    RETAIL_SPECIAL_CARD_NOT_SPECIAL, RETAIL_SPECIAL_CARD_UNKNOWN,
+    RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT, RETAIL_SPECIAL_CARD_ZERO, RetailCard, RetailCardExchange,
+    RetailCardExchangeRarity, RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange,
+    RetailCardItemsUpdate, RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened,
+    RetailCardPatcherEquip, RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult,
+    RetailCardSlotRequest, RetailCardSlotUpdate, RetailEquippedCard, RetailEquippedCards,
+    RetailExperienceUpdate, RetailSpecialCardUse, RetailSpecialCardUseResult,
 };
 pub use us852_character::{
     RETAIL_CHARACTER_STAT_OK, RETAIL_CHARACTER_STAT_REQUEST_BYTES, RETAIL_MASTERY_CARD_FAILED,
