@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO match_player_rewards (match_id, account_id, player_result_key, formula, reward_mode, star_num, course_pang_rate, clear_bonus, hole_count, players, place, holes_reached, level, client_pang, client_bonus_pang, cleared, shuffle, experience_rate, pang_rate, pang_clamped, pang, bonus_pang, experience, paid_pang, paid_experience) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int2",
+        "Float4",
+        "Int4",
+        "Int2",
+        "Int2",
+        "Int2",
+        "Int2",
+        "Int2",
+        "Int8",
+        "Int8",
+        "Bool",
+        "Bool",
+        "Int4",
+        "Int4",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d953caa66a137345723197bbc25574c3faa5319066b479cd22f9390b61fcc165"
+}

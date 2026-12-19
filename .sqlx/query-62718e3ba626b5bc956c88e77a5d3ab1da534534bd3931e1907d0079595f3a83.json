@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO progression_ledger (account_id, match_id, idempotency_key, progression, delta, reason, balance_after) VALUES ($1, $2, $3, 'experience', $4, $5, $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "62718e3ba626b5bc956c88e77a5d3ab1da534534bd3931e1907d0079595f3a83"
+}

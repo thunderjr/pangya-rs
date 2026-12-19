@@ -621,7 +621,7 @@ fn pak_achievement_and_course_tables_read_their_own_layout() {
     assert_eq!(catalog.course_hole_pars(5), None, "absent row");
     let reward = catalog.course_reward(2);
     assert_eq!(reward.star_num, 3, "low nibble only");
-    assert!((reward.pang_rate - 1.1).abs() < f32::EPSILON);
+    assert!((reward.pang_rate() - 1.1).abs() < f32::EPSILON);
     assert_eq!(reward.clear_bonus, 55, "Sepia Wind");
     assert_eq!(
         catalog.course_reward(5),
