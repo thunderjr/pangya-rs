@@ -123,18 +123,19 @@ use pangya_protocol::{
     RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
     RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCometReliefAnnounce,
     RetailCometReliefRequest, RetailContinueAloneAnswer, RetailContinueAloneOffer,
-    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
-    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
-    RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
-    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
-    RetailHole, RetailHoleInfo, RetailHoleProgression, RetailHoleWeather, RetailHoleWind,
-    RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce,
-    RetailItemUseRequest, RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate,
-    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerDeposit,
-    RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
-    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
-    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailCookieBalanceRequest, RetailCourseTreasurePoints, RetailDailyQuestRequest,
+    RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot,
+    RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard, RetailEquippedCards,
+    RetailExperienceUpdate, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleInfo,
+    RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
+    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
+    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
+    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -6615,6 +6616,17 @@ where
                         hole: 1,
                         active: None,
                     });
+                    // A game started on the course costs it one treasure point, once per match
+                    // (SuperSS `Versus::Versus`, `GAME/versus.cpp:43-57`).
+                    if plan.roster_seats().first() == Some(&connection_id) {
+                        let course = begin.config().course_id().get().saturating_sub(1);
+                        if let Ok(course) = u8::try_from(course)
+                            && let Err(error) =
+                                self.repository.spend_course_treasure_point(course).await
+                        {
+                            tracing::debug!(?error, "course treasure point not spent");
+                        }
+                    }
                     // Every player's cards join the room's one versus meter
                     // (`GAME/versus_base.cpp:4695-4703`), read once the intro is out so the
                     // client's loading screen is not held up.
@@ -15830,6 +15842,15 @@ where
         )
         .await?;
 
+        // Every course's Treasure Hunter point, for the course select bar (SuperSS
+        // `GAME/login_task.cpp:146`). A storage failure shows the bars empty.
+        let courses = self
+            .repository
+            .course_treasure_points()
+            .await
+            .unwrap_or_default();
+        self.send(framed, &RetailCourseTreasurePoints { courses })
+            .await?;
         // The reference sends the counter and achievement lists between the channel list and
         // the balances (`Game Server/GAME/login_task.cpp:143-180`).
         self.send_retail_achievements(framed, snapshot.account.id)

@@ -6,6 +6,16 @@ use super::*;
 use crate::economy::economy_db_error;
 use crate::mail::grant_claimed_item;
 
+/// SuperSS adds 50 points to every course below 1,000 every 30 minutes
+/// (`TreasureHunterSystem::checkUpdateTimePointCourse`, `treasure_hunter_system.cpp:482-508`).
+/// The growth is counted when a course is read rather than by a timer.
+const REGROWTH_MINUTES: u32 = 30;
+/// Whole regrowth periods since the row's anchor.
+const PERIODS: &str = "floor(extract(epoch FROM now() - updated_at) / 1800)::int";
+/// A course's points with the regrowth it is owed, capped at 1,000.
+const EFFECTIVE_POINTS: &str =
+    "LEAST(1000, points + 50 * floor(extract(epoch FROM now() - updated_at) / 1800)::int)";
+
 fn granted(row: &sqlx::postgres::PgRow) -> Result<TreasureGranted, EconomyError> {
     let get = |name: &str| row.try_get::<i64, _>(name).map_err(economy_db_error);
     Ok(TreasureGranted {
@@ -58,15 +68,54 @@ impl PgRepository {
         &self,
         course: u8,
     ) -> Result<u32, EconomyError> {
-        let points: Option<i32> =
-            sqlx::query_scalar("SELECT points FROM course_treasure_points WHERE course = $1")
-                .bind(i16::from(course))
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(economy_db_error)?;
+        let points: Option<i32> = sqlx::query_scalar(&format!(
+            "SELECT {EFFECTIVE_POINTS} FROM course_treasure_points WHERE course = $1"
+        ))
+        .bind(i16::from(course))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(economy_db_error)?;
         points.map_or(Ok(1_000), |points| {
             u32::try_from(points).map_err(|_| EconomyError::CorruptData)
         })
+    }
+
+    pub(crate) async fn course_treasure_points_inner(
+        &self,
+    ) -> Result<Vec<(u8, u32)>, EconomyError> {
+        let rows: Vec<(i16, i32)> = sqlx::query_as(&format!(
+            "SELECT course, {EFFECTIVE_POINTS} FROM course_treasure_points ORDER BY course"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(economy_db_error)?;
+        rows.into_iter()
+            .map(|(course, points)| {
+                Ok((
+                    u8::try_from(course).map_err(|_| EconomyError::CorruptData)?,
+                    u32::try_from(points).map_err(|_| EconomyError::CorruptData)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Takes one point from a course, after adding the regrowth it is owed; the regrowth anchor
+    /// moves by the whole periods counted, so a partial period is kept.
+    pub(crate) async fn spend_course_treasure_point_inner(
+        &self,
+        course: u8,
+    ) -> Result<(), EconomyError> {
+        sqlx::query(&format!(
+            "UPDATE course_treasure_points SET \
+               points = GREATEST(0, {EFFECTIVE_POINTS} - 1), \
+               updated_at = updated_at + {PERIODS} * interval '{REGROWTH_MINUTES} minutes' \
+             WHERE course = $1"
+        ))
+        .bind(i16::from(course))
+        .execute(&self.pool)
+        .await
+        .map_err(economy_db_error)?;
+        Ok(())
     }
 
     /// Files one player's treasure items once. The grants are keyed by `(match, account)` and

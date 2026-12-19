@@ -73,7 +73,7 @@ const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short
 /// product deadlines, so a missing expected packet fails deterministically instead of hanging.
 /// Frames the retail bootstrap emits before the client is in the lobby.
-const RETAIL_BOOTSTRAP_FRAMES: usize = 16;
+const RETAIL_BOOTSTRAP_FRAMES: usize = 17;
 
 const E2E_RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -6546,18 +6546,30 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(
         opcodes,
         vec![
-            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x021d, 0x021e,
-            0x0138, 0x0136, 0x0137, 0x0095, 0x0096
+            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x0131, 0x021d,
+            0x021e, 0x0138, 0x0136, 0x0137, 0x0095, 0x0096
         ]
+    );
+    // Every U.S. course's Treasure Hunter point, all full (issues #5/#90; PacketDoc
+    // `server/0131.ksy`).
+    let courses = &seen[9].1;
+    assert_eq!(courses[..2], [1, 21]);
+    assert_eq!(courses.len(), 2 + 21 * 5);
+    assert!(
+        courses[2..]
+            .chunks(5)
+            .enumerate()
+            .all(|(index, entry)| usize::from(entry[0]) == index
+                && entry[1..] == 1_000_u32.to_le_bytes())
     );
     // This catalog ships no Achievement.iff and the player has no quests yet: each list is one
     // packet with nothing pending (PacketDoc `server/021d.ksy`, `021e.ksy`).
-    assert_eq!(seen[9].1, vec![0; 12]);
     assert_eq!(seen[10].1, vec![0; 12]);
+    assert_eq!(seen[11].1, vec![0; 12]);
     // Card Holic (issue #5): no cards owned, so an empty inventory and an empty equipped list.
-    assert_eq!(seen[11].1, vec![0, 0, 0, 0, 0, 0]);
-    assert!(seen[12].1.is_empty());
-    assert_eq!(seen[13].1, vec![0, 0]);
+    assert_eq!(seen[12].1, vec![0, 0, 0, 0, 0, 0]);
+    assert!(seen[13].1.is_empty());
+    assert_eq!(seen[14].1, vec![0, 0]);
 
     // The three control frames are progress ticks 0..2.
     for (index, expected) in [0_u8, 1, 2].into_iter().enumerate() {
@@ -11200,6 +11212,13 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         (boxes, 2),
         "every box filed once, to one of the two"
     );
+    // The match cost its course exactly one treasure point (SuperSS `GAME/versus.cpp:43-57`).
+    let spent: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM course_treasure_points WHERE points = 999")
+            .fetch_one(&pool)
+            .await
+            .expect("course points");
+    assert_eq!(spent, 1, "one course lost one point");
 
     // Both accounts are participants of the same match, and both were paid exactly once.
     let (matches, players): (i64, i64) = sqlx::query_as(

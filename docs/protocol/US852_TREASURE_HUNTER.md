@@ -59,8 +59,18 @@ Neither reference ships item rows, so the table is operator data:
   Curve Mastery, Lucky Pangya, Nerve Stabilizer, Strength Boost, Silent Wind, Power Milk and Time
   Booster. Change or deactivate them with SQL until the admin panel can edit them.
 - `course_treasure_points (course, points)`: 0–1,000 per course, seeded at 1,000 for the 21
-  U.S. courses. The course-point cycle (`0x0131`, −1 per game, +50 every 30 minutes) is not
-  wired yet.
+  U.S. courses.
+
+## Course points
+
+Every course carries a treasure point (`TreasureHunterSystem`, `treasure_hunter_system.cpp:
+66-69, 482-517`). A versus match or a tournament started on a course takes one point from it
+(`GAME/versus.cpp:43-57`, `GAME/tourney.cpp:61-65`; Practice takes none), never below zero.
+Every 30 minutes a course below 1,000 regrows 50, capped at 1,000; the server counts the
+regrowth when a course is read instead of running a timer. The login sends every course's point
+as `0x0131` for the course select bar, which shows nothing below about 720 (PacketDoc
+`server/0131.ksy`). SuperSS also re-sends `0x0131` to everyone on its 30-minute tick; this server
+sends it at login only.
 
 ## Not yet applied
 

@@ -53,7 +53,16 @@ where
             )
             .await
         {
-            Ok(LobbyRouteResult::Tourney(TourneyReply::Started)) => {}
+            Ok(LobbyRouteResult::Tourney(TourneyReply::Started)) => {
+                // The tournament costs its course one treasure point (SuperSS
+                // `Tourney::Tourney`, `GAME/tourney.cpp:61-65`).
+                let ordinal = course.course_id().get().saturating_sub(1);
+                if let Ok(ordinal) = u8::try_from(ordinal)
+                    && let Err(error) = self.repository.spend_course_treasure_point(ordinal).await
+                {
+                    tracing::debug!(?error, "course treasure point not spent");
+                }
+            }
             other => tracing::debug!(?other, "retail tournament start refused"),
         }
         Ok(GameState::InRoom)

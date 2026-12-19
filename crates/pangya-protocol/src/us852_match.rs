@@ -473,6 +473,42 @@ impl EncodePacket for RetailTreasurePoints {
     }
 }
 
+/// Every course's Treasure Hunter point, server opcode `0x0131`.
+///
+/// PacketDoc `gameservice/server/0131.ksy`: a `u8` (SuperSS always writes 1), a `u8` count, then
+/// `{u8 course, u32 points}` each; the course select bar shows nothing below about 720 and is
+/// full at 1,000. Sent at login (SuperSS `GAME/login_task.cpp:146`, `PACKET/packet_func_sv.cpp:
+/// 5364-5381`; K4T `GameTools/PacketCreator.cs:193-196`, 21 U.S. courses).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailCourseTreasurePoints {
+    /// `(course, points)` for every course.
+    pub courses: Vec<(u8, u32)>,
+}
+
+impl EncodePacket for RetailCourseTreasurePoints {
+    const OPCODE: u16 = 0x0131;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = u8::try_from(self.courses.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "treasure courses",
+            actual: self.courses.len(),
+            maximum: usize::from(u8::MAX),
+        })?;
+        writer.u8(1);
+        writer.u8(count);
+        for (course, points) in &self.courses {
+            writer.u8(*course);
+            writer.u32_le(*points);
+        }
+        Ok(())
+    }
+}
+
 /// One drawn treasure item on the end-of-match screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetailTreasureDrawn {
@@ -1120,6 +1156,20 @@ mod tests {
             random_seed: 0,
         };
         assert!(encode_packet_payload(&info, &profile()).is_err());
+    }
+
+    #[test]
+    fn course_treasure_points_list_each_course_in_five_bytes() {
+        let bytes = encode_packet_payload(
+            &RetailCourseTreasurePoints {
+                courses: vec![(0, 1_000), (20, 720)],
+            },
+            &profile(),
+        )
+        .expect("encode");
+        assert_eq!(bytes[..2], [1, 2]);
+        assert_eq!(bytes.len(), 2 + 2 * 5);
+        assert_eq!(&bytes[7..12], &[20, 0xd0, 0x02, 0, 0]);
     }
 
     #[test]

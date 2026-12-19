@@ -1099,6 +1099,17 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.treasure_items_inner()))
     }
 
+    fn course_treasure_points(&self) -> RepositoryFuture<'_, Result<Vec<(u8, u32)>, EconomyError>> {
+        Box::pin(self.observed(self.course_treasure_points_inner()))
+    }
+
+    fn spend_course_treasure_point(
+        &self,
+        course: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(self.observed(self.spend_course_treasure_point_inner(course)))
+    }
+
     fn course_treasure_point(&self, course: u8) -> RepositoryFuture<'_, Result<u32, EconomyError>> {
         Box::pin(self.observed(self.course_treasure_point_inner(course)))
     }

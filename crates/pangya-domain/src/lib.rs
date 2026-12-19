@@ -5241,6 +5241,21 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
+    /// Every course's treasure point, 0..=1000, as `(course, points)`. Repositories without
+    /// durable data have none.
+    fn course_treasure_points(&self) -> RepositoryFuture<'_, Result<Vec<(u8, u32)>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Takes one point from a course as a game on it starts. Repositories without durable data
+    /// do nothing.
+    fn spend_course_treasure_point(
+        &self,
+        _course: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// A course's treasure point, 0..=1000; a course without a row is full.
     fn course_treasure_point(
         &self,

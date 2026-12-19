@@ -230,9 +230,9 @@ pub use us852_mail::{
 };
 pub use us852_match::{
     MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,
-    RetailFinishHole, RetailHole, RetailHoleWeather, RetailHoleWind, RetailLoadProgress,
-    RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck,
-    RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
+    RetailCourseTreasurePoints, RetailFinishHole, RetailHole, RetailHoleWeather, RetailHoleWind,
+    RetailLoadProgress, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen,
+    RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
     RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailRateTable, RetailShotCommitRelay,
     RetailShotSync, RetailStanding, RetailTreasureDraw, RetailTreasureDrawn, RetailTreasurePoints,
     RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd, RetailTurnStart, RetailWeather,
