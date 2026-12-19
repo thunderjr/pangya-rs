@@ -17,6 +17,7 @@ mod locker;
 mod mail;
 pub mod match_state;
 mod papel;
+mod reward_tally;
 pub mod room;
 mod sale_shop;
 mod scratchy;
@@ -26,6 +27,7 @@ mod team_match;
 mod tiki;
 pub mod tourney;
 mod tourney_play;
+mod treasure;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
 pub use boxes::{BoxDefinition, BoxPrize, BoxTableError, BoxTables};
@@ -38,6 +40,7 @@ pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
     SoloMatchState, SoloStartPlan, WindRange, deterministic_conditions, retail_hole_wind,
 };
+pub use reward_tally::RetailRewardConfig;
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
     RoomDisconnect, RoomEvent, RoomHandle, RoomIdentity, spawn_room,
@@ -82,7 +85,7 @@ use pangya_domain::{
     StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
     StrokeRosterOrder,
 };
-use pangya_domain::{BoxOpen, MailAttachment};
+use pangya_domain::{BoxOpen, MailAttachment, RentalChange, RentalChangeKind, RentalChanged};
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
@@ -123,18 +126,19 @@ use pangya_protocol::{
     RetailCharacterStatUpgrade, RetailCharacterStatusUpdate, RetailClientException,
     RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCometReliefAnnounce,
     RetailCometReliefRequest, RetailContinueAloneAnswer, RetailContinueAloneOffer,
-    RetailCookieBalanceRequest, RetailDailyQuestRequest, RetailEquipment, RetailEquipmentAnnounce,
-    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
-    RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
-    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
-    RetailHole, RetailHoleInfo, RetailHoleProgression, RetailHoleWeather, RetailHoleWind,
-    RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce,
-    RetailItemUseRequest, RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate,
-    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerDeposit,
-    RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
-    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
-    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
-    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailCookieBalanceRequest, RetailCourseTreasurePoints, RetailDailyQuestRequest,
+    RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot,
+    RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard, RetailEquippedCards,
+    RetailExperienceUpdate, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
+    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleInfo,
+    RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
+    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
+    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
+    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
+    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
+    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
+    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
+    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -168,26 +172,28 @@ use pangya_protocol::{
     RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect,
     RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat,
     RetailTeamChatMessage, RetailTeamHoleFinish, RetailTeamMatchDecided, RetailTeamMatchFinish,
-    RetailTeamStanding, RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather,
-    RoomChatEvent, RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse,
-    RoomCreateRequest, RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest,
-    RoomListKind, RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind,
-    RoomPlayerFlags, RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
-    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
-    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
-    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
-    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
-    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
-    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
-    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
-    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
-    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
-    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
-    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
-    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
-    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
-    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailTeamStanding, RetailTreasureDraw, RetailTreasureDrawn, RetailTreasurePoints,
+    RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd, RetailTurnStart,
+    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
+    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
+    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
+    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
+    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
+    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
+    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
+    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
+    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
+    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
+    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
+    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
+    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
+    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
+    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
+    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
+    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
+    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
+    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -818,6 +824,9 @@ pub struct GameRuntimeConfig {
     /// Required by a real U.S. client, which never sends or understands the synthetic
     /// family. Reference-derived and unverified against a client, so it stays opt-in.
     pub retail_bootstrap: bool,
+    /// Settles retail matches under the `retail-v1` reward (Pang and experience as SuperSS
+    /// pays them) instead of the synthetic contracts. `None` keeps the synthetic contracts.
+    pub retail_rewards: Option<RetailRewardConfig>,
 }
 
 impl Default for GameRuntimeConfig {
@@ -832,6 +841,7 @@ impl Default for GameRuntimeConfig {
             economy: None,
             login_bonus: None,
             retail_bootstrap: false,
+            retail_rewards: None,
         }
     }
 }
@@ -890,6 +900,8 @@ struct ConnectionMatchContext {
     /// A team match's final score, told just before its settlement arrives; the results then
     /// go out as `0x0091` rather than `0x0066`.
     team_score: Option<TeamScore>,
+    /// The match this connection is playing, for the live board.
+    live: Option<LiveMatch>,
     /// One-based hole currently loading/playing in a retail card.
     solo_hole: u8,
     /// A practice card moved to its next hole and the client is loading it: the hole's
@@ -911,6 +923,15 @@ struct ConnectionMatchContext {
     settled: Option<SettledStatistics>,
     /// This player's holes and strokes in the current match, for the achievement hooks.
     tally: achievements::MatchTally,
+    /// This player's Treasure Hunter meter in the current solo card (practice, tournament,
+    /// Grand Prix).
+    treasure: treasure::TreasureMeter,
+    /// The current solo card's match and seed, for its treasure draw.
+    treasure_match: Option<(MatchId, pangya_domain::MatchSeed)>,
+    /// The versus room's shared Treasure Hunter meter, as last announced.
+    versus_treasure: u32,
+    /// This player's treasure winnings, sent (`0x0134`) once the client reports its game.
+    treasure_winnings: Option<Vec<RetailTreasureWon>>,
     /// A settled match whose achievement counters wait for the same `0x0006` as
     /// [`Self::settled`], so the client-reported counters join the server's in one batch.
     pending_achievements: Option<PendingAchievements>,
@@ -1007,10 +1028,13 @@ impl RetailItemUses {
 /// (see [`retail_hole_wind`]).
 #[derive(Clone, Copy, Debug)]
 struct RetailHoleAtmosphere {
-    weather: RetailWeather,
+    /// Every hole's weather, drawn once for the card ([`match_state::retail_card_weather`]).
+    card_weather: [RetailWeather; 18],
     seed: pangya_domain::MatchSeed,
     /// The strengths the room's artifact or Grand Prix rule allows.
     wind_range: WindRange,
+    /// This player's caddie wind card, read when the match starts.
+    wind_card: cards::WindCard,
 }
 
 /// Connection-local order state for a retail stroke's opaque wire phases.
@@ -1072,13 +1096,51 @@ struct ConnectionStrokeContext {
     match_id: MatchId,
     roster: pangya_domain::StrokeSeats<PlayerConnectionId>,
     seed: pangya_domain::MatchSeed,
+    /// Every hole's weather, for every later hole's introduction.
+    card_weather: [RetailWeather; 18],
     /// The strengths the room's artifact allows, for every later hole's wind.
     wind_range: WindRange,
+    /// This player's caddie wind card, for every later hole's wind.
+    wind_card: cards::WindCard,
     /// One-based hole whose opening frame was last emitted.
     hole: u8,
     /// The participant this connection was last told owns the turn, so a handover can name
     /// the player whose turn ended. Retail has no phase frame that carries it.
     active: Option<PlayerConnectionId>,
+}
+
+/// The begin requests a live match can start from.
+trait LiveMatchSource {
+    fn live_match_id(&self) -> uuid::Uuid;
+    fn live_course_id(&self) -> u32;
+}
+
+impl LiveMatchSource for pangya_domain::BeginSoloMatch {
+    fn live_match_id(&self) -> uuid::Uuid {
+        self.match_id().get()
+    }
+    fn live_course_id(&self) -> u32 {
+        self.config().course_id().get()
+    }
+}
+
+impl LiveMatchSource for BeginStrokeMatch {
+    fn live_match_id(&self) -> uuid::Uuid {
+        self.match_id().get()
+    }
+    fn live_course_id(&self) -> u32 {
+        self.config().course_id().get()
+    }
+}
+
+/// What the live board needs about the match being played, fixed at its start.
+#[derive(Clone, Copy, Debug)]
+struct LiveMatch {
+    account_id: AccountId,
+    room_id: Option<u32>,
+    match_id: uuid::Uuid,
+    /// The course's zero-based wire ordinal.
+    course: u8,
 }
 
 struct Admission {
@@ -1533,6 +1595,8 @@ where
     box_tables: Arc<BoxTables>,
     /// Scratchy cards and prizes (`data.scratchy_table`); empty unless the operator supplies one.
     scratchy_table: Arc<ScratchyTable>,
+    /// Each player's current hole, for the read-only operator view.
+    live_board: pangya_domain::LiveBoard,
     config: GameRuntimeConfig,
     clock: Arc<dyn GameClock>,
     message_server: pangya_protocol::MessageServerEntry,
@@ -1580,6 +1644,13 @@ where
     #[must_use]
     pub fn with_shop_overlay(mut self, overlay: watch::Receiver<ShopOverlay>) -> Self {
         self.shop_overlay = overlay;
+        self
+    }
+    /// Publishes each player's current hole on `board`, which a read-only operator endpoint
+    /// reads.
+    #[must_use]
+    pub fn with_live_board(mut self, board: pangya_domain::LiveBoard) -> Self {
+        self.live_board = board;
         self
     }
     /// Installs the box prize tables client `0x00EF` draws from. Without them every box is
@@ -1825,6 +1896,7 @@ where
             shop_overlay: watch::channel(ShopOverlay::default()).1,
             box_tables: Arc::new(BoxTables::default()),
             scratchy_table: Arc::new(ScratchyTable::default()),
+            live_board: pangya_domain::LiveBoard::default(),
             connection_ids: AtomicU64::new(1),
             global_connections: Arc::new(Semaphore::new(limits.global_connections)),
             source_connections: KeyedCapacityRegistry::new(
@@ -2182,6 +2254,16 @@ where
             } else {
                 idle_deadline
             };
+            // A player out of every match has no live hole, however it left the last one.
+            if !matches!(
+                state,
+                GameState::InMatchLoading
+                    | GameState::InMatch
+                    | GameState::InStrokeLoading
+                    | GameState::InStrokeMatch
+            ) {
+                self.end_live_match(&mut match_context);
+            }
             let sleeper = sleep_until(deadline.into());
             tokio::pin!(sleeper);
             tokio::select! {
@@ -2290,12 +2372,14 @@ where
                         Ok(RoomEventEffect::Remain) => {}
                         Ok(RoomEventEffect::EnterChannel) => {
                             retail_stroke_sequence.clear();
+                            self.end_live_match(&mut match_context);
                             state = GameState::InChannel;
                             room_id = None;
                             self.social.set_room(connection_id, None);
                         }
                         Ok(RoomEventEffect::EnterRoom) => {
                             retail_stroke_sequence.clear();
+                            self.end_live_match(&mut match_context);
                             state = GameState::InRoom;
                             match_context = ConnectionMatchContext {
                                 settled: match_context.settled.take(),
@@ -3877,6 +3961,9 @@ where
             }
         };
         self.social.remove(connection_id);
+        if let Some(identity) = identity.as_ref() {
+            self.live_board.clear(identity.account_id);
+        }
         if let Some(identity) = identity.as_ref()
             && let Ok(mut targets) = self.invite_targets.lock()
         {
@@ -5668,6 +5755,75 @@ where
         }
     }
 
+    /// The Treasure Hunter bonus this connection's player carries into a match: caddie cards
+    /// in slots 5–8 of the equipped character and running special cards
+    /// ([`treasure::TreasureBonus::from_cards`]).
+    async fn retail_treasure_bonus(
+        &self,
+        connection_id: PlayerConnectionId,
+    ) -> treasure::TreasureBonus {
+        let Some(account_id) = self.retail_member_account(connection_id).await else {
+            return treasure::TreasureBonus::default();
+        };
+        let caddie = match self.repository.load_player_snapshot(account_id).await {
+            Ok(snapshot) => snapshot
+                .characters
+                .iter()
+                .find(|character| character.id == snapshot.equipment.character_id)
+                .map(|character| {
+                    character
+                        .progress
+                        .cards
+                        .iter()
+                        .skip(4)
+                        .take(4)
+                        .filter_map(|card| self.catalog.card(ItemTypeId::new(*card)))
+                        .filter(|info| info.kind == pangya_data::CardKind::Caddie)
+                        .map(|info| (info.effect, info.effect_amount))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let special = self
+            .repository
+            .active_special_cards(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|card| (card.effect, card.amount));
+        treasure::TreasureBonus::from_cards(caddie, special)
+    }
+
+    /// The account seated on this connection, from its room.
+    async fn retail_member_account(&self, connection_id: PlayerConnectionId) -> Option<AccountId> {
+        match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => snapshot
+                .members()
+                .iter()
+                .find(|member| member.connection_id() == connection_id)
+                .map(MemberSnapshot::account_id),
+            _ => None,
+        }
+    }
+
+    /// Adds a finished solo hole to the player's Treasure Hunter meter and shows it
+    /// (`0x0132`), as SuperSS's tournament and practice `changeHole` do
+    /// (`GAME/tourney.cpp:248`, `GAME/practice.cpp:59`, `GAME/tourney_base.cpp:2066-2097`).
+    async fn send_retail_treasure_points(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+        strokes: u32,
+    ) -> Result<(), GameRuntimeError> {
+        let points = match_context.treasure.finish_hole(strokes);
+        self.send(framed, &RetailTreasurePoints { points }).await
+    }
+
     async fn persist_stroke_abort_by_room(
         &self,
         room_id: RoomId,
@@ -6303,6 +6459,15 @@ where
                     match_context.team_score = Some(*score);
                     return Ok(RoomEventEffect::Remain);
                 }
+                // The versus room's shared Treasure Hunter meter after a finished hole.
+                RoomEvent::TreasurePoints(points) => {
+                    match_context.versus_treasure = *points;
+                    if state == GameState::InStrokeMatch {
+                        self.send(framed, &RetailTreasurePoints { points: *points })
+                            .await?;
+                    }
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::TeamChat { nickname, message } => {
                     self.send(
                         framed,
@@ -6329,6 +6494,7 @@ where
                             framed,
                             &RetailHoleWind {
                                 strength: *strength,
+                                card_calmed: false,
                                 direction: u16::from(*direction),
                             },
                         )
@@ -6345,6 +6511,7 @@ where
                     match_context.artifact_charge = self
                         .retail_artifact_charge(connection_id, begin.match_id())
                         .await;
+                    match_context.live = self.live_match(connection_id, room_id, begin);
                     // A solo hole has no turn arbitration, so the client's own timers are the
                     // only ones, and it is told the same defaults it shows for practice.
                     let roster = self.retail_match_roster(connection_id).await;
@@ -6358,6 +6525,11 @@ where
                             begin.config().hole_mode(),
                         )
                         .await;
+                    match_context.treasure_match = Some((begin.match_id(), begin.seed()));
+                    match_context.treasure = treasure::TreasureMeter::new(
+                        self.retail_treasure_bonus(connection_id).await,
+                        &played_hole_pars(begin.config()),
+                    );
                     match_context.grand_prix = self
                         .draw_retail_grand_prix_field(
                             connection_id,
@@ -6375,9 +6547,9 @@ where
                                 course_id: begin.config().course_id().get(),
                                 hole_count: begin.config().hole_count(),
                                 hole_mode: begin.config().hole_mode(),
-                                weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
+                                wind_card: cards::WindCard::None,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
                                 grand_prix: match_context
@@ -6388,6 +6560,12 @@ where
                         )
                         .await?,
                     );
+                    // The card is read once the intro is out, so the loading screen is not held
+                    // up; the wind it calms is sent only after every player has loaded.
+                    let wind_card = self.retail_wind_card(connection_id).await;
+                    if let Some(atmosphere) = match_context.atmosphere.as_mut() {
+                        atmosphere.wind_card = wind_card;
+                    }
                     return Ok(RoomEventEffect::EnterLoading);
                 }
                 RoomEvent::SoloPhase { phase, .. } => {
@@ -6403,6 +6581,7 @@ where
                                 framed,
                                 atmosphere,
                                 match_context.solo_hole,
+                                match_context.live,
                             )
                             .await?;
                         }
@@ -6475,6 +6654,7 @@ where
                 // Settlement is acknowledged by the retail hole-finished frame the command
                 // handler sends, so the synthetic result/balance pair is redundant.
                 RoomEvent::SoloCommitted(result) => {
+                    self.end_live_match(match_context);
                     if let Some(field) = match_context.grand_prix.take() {
                         self.finish_retail_grand_prix(framed, field, *result)
                             .await?;
@@ -6490,6 +6670,7 @@ where
                     match_context.artifact_charge = self
                         .retail_artifact_charge(connection_id, begin.match_id())
                         .await;
+                    match_context.live = self.live_match(connection_id, room_id, begin);
                     // The timers the client counts down with are the ones the room actor will
                     // actually enforce, so a shot that runs out on screen is the shot the
                     // server forfeits.
@@ -6512,24 +6693,50 @@ where
                                 course_id: begin.config().course_id().get(),
                                 hole_count: begin.config().hole_count(),
                                 hole_mode: begin.config().hole_mode(),
-                                weather: begin.weather(),
                                 seed: begin.seed(),
                                 wind_range: self.retail_wind_range(connection_id).await,
+                                wind_card: cards::WindCard::None,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 grand_prix: None,
                             },
                         )
                         .await?;
+                    // Read once the intro is out, as for a solo card.
+                    let atmosphere = RetailHoleAtmosphere {
+                        wind_card: self.retail_wind_card(connection_id).await,
+                        ..atmosphere
+                    };
                     match_context.atmosphere = Some(atmosphere);
                     match_context.stroke = Some(ConnectionStrokeContext {
                         match_id: begin.match_id(),
                         roster: plan.roster_seats(),
                         seed: begin.seed(),
+                        card_weather: atmosphere.card_weather,
                         wind_range: atmosphere.wind_range,
+                        wind_card: atmosphere.wind_card,
                         hole: 1,
                         active: None,
                     });
+                    // A game started on the course costs it one treasure point, once per match
+                    // (SuperSS `Versus::Versus`, `GAME/versus.cpp:43-57`).
+                    if plan.roster_seats().first() == Some(&connection_id) {
+                        let course = begin.config().course_id().get().saturating_sub(1);
+                        if let Ok(course) = u8::try_from(course)
+                            && let Err(error) =
+                                self.repository.spend_course_treasure_point(course).await
+                        {
+                            tracing::debug!(?error, "course treasure point not spent");
+                        }
+                    }
+                    // Every player's cards join the room's one versus meter
+                    // (`GAME/versus_base.cpp:4695-4703`), read once the intro is out so the
+                    // client's loading screen is not held up.
+                    let bonus = self.retail_treasure_bonus(connection_id).await;
+                    let _ = self
+                        .lobby
+                        .route(connection_id, LobbyRoomCommand::TreasureBonus(bonus))
+                        .await;
                     return Ok(RoomEventEffect::EnterStrokeLoading);
                 }
                 // Phase is carried by the turn frames a retail client actually reads.
@@ -6545,16 +6752,16 @@ where
                     // Keep this check before the active-player comparison so every subsequent
                     // hole receives the required 0x0053 and never an early 0x0063.
                     if context.active.is_some() && hole != context.hole {
-                        let (weather, _) = deterministic_conditions(context.seed)
-                            .map_err(|_| GameRuntimeError::InvalidConfig)?;
                         self.send_retail_hole_atmosphere(
                             framed,
                             RetailHoleAtmosphere {
-                                weather: retail_weather(weather),
+                                card_weather: context.card_weather,
                                 seed: context.seed,
                                 wind_range: context.wind_range,
+                                wind_card: context.wind_card,
                             },
                             hole,
+                            match_context.live,
                         )
                         .await?;
                         self.send(
@@ -6591,6 +6798,7 @@ where
                                         framed,
                                         atmosphere,
                                         context.hole,
+                                        match_context.live,
                                     )
                                     .await?;
                                 }
@@ -6821,6 +7029,7 @@ where
                 }
                 RoomEvent::StrokeCommitted(result)
                 | RoomEvent::StrokeCommittedWithGeneration { result, .. } => {
+                    self.end_live_match(match_context);
                     // The actor emitted this only after durable settlement. Recording before the
                     // completion frames keeps a client-visible completed match and its history
                     // atomic from an observer's point of view.
@@ -6849,8 +7058,17 @@ where
                         result.players().get(index).copied()
                     });
                     let team = match_context.team_score.take();
-                    self.send_retail_stroke_committed(framed, *result, match_context.stroke, team)
-                        .await?;
+                    let draw = self
+                        .settle_versus_treasure(connection_id, result, match_context)
+                        .await;
+                    self.send_retail_stroke_committed(
+                        framed,
+                        *result,
+                        match_context.stroke,
+                        draw,
+                        team,
+                    )
+                    .await?;
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
@@ -6922,6 +7140,7 @@ where
                 // An abort pays nothing, and there is no retail frame that says so. The room
                 // is what the client returns to either way.
                 RoomEvent::StrokeAborted(_) => {
+                    self.end_live_match(match_context);
                     match_context.stroke = None;
                     return Ok(RoomEventEffect::EnterRoom);
                 }
@@ -6932,6 +7151,7 @@ where
             // Retail-only notices; the synthetic stroke protocol has no frame for them, and the
             // in-game persistence request is consumed by the connection loop.
             RoomEvent::MatchParticipantLeft { .. }
+            | RoomEvent::TreasurePoints(_)
             | RoomEvent::StrokeInGameRequested(_)
             | RoomEvent::TeamChat { .. }
             | RoomEvent::TeamMatchDecided(_)
@@ -7141,8 +7361,10 @@ where
                     match_id: begin.match_id(),
                     roster,
                     seed: begin.seed(),
-                    // The synthetic M6 client never receives a retail `0x005B`.
+                    // The synthetic M6 client never receives a retail `0x005B` or `0x009E`.
+                    card_weather: [RetailWeather::Clear; 18],
                     wind_range: WindRange::RETAIL_DEFAULT,
+                    wind_card: cards::WindCard::None,
                     hole: 1,
                     active: None,
                 });
@@ -7332,6 +7554,31 @@ where
     }
 
     /// Derives the authoritative match plan from the room's complete profile.
+    /// The `retail-v1` terms a retail match on `plan` settles under, when rewards are enabled.
+    ///
+    /// The course's stars and Pang rate come from its `Course.iff` row; a shuffle-course room
+    /// pays the reference's extra ten points of Pang rate (`GAME/game.cpp:1262`).
+    fn retail_reward_terms(
+        &self,
+        mode: pangya_domain::RetailRewardMode,
+        plan: MatchPlan,
+        shuffle: bool,
+        card_field: u8,
+    ) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
+        let config = self.config.retail_rewards?;
+        let ordinal = u8::try_from(plan.course_id().get().saturating_sub(1)).unwrap_or(0);
+        Some((
+            pangya_domain::RetailRewardContext {
+                mode,
+                course: self.catalog.course_reward(ordinal),
+                shuffle,
+                rates: config.rates,
+                card_field,
+            },
+            config,
+        ))
+    }
+
     fn retail_match_plan(&self, profile: RoomProfile) -> Result<MatchPlan, GameRuntimeError> {
         // Retail course ordinals are zero-based on the wire; the durable domain ID is
         // positive and therefore starts one above the wire value.
@@ -7709,6 +7956,43 @@ where
         .await
     }
 
+    /// The caddie wind card this connection's player wears: the first caddie card in slots
+    /// 5–8 of the equipped character with a wind effect (SuperSS `Game::getPlayerWindFlag`,
+    /// `GAME/game.cpp:869-902`, read once as the game starts, `:3369`).
+    async fn retail_wind_card(&self, connection_id: PlayerConnectionId) -> cards::WindCard {
+        let account_id = match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => snapshot
+                .members()
+                .iter()
+                .find(|member| member.connection_id() == connection_id)
+                .map(MemberSnapshot::account_id),
+            _ => None,
+        };
+        let Some(account_id) = account_id else {
+            return cards::WindCard::None;
+        };
+        let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
+            return cards::WindCard::None;
+        };
+        let Some(character) = snapshot
+            .characters
+            .iter()
+            .find(|character| character.id == snapshot.equipment.character_id)
+        else {
+            return cards::WindCard::None;
+        };
+        cards::wind_card(&character.progress.cards, |card| {
+            self.catalog
+                .card(ItemTypeId::new(card))
+                .filter(|info| info.kind == pangya_data::CardKind::Caddie)
+                .map(|info| info.effect)
+        })
+    }
+
     /// The wind strengths this connection's room draws from: its artifact, or for a Grand
     /// Prix room the event's rule, which the room stores in the same field. An ordinary room's
     /// artifact is one its master owns and pays mana for (see [`artifacts`]). SuperSS-Dev also
@@ -7819,9 +8103,9 @@ where
             course_id,
             hole_count,
             hole_mode,
-            weather,
             seed,
             wind_range,
+            wind_card,
             shot_timer,
             game_timer,
             grand_prix,
@@ -7829,7 +8113,20 @@ where
         let millis = |duration: Duration| {
             u32::try_from(duration.as_millis()).map_err(|_| GameRuntimeError::InvalidConfig)
         };
-        let weather = retail_weather(weather);
+        // The match's persisted weather stays its own record; the client is told each hole's
+        // own sky, drawn from the room's rain rate and every player's rain cards.
+        let mut rain = match_state::RainTerms::default();
+        for member in roster {
+            if let Ok(running) = self
+                .repository
+                .active_special_cards(member.account_id())
+                .await
+            {
+                rain.add_cards(running.iter().map(|card| (card.effect, card.amount)));
+            }
+        }
+        let card_weather =
+            match_state::retail_card_weather(seed, hole_count, rain).map(retail_weather);
         let course = u8::try_from(course_id.saturating_sub(1)).unwrap_or(0);
         if grand_prix.is_some() {
             // A Rookie instance's start is acknowledged before the framing pair
@@ -7917,9 +8214,10 @@ where
             .await?;
         }
         Ok(RetailHoleAtmosphere {
-            weather,
+            card_weather,
             seed,
             wind_range,
+            wind_card,
         })
     }
 
@@ -7940,20 +8238,83 @@ where
     /// Sends the weather and wind the hole is played under, once its players are all loaded.
     ///
     /// `hole` is the one-based hole of the card being introduced; each one draws its own wind.
+    /// What the live board keeps about a match this connection starts.
+    fn live_match(
+        &self,
+        connection_id: PlayerConnectionId,
+        room_id: Option<RoomId>,
+        begin: &impl LiveMatchSource,
+    ) -> Option<LiveMatch> {
+        let live = LiveMatch {
+            account_id: self.social.account_for_connection(connection_id)?,
+            room_id: room_id.map(RoomId::get),
+            match_id: begin.live_match_id(),
+            // Domain course ids are one above the wire ordinal (`retail_match_plan`).
+            course: u8::try_from(begin.live_course_id().saturating_sub(1)).ok()?,
+        };
+        self.live_board.begin_match(
+            live.account_id,
+            self.clock.now(),
+            live.room_id,
+            Some(live.match_id),
+            Some(live.course),
+        );
+        Some(live)
+    }
+
+    /// Ends this connection's live-board entry: its match is over or it left.
+    fn end_live_match(&self, match_context: &mut ConnectionMatchContext) {
+        if let Some(live) = match_context.live.take() {
+            self.live_board.clear(live.account_id);
+        }
+    }
+
     async fn send_retail_hole_atmosphere(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
         atmosphere: RetailHoleAtmosphere,
         hole: u8,
+        live: Option<LiveMatch>,
     ) -> Result<(), GameRuntimeError> {
         let RetailHoleAtmosphere {
-            weather,
+            card_weather,
             seed,
             wind_range,
+            wind_card,
         } = atmosphere;
+        let weather = card_weather
+            .get(usize::from(hole.saturating_sub(1)))
+            .copied()
+            .unwrap_or(RetailWeather::Clear);
+        // The live board starts the hole with what the client is about to be told.
+        if let Some(live) = live {
+            let wind = retail_hole_wind(seed, hole, wind_range);
+            self.live_board.start_hole(
+                live.account_id,
+                self.clock.now(),
+                live.room_id,
+                Some(live.match_id),
+                Some(live.course),
+                hole.saturating_sub(1),
+                match weather {
+                    RetailWeather::Clear => pangya_domain::LiveWeather::Clear,
+                    RetailWeather::Cloudy => pangya_domain::LiveWeather::Cloudy,
+                    RetailWeather::Raining => pangya_domain::LiveWeather::Rain,
+                },
+                pangya_domain::LiveWind {
+                    strength: wind.strength(),
+                    heading: wind.heading(),
+                },
+            );
+        }
         self.send(framed, &RetailHoleWeather { weather }).await?;
-        self.send(framed, &retail_hole_wind_frame(seed, hole, wind_range))
-            .await
+        let mut wind = retail_hole_wind_frame(seed, hole, wind_range);
+        // The hole's wind is the room's, already inside its artifact range; a caddie wind card
+        // then calms only what this player is sent.
+        let cut = wind_card.reduction(wind.strength);
+        wind.strength = wind.strength.saturating_sub(cut);
+        wind.card_calmed = cut > 0;
+        self.send(framed, &wind).await
     }
 
     /// Puts the durable settlement of a two-player hole on a retail client's results screen.
@@ -8206,6 +8567,7 @@ where
         framed: &mut Framed<TcpStream, FrameCodec>,
         result: StrokeMatchResult,
         context: Option<ConnectionStrokeContext>,
+        treasure: Option<RetailTreasureDraw>,
         team: Option<TeamScore>,
     ) -> Result<(), GameRuntimeError> {
         let context = context.ok_or(GameRuntimeError::Protocol)?;
@@ -8261,6 +8623,11 @@ where
                     bonus_pang: player.card_pang_bonus(),
                 })
                 .collect();
+            // The treasure draw goes out before the placar, as in `Match::requestFinishData`
+            // (`GAME/match.cpp:1283-1290`).
+            if let Some(treasure) = treasure {
+                self.send(framed, &treasure).await?;
+            }
             return self
                 .send(
                     framed,
@@ -8276,7 +8643,162 @@ where
         // last finisher's opponent. Emit the terminal hole marker here (rather than in the command
         // path) so every player gets exactly one `0x0065`, then one authoritative `0x0066`.
         self.send(framed, &RetailFinishHole).await?;
+        // SuperSS shows the treasure draw before the standings (`GAME/versus.cpp:415-422`).
+        if let Some(treasure) = treasure {
+            self.send(framed, &treasure).await?;
+        }
         self.send(framed, &RetailMatchFinish { standings }).await
+    }
+
+    /// Draws the treasure a card's meter opens, from the operator's table: only items the
+    /// catalog defines, a unique item one at a time. The draw is seeded from the match, so
+    /// every player of a versus room draws the same boxes without a round trip.
+    async fn draw_retail_treasure(
+        &self,
+        seed: pangya_domain::MatchSeed,
+        salt: u64,
+        points: u32,
+        course: u8,
+    ) -> Vec<(ItemDefinition, u32)> {
+        use rand::SeedableRng as _;
+        let table: Vec<(ItemDefinition, u32, u32)> = match self.repository.treasure_items().await {
+            Ok(items) => items
+                .into_iter()
+                .filter_map(|item| {
+                    let definition = *self.catalog.item_definition(item.item_type_id)?;
+                    let max = match definition.stacking {
+                        ItemStacking::Unique => 1,
+                        ItemStacking::Stackable { .. } => item.max_quantity.max(1),
+                    };
+                    Some((definition, max, item.weight))
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(?error, "treasure items unavailable");
+                Vec::new()
+            }
+        };
+        if table.is_empty() {
+            return Vec::new();
+        }
+        let course_point = self
+            .repository
+            .course_treasure_point(course)
+            .await
+            .unwrap_or(1_000);
+        let mut rng = rand_chacha::ChaCha12Rng::from_seed(*seed.as_bytes());
+        rng.set_stream(TREASURE_STREAM ^ salt);
+        treasure::draw(
+            &table,
+            treasure::box_count(points, course_point),
+            &mut rng,
+            |definition| definition.type_id.get() == treasure::PANG_POUCH_TYPE_ID,
+        )
+    }
+
+    /// Files one player's treasure and returns it as `0x0134` lines.
+    async fn grant_retail_treasure(
+        &self,
+        match_id: MatchId,
+        account_id: AccountId,
+        items: Vec<(ItemDefinition, u32)>,
+    ) -> Vec<RetailTreasureWon> {
+        let user_id = u32::try_from(account_id.get()).unwrap_or(0);
+        match self
+            .repository
+            .grant_treasure(pangya_domain::TreasureGrant {
+                match_id,
+                account_id,
+                items,
+            })
+            .await
+        {
+            Ok(granted) => granted
+                .into_iter()
+                .map(|item| RetailTreasureWon {
+                    user_id,
+                    item_type_id: item.item_type_id.get(),
+                    inventory_id: u32::try_from(item.inventory_id.get()).unwrap_or(0),
+                    quantity: item.quantity,
+                    quantity_after: item.quantity_after,
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(?error, "treasure not filed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The end of a versus match's Treasure Hunter: one draw from the room's shared meter,
+    /// dealt in turn from the best place among those who did not quit
+    /// (`GAME/versus_base.cpp:4748-4788`). This player's share is filed now and listed after
+    /// its report; the whole draw is returned for the results screen.
+    async fn settle_versus_treasure(
+        &self,
+        connection_id: PlayerConnectionId,
+        result: &StrokeMatchResult,
+        match_context: &mut ConnectionMatchContext,
+    ) -> Option<RetailTreasureDraw> {
+        let context = match_context.stroke?;
+        let own = context
+            .roster
+            .iter()
+            .position(|candidate| *candidate == connection_id)
+            .and_then(|index| result.players().get(index).copied())?;
+        let mut ranked: Vec<_> = result
+            .players()
+            .iter()
+            .filter(|player| !player.completion().is_forfeit())
+            .collect();
+        ranked.sort_by_key(|player| player.place().get());
+        let players: Vec<AccountId> = ranked
+            .iter()
+            .map(|player| player.participant().account_id())
+            .collect();
+        let drawn = self
+            .draw_retail_treasure(
+                context.seed,
+                0,
+                match_context.versus_treasure,
+                match_context.tally.course,
+            )
+            .await;
+        let dealt = treasure::deal(&drawn, &players);
+        let own_account = own.participant().account_id();
+        let mine = dealt
+            .iter()
+            .filter(|(account, _)| *account == own_account)
+            .map(|(_, item)| *item)
+            .collect();
+        match_context.treasure_winnings = Some(
+            self.grant_retail_treasure(result.match_id(), own_account, mine)
+                .await,
+        );
+        (!dealt.is_empty()).then(|| RetailTreasureDraw {
+            items: dealt
+                .iter()
+                .map(|(account, (definition, quantity))| RetailTreasureDrawn {
+                    user_id: u32::try_from(account.get()).unwrap_or(0),
+                    item_type_id: definition.type_id.get(),
+                    quantity: u16::try_from(*quantity).unwrap_or(u16::MAX),
+                })
+                .collect(),
+        })
+    }
+
+    /// Sends this player's treasure winnings once its game report arrived, as SuperSS's
+    /// `requestSendTreasureHunterItem` does after the game is saved (`GAME/versus.cpp:511-512`,
+    /// `GAME/practice.cpp:443`).
+    async fn send_treasure_winnings(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+    ) -> Result<(), GameRuntimeError> {
+        if let Some(items) = match_context.treasure_winnings.take() {
+            self.send(framed, &RetailTreasureWinnings { items }).await?;
+        }
+        Ok(())
     }
 
     async fn send_committed_result(
@@ -8679,6 +9201,7 @@ where
             }
             self.send_retail_player_statistics(framed, identity.account_id)
                 .await?;
+            self.send_treasure_winnings(framed, match_context).await?;
             return Ok(state);
         }
         if opcode == RetailMatchStatisticsReport::OPCODE
@@ -8699,6 +9222,7 @@ where
                 )
                 .await?;
             }
+            self.send_treasure_winnings(framed, match_context).await?;
             return Ok(state);
         }
         if state == GameState::InRoom
@@ -8821,6 +9345,26 @@ where
                 );
                 let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
                     .map_err(|_| GameRuntimeError::InvalidConfig)?;
+                // Practice keeps a third of its Pang; a Rookie-tab Grand Prix pays less of
+                // both (`GAME/practice.cpp:94-115`, `GAME/grand_prix.cpp:672-676, 1448`).
+                let reward_mode = match profile
+                    .grand_prix
+                    .and_then(|event| self.catalog.grand_prix_event(event.event_type_id))
+                {
+                    Some(event) => pangya_domain::RetailRewardMode::GrandPrix {
+                        rookie: event.is_rookie_instance(),
+                    },
+                    None => pangya_domain::RetailRewardMode::Practice { hole_repeat: false },
+                };
+                let plan = match self.retail_reward_terms(
+                    reward_mode,
+                    course,
+                    profile.hole_progression == 3,
+                    1,
+                ) {
+                    Some((context, config)) => plan.with_retail(context, config),
+                    None => plan,
+                };
                 let prepared = self
                     .lobby
                     .route_solo(identity.connection_id, LobbySoloCommand::PrepareStart(plan))
@@ -8851,6 +9395,7 @@ where
                             framed,
                             atmosphere,
                             match_context.solo_hole,
+                            match_context.live,
                         )
                         .await?;
                     }
@@ -8931,6 +9476,7 @@ where
                 }
                 self.record_retail_stroke(identity.connection_id, strokes, false)
                     .await?;
+                self.report_retail_solo_pang(identity, &sync).await;
                 let announce = RetailPracticeShotSync {
                     connection_id: sync.connection_id,
                     hole: match_context.solo_hole,
@@ -8972,6 +9518,15 @@ where
                     .lobby
                     .route_solo(identity.connection_id, LobbySoloCommand::PrepareFinish)
                     .await;
+                // SuperSS's `changeHole` adds the hole to the Treasure Hunter meter before it
+                // reports the hole finished (`GAME/practice.cpp:57-65`, `GAME/tourney.cpp:244-252`).
+                if matches!(
+                    prepared,
+                    Ok(LobbySoloRouteResult::Commit(_) | LobbySoloRouteResult::Applied)
+                ) {
+                    self.send_retail_treasure_points(framed, match_context, *strokes)
+                        .await?;
+                }
                 self.send(framed, &RetailFinishHole).await?;
                 let commit = match prepared {
                     Ok(LobbySoloRouteResult::Commit(commit)) => commit,
@@ -9078,6 +9633,9 @@ where
                 )
                 .await?;
                 match_context.practice_report_due = true;
+                // Practice draws no treasure but still lists its (empty) winnings
+                // (`GAME/practice.cpp:443`).
+                match_context.treasure_winnings = Some(Vec::new());
                 Ok(GameState::InRoom)
             }
             _ => Err(GameRuntimeError::Protocol),
@@ -9235,6 +9793,15 @@ where
                     &CompatibilityProfile::US_852,
                     ServiceKind::Game,
                 ) {
+                    let live_point = |[x, z]: [f32; 2]| pangya_domain::LivePoint { x, y: None, z };
+                    self.live_board.hole_info(
+                        identity.account_id,
+                        self.clock.now(),
+                        info.hole,
+                        info.par,
+                        live_point(info.tee),
+                        live_point(info.pin),
+                    );
                     let point = |[x, z]: [f32; 2]| BallPosition { x, y: 0.0, z };
                     let _tracked = self
                         .lobby
@@ -9339,6 +9906,12 @@ where
                 ) && u64::from(report.connection_id) == identity.connection_id.get()
                 {
                     let [x, y, z] = report.position;
+                    self.live_board.ball_moved(
+                        identity.account_id,
+                        self.clock.now(),
+                        pangya_domain::LivePoint { x, y: Some(y), z },
+                        Some(report.state),
+                    );
                     let _tracked = self
                         .lobby
                         .route_stroke(
@@ -9476,12 +10049,22 @@ where
                 if !self.admit_retail_stroke_shot(shots) {
                     return Ok(true);
                 }
-                let Some(seed) = self
+                let Some((seed, entry)) = self
                     .debit_retail_item_use(identity, match_context, request.item_type_id)
                     .await?
                 else {
                     return Ok(true);
                 };
+                // The client's inventory and item bar follow the use at once, as K4T's
+                // `PlayerUseItem` sends its transaction (`Game/GameBase.cs:961-977`).
+                self.send(
+                    framed,
+                    &RetailClubItemsUpdate {
+                        unix_time: unix_seconds(self.clock.now()),
+                        entries: vec![entry],
+                    },
+                )
+                .await?;
                 RetailMatchRelay::ItemUse {
                     item_type_id: request.item_type_id,
                     seed,
@@ -10020,20 +10603,22 @@ where
         Ok(true)
     }
 
-    /// Validates and debits one in-match consumable use, returning the announcement seed.
+    /// Validates and debits one in-match consumable use, returning the announcement seed and the
+    /// item's `0x0216` line.
     ///
     /// SuperSS refuses an item the player does not own, has not equipped, or has already used as
     /// many times as it is equipped (`Game Server/GAME/versus_base.cpp:1914-1962`); pangbox debits
     /// the item before announcing it and announces nothing when the debit fails
     /// (`pangbox--server/game/server/conn.go:329-341`). Both are applied here: the use is
-    /// refused (`Ok(None)`, no relay) unless it is equipped, within the equipped count, owned,
-    /// and durably consumed.
+    /// refused (`Ok(None)`, no relay) unless it is equipped, owned, and durably consumed. A used
+    /// item leaves one of its item-bar slots, as SuperSS clears the slots its game used
+    /// (`GAME/game.cpp:1563-1595`) and K4T clears one on each use (`Game/GameBase.cs:976`).
     async fn debit_retail_item_use(
         &self,
         identity: &RoomIdentity,
         match_context: &mut ConnectionMatchContext,
         item_type_id: u32,
-    ) -> Result<Option<u32>, GameRuntimeError> {
+    ) -> Result<Option<(u32, RetailClubItemEntry)>, GameRuntimeError> {
         let Some(stroke) = match_context.stroke else {
             return Ok(None);
         };
@@ -10049,20 +10634,20 @@ where
         .await
         .map_err(|_| GameRuntimeError::Timeout)?
         .map_err(|_| GameRuntimeError::Snapshot)?;
-        let equipped = equipment
+        // Each use clears a slot, so a slot still holding the item is a use still available.
+        let Some(slot) = equipment
             .consumables
             .iter()
-            .filter(|slot| **slot == item_type_id)
-            .count();
-        let used = match_context.item_uses.used(stroke.match_id, item_type_id);
-        if usize::from(used) >= equipped {
+            .position(|slot| *slot == item_type_id)
+        else {
             tracing::debug!(
                 stage = "not_equipped",
                 item_type_id,
                 "retail item use refused"
             );
             return Ok(None);
-        }
+        };
+        let used = match_context.item_uses.used(stroke.match_id, item_type_id);
         let snapshot = timeout(
             economy.command_timeout,
             self.repository.load_player_snapshot(account_id),
@@ -10096,8 +10681,8 @@ where
             }),
         )
         .await;
-        match consumed {
-            Ok(Ok(EconomyCommit::Committed(_) | EconomyCommit::Replayed(_))) => {}
+        let result = match consumed {
+            Ok(Ok(EconomyCommit::Committed(result) | EconomyCommit::Replayed(result))) => result,
             Ok(Err(error)) => {
                 tracing::debug!(stage = "economy", %error, "retail item use refused");
                 return Ok(None);
@@ -10106,9 +10691,32 @@ where
                 tracing::debug!(stage = "timeout", "retail item use refused");
                 return Ok(None);
             }
-        }
+        };
         match_context.item_uses.record(item_type_id);
-        Ok(Some(OsRng.next_u32()))
+        let mut slots = equipment.consumables;
+        slots[slot] = 0;
+        let cleared = timeout(
+            economy.command_timeout,
+            self.repository.update_retail_equipment(
+                account_id,
+                retail_item_slot_operation_id(operation_id),
+                snapshot.equipment.version,
+                RetailEquipmentChange::Consumables(slots),
+            ),
+        )
+        .await;
+        if !matches!(cleared, Ok(Ok(_))) {
+            tracing::debug!(item_type_id, "used item's slot not cleared");
+        }
+        Ok(Some((
+            OsRng.next_u32(),
+            RetailClubItemEntry::Item {
+                type_id: item_type_id,
+                id: u32::try_from(result.inventory_id.get()).unwrap_or(0),
+                before: item.quantity,
+                after: result.quantity_after,
+            },
+        )))
     }
 
     /// Completes a hole after its ordinary accepted result, regardless of which side of that
@@ -10254,6 +10862,15 @@ where
         } else {
             plan
         };
+        let plan = match self.retail_reward_terms(
+            pangya_domain::RetailRewardMode::Versus,
+            course,
+            profile.hole_progression == 3,
+            1,
+        ) {
+            Some((context, config)) => plan.with_retail(context, config),
+            None => plan,
+        };
         let begin = match self
             .lobby
             .route_stroke(
@@ -10282,6 +10899,34 @@ where
     ///
     /// The client owns trajectory, so the coordinates are not meaningful here; what the
     /// match actor needs is the stroke sequence and whether the ball was holed.
+    /// Hands a Practice, tournament or Grand Prix shot sync's client Pang to the card's bounded
+    /// `retail-v1` tally, logging whatever the bounds remove.
+    async fn report_retail_solo_pang(
+        &self,
+        identity: &RoomIdentity,
+        sync: &RetailPracticeShotSyncRequest,
+    ) {
+        let sample = reward_tally::ShotPangSample {
+            pang: sync.pang,
+            bonus_pang: sync.bonus_pang,
+            display_state: sync.display_state,
+        };
+        if let Ok(LobbySoloRouteResult::Clamped(removed)) = self
+            .lobby
+            .route_solo(identity.connection_id, LobbySoloCommand::ReportPang(sample))
+            .await
+            && removed > 0
+        {
+            tracing::warn!(
+                account = identity.account_id.get(),
+                reported_pang = sync.pang,
+                reported_bonus = sync.bonus_pang,
+                removed,
+                "client shot-sync Pang clamped"
+            );
+        }
+    }
+
     async fn record_retail_stroke(
         &self,
         connection_id: PlayerConnectionId,
@@ -11341,6 +11986,17 @@ where
             tracing::debug!(stage = "empty_request", "retail purchase refused");
             return self.refuse_retail_purchase(framed, account_id).await;
         }
+        if request.rental {
+            return self
+                .handle_retail_rental_purchase(
+                    framed,
+                    account_id,
+                    &request,
+                    purchase_scope,
+                    purchase_sequence,
+                )
+                .await;
+        }
 
         let mut spent = 0_u64;
         let mut pang_balance = None;
@@ -11460,6 +12116,7 @@ where
                                     .unwrap_or(u16::MAX),
                                 rental_days,
                                 time_flag: if rental_days > 0 { 2 } else { 0 },
+                                ends_at: None,
                             });
                         }
                         continue;
@@ -11504,6 +12161,7 @@ where
                         quantity_after: u16::try_from(result.quantity_after).unwrap_or(u16::MAX),
                         rental_days: 0,
                         time_flag: 0,
+                        ends_at: None,
                     });
                 }
                 Ok(Err(error)) => {
@@ -11533,6 +12191,116 @@ where
         // (`Game Server/GAME/channel.cpp:6230-6260`), so the client files the new rows into its
         // inventory without a relog. Shop purchases emit no `0x00ec`: every reference reserves it
         // for personal-shop and locker transfers (`pangbox--packetdoc/.../server/00ec.ksy:12-20`).
+        self.send(
+            framed,
+            &RetailInventorySlotAssign {
+                items: granted,
+                pang,
+                cookie: balances.1,
+            },
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailPurchaseResponse {
+                status: 0,
+                pang,
+                points: balances.1,
+            },
+        )
+        .await
+    }
+
+    /// Rents the requested parts for seven days each at their `Part.iff` rental price.
+    ///
+    /// SuperSS prices a rental at `valor_rental` for seven days and files it with time flag `6`
+    /// (`GAME/item_manager.cpp:259-266`, `:1812-1921`), answering with the same balances,
+    /// `0x00aa` and result a purchase sends (`GAME/channel.cpp:6230-6260`). Only a part with a
+    /// rental price can be rented, and not one the player already owns (K4T
+    /// `Functions/GameShopCoreSystem.cs:125-158`).
+    async fn handle_retail_rental_purchase(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
+        request: &RetailPurchaseRequest,
+        purchase_scope: uuid::Uuid,
+        purchase_sequence: u64,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(economy) = self.config.economy else {
+            return self.refuse_retail_purchase(framed, account_id).await;
+        };
+        let mut spent = 0_u64;
+        let mut pang_balance = None;
+        let mut granted = Vec::with_capacity(request.items.len());
+        for (line_index, item) in request.items.iter().enumerate() {
+            let type_id = ItemTypeId::new(item.item_type_id);
+            let is_part = self
+                .catalog
+                .item_definition(type_id)
+                .is_some_and(|definition| definition.kind == ItemKind::CharacterPart);
+            let Some(price) = self.catalog.part_rental_price(type_id).filter(|_| is_part) else {
+                tracing::debug!(
+                    stage = "not_rentable",
+                    item_type_id = item.item_type_id,
+                    "retail rental refused"
+                );
+                return self.refuse_retail_purchase(framed, account_id).await;
+            };
+            let operation_id = retail_purchase_operation_id(
+                account_id,
+                item,
+                purchase_scope,
+                purchase_sequence,
+                line_index,
+            );
+            let changed = timeout(
+                economy.command_timeout,
+                self.repository.change_rental(RentalChange {
+                    account_id,
+                    operation_id,
+                    kind: RentalChangeKind::Rent(type_id),
+                    pang_cost: u64::from(price),
+                    days: RETAIL_RENTAL_DAYS,
+                }),
+            )
+            .await;
+            let changed = match changed {
+                Ok(Ok(EconomyCommit::Committed(changed) | EconomyCommit::Replayed(changed))) => {
+                    changed
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(stage = "economy", %error, "retail rental refused");
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                }
+                Err(_) => {
+                    tracing::debug!(stage = "timeout", "retail rental refused");
+                    return self.refuse_retail_purchase(framed, account_id).await;
+                }
+            };
+            spent = spent.saturating_add(changed.pang_cost);
+            pang_balance = Some(changed.pang_balance);
+            granted.push(RetailSlotAssignItem {
+                item_type_id: changed.item_type_id.get(),
+                inventory_slot: u32::try_from(changed.inventory_id.get())
+                    .map_err(|_| GameRuntimeError::Snapshot)?,
+                quantity_after: 1,
+                rental_days: RETAIL_RENTAL_DAYS,
+                time_flag: RETAIL_RENTAL_TIME_FLAG,
+                ends_at: Some(i64::from(unix_seconds(changed.expires_at))),
+            });
+        }
+        let balances = self.retail_balances(account_id).await?;
+        let pang = pang_balance.unwrap_or(balances.0);
+        self.send(
+            framed,
+            &RetailPangSpent {
+                remaining: pang,
+                spent,
+            },
+        )
+        .await?;
+        self.send(framed, &RetailPointBalance { points: balances.1 })
+            .await?;
         self.send(
             framed,
             &RetailInventorySlotAssign {
@@ -13050,6 +13818,7 @@ where
                                 quantity: item.quantity,
                                 class: RetailInventoryClass::Miscellaneous,
                                 club: None,
+                                rental: None,
                             },
                         ))
                     })
@@ -13289,6 +14058,7 @@ where
                         quantity_after: u16::try_from(item.quantity_after).unwrap_or(u16::MAX),
                         rental_days: 0,
                         time_flag: 0,
+                        ends_at: None,
                     })
                     .collect(),
                 pang: opened.pang_balance,
@@ -13603,6 +14373,7 @@ where
                     quantity: held.quantity,
                     class: sale_shop_row_class(kind),
                     club: None,
+                    rental: None,
                 },
             }),
         )
@@ -13695,6 +14466,7 @@ where
                             quantity: item.quantity,
                             class: sale_shop_row_class(*kind),
                             club: None,
+                            rental: None,
                         },
                     }),
                 )
@@ -13973,15 +14745,38 @@ where
                 .await
             }
             <RetailRentalExtend as DecodePacket>::OPCODE => {
-                // Extending charges the part's rental price, which this server does not read
-                // from `Part.iff` yet, and no purchase creates a rental. SuperSS-Dev's refusal
-                // for a part that is not a rental (`channel.cpp:6711-6712`, `6768-6770`).
-                tracing::debug!("retail rental extend refused: rental pricing is not loaded");
+                let extended = match decode_packet_payload::<RetailRentalExtend>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.extend_retail_rental(account_id, operation_id, request.0.item_id)
+                            .await
+                    }
+                    Err(_) => None,
+                };
+                // SuperSS sends the new balance before the result (`channel.cpp:6747-6760`).
+                if let Some(changed) = extended {
+                    self.send(
+                        framed,
+                        &RetailPangSpent {
+                            remaining: changed.pang_balance,
+                            spent: changed.pang_cost,
+                        },
+                    )
+                    .await?;
+                }
                 self.send_rental_result(
                     framed,
                     RetailRentalResult {
                         action: RetailRentalAction::Extend,
-                        item: None,
+                        item: extended.and_then(|changed| {
+                            Some((
+                                changed.item_type_id.get(),
+                                u32::try_from(changed.inventory_id.get()).ok()?,
+                            ))
+                        }),
                     },
                 )
                 .await
@@ -14070,6 +14865,59 @@ where
     }
 
     /// Deletes one owned rental part, returning its catalog and row ids.
+    /// Extends an owned rented part to seven days from now for its rental price.
+    ///
+    /// SuperSS accepts any owned part with a `Part.iff` rental price and charges that price for
+    /// seven days from the moment of extending (`GAME/channel.cpp:6678-6773`); the row must be a
+    /// rental here as well, since a permanent part has no end date to move.
+    async fn extend_retail_rental(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        item_id: u32,
+    ) -> Option<RentalChanged> {
+        let economy = self.config.economy?;
+        let inventory_id = InventoryItemId::new(i64::from(item_id)).ok()?;
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .ok()?;
+        let row = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.id == inventory_id && item.expires_at.is_some())?;
+        let Some(price) = self.catalog.part_rental_price(row.item_type_id) else {
+            tracing::debug!(
+                stage = "not_rentable",
+                item_id,
+                "retail rental extend refused"
+            );
+            return None;
+        };
+        match timeout(
+            economy.command_timeout,
+            self.repository.change_rental(RentalChange {
+                account_id,
+                operation_id,
+                kind: RentalChangeKind::Extend(inventory_id),
+                pang_cost: u64::from(price),
+                days: RETAIL_RENTAL_DAYS,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(EconomyCommit::Committed(changed) | EconomyCommit::Replayed(changed))) => {
+                Some(changed)
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(stage = "economy", %error, "retail rental extend refused");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     async fn delete_retail_rental(
         &self,
         account_id: AccountId,
@@ -15586,7 +16434,14 @@ where
                     .find(|progress| progress.inventory_id == item.id.get())
                     .map_or_else(RetailClubSetState::default, club_set_state)
             });
+            // A rental's window: it always ran seven days from its last rent or extend
+            // (`RETAIL_RENTAL_DAYS`), so its start is read back from its end.
+            let rental = item.expires_at.map(|ends| {
+                let end = i64::from(unix_seconds(ends));
+                (end - i64::from(RETAIL_RENTAL_DAYS) * 86_400, end)
+            });
             RetailInventoryItem {
+                rental,
                 item_id: narrow(item.id.get())?,
                 item_type_id: item.item_type_id.get(),
                 quantity: item.quantity,
@@ -15618,6 +16473,15 @@ where
         )
         .await?;
 
+        // Every course's Treasure Hunter point, for the course select bar (SuperSS
+        // `GAME/login_task.cpp:146`). A storage failure shows the bars empty.
+        let courses = self
+            .repository
+            .course_treasure_points()
+            .await
+            .unwrap_or_default();
+        self.send(framed, &RetailCourseTreasurePoints { courses })
+            .await?;
         // The reference sends the counter and achievement lists between the channel list and
         // the balances (`Game Server/GAME/login_task.cpp:143-180`).
         self.send_retail_achievements(framed, snapshot.account.id)
@@ -16039,6 +16903,19 @@ fn observe_stroke_result(
     }
 }
 
+/// ChaCha stream the treasure draw takes from a match seed, apart from the wind's.
+const TREASURE_STREAM: u64 = 0x7472_6561_7375_7265;
+
+/// Each played hole's par in play order, from the plan's per-hole pars or its declared par.
+fn played_hole_pars(plan: MatchPlan) -> Vec<u8> {
+    (1..=plan.hole_count())
+        .map(|holes| {
+            let par = plan.par_through(holes) - plan.par_through(holes - 1);
+            u8::try_from(par).unwrap_or(0)
+        })
+        .collect()
+}
+
 const fn retail_weather(weather: pangya_domain::Weather) -> RetailWeather {
     match weather {
         pangya_domain::Weather::Clear => RetailWeather::Clear,
@@ -16060,6 +16937,7 @@ fn retail_hole_wind_frame(
     let wind = retail_hole_wind(seed, hole, range);
     RetailHoleWind {
         strength: wind.strength(),
+        card_calmed: false,
         direction: u16::from(wind.heading()),
     }
 }
@@ -16165,9 +17043,9 @@ struct RetailHoleIntro {
     course_id: u32,
     hole_count: u8,
     hole_mode: u8,
-    weather: pangya_domain::Weather,
     seed: pangya_domain::MatchSeed,
     wind_range: WindRange,
+    wind_card: cards::WindCard,
     shot_timer: Duration,
     game_timer: Duration,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
@@ -16518,6 +17396,23 @@ fn character_stat_operation_id(
     hasher.update(request.stat.to_le_bytes());
     hasher.update(request.character_iff_id.to_le_bytes());
     hasher.update(request.character_uid.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    EconomyOperationId::new(uuid::Uuid::from_bytes(bytes))
+}
+
+/// Days one rental or extension of a part runs (SuperSS `GAME/item_manager.cpp:259-266`,
+/// `GAME/channel.cpp:6715`).
+const RETAIL_RENTAL_DAYS: u16 = 7;
+/// SuperSS's `flag_time` for a part rented by the day (`GAME/item_manager.cpp:259-266`).
+const RETAIL_RENTAL_TIME_FLAG: u8 = 6;
+
+/// The item-bar update that follows one in-match use, keyed by that use.
+fn retail_item_slot_operation_id(use_operation: EconomyOperationId) -> EconomyOperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"retail-item-use-slot");
+    hasher.update(use_operation.get().as_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);

@@ -19,12 +19,16 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
 
+mod live;
 mod match_reward;
 mod player_level;
 
+pub use live::{LiveBoard, LiveHole, LivePoint, LiveWeather, LiveWind};
+
 pub use match_reward::{
     LAST_LEVEL, NEUTRAL_RATE_PERCENT, RETAIL_REWARD_FORMULA, RetailCourseReward, RetailReward,
-    RetailRewardInput, RetailRewardMode, RetailRewardRates, clear_bonus, retail_reward_v1,
+    RetailRewardContext, RetailRewardEvidence, RetailRewardInput, RetailRewardMode,
+    RetailRewardRates, RewardFormula, clear_bonus, retail_reward_v1,
 };
 pub use player_level::{MAX_PLAYER_LEVEL, PLAYER_LEVEL_EXPERIENCE, PlayerLevel};
 
@@ -957,6 +961,45 @@ pub struct PurchaseRequest {
     pub definition: ItemDefinition,
     /// Client-selected positive quantity; unique definitions require one.
     pub quantity: u32,
+}
+
+/// Rent a part for a number of days, or extend a rental, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RentalChange {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// What to do.
+    pub kind: RentalChangeKind,
+    /// The part's rental price, from `Part.iff`.
+    pub pang_cost: u64,
+    /// Days the rental runs from now.
+    pub days: u16,
+}
+
+/// What a [`RentalChange`] does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RentalChangeKind {
+    /// Rent this part as a new row.
+    Rent(ItemTypeId),
+    /// Extend this owned rented row.
+    Extend(InventoryItemId),
+}
+
+/// Durable result of one rent or extend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RentalChanged {
+    /// The rented row.
+    pub inventory_id: InventoryItemId,
+    /// Its part.
+    pub item_type_id: ItemTypeId,
+    /// When the rental now ends.
+    pub expires_at: SystemTime,
+    /// Pang charged.
+    pub pang_cost: u64,
+    /// Pang balance afterwards.
+    pub pang_balance: u64,
 }
 
 /// Exact committed purchase result stored for replay.
@@ -2207,6 +2250,7 @@ pub struct BeginSoloMatch {
     seed: MatchSeed,
     weather: Weather,
     wind: WindConditions,
+    reward_formula: RewardFormula,
 }
 
 impl BeginSoloMatch {
@@ -2232,7 +2276,20 @@ impl BeginSoloMatch {
             seed,
             weather,
             wind,
+            reward_formula: RewardFormula::Legacy,
         }
+    }
+
+    /// The same match, settled under `reward_formula`.
+    #[must_use]
+    pub const fn with_reward_formula(mut self, reward_formula: RewardFormula) -> Self {
+        self.reward_formula = reward_formula;
+        self
+    }
+    /// The reward contract the match settles under.
+    #[must_use]
+    pub const fn reward_formula(&self) -> RewardFormula {
+        self.reward_formula
     }
 
     /// Durable match ID.
@@ -2403,6 +2460,7 @@ pub struct CommitSoloHole {
     account_id: AccountId,
     config: MatchPlan,
     strokes: StrokeCount,
+    retail: Option<(RetailRewardContext, RetailRewardEvidence)>,
 }
 
 impl CommitSoloHole {
@@ -2421,7 +2479,23 @@ impl CommitSoloHole {
             account_id,
             config,
             strokes,
+            retail: None,
         }
+    }
+    /// The same commit with the terms and evidence a `retail-v1` match is paid from.
+    #[must_use]
+    pub const fn with_retail(
+        mut self,
+        context: RetailRewardContext,
+        evidence: RetailRewardEvidence,
+    ) -> Self {
+        self.retail = Some((context, evidence));
+        self
+    }
+    /// The `retail-v1` terms and evidence, when supplied.
+    #[must_use]
+    pub const fn retail(self) -> Option<(RetailRewardContext, RetailRewardEvidence)> {
+        self.retail
     }
     /// Durable match ID.
     #[must_use]
@@ -2844,6 +2918,7 @@ pub struct BeginStrokeMatch {
     seed: MatchSeed,
     weather: Weather,
     wind: WindConditions,
+    reward_formula: RewardFormula,
 }
 
 impl BeginStrokeMatch {
@@ -2880,7 +2955,20 @@ impl BeginStrokeMatch {
             seed,
             weather,
             wind,
+            reward_formula: RewardFormula::Legacy,
         })
+    }
+
+    /// The same match, settled under `reward_formula`.
+    #[must_use]
+    pub fn with_reward_formula(mut self, reward_formula: RewardFormula) -> Self {
+        self.reward_formula = reward_formula;
+        self
+    }
+    /// The reward contract the match settles under.
+    #[must_use]
+    pub const fn reward_formula(&self) -> RewardFormula {
+        self.reward_formula
     }
 
     /// Durable aggregate ID.
@@ -3168,6 +3256,7 @@ impl StrokePlayerCommit {
     pub const fn finished_card(self) -> bool {
         self.finished_card
     }
+
     /// Captured participant authority.
     #[must_use]
     pub const fn participant(self) -> StrokeParticipant {
@@ -3190,6 +3279,16 @@ impl StrokePlayerCommit {
     }
 }
 
+/// The `retail-v1` terms of a stroke settlement: the match's context and each player's
+/// evidence in roster order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailStrokeTerms {
+    /// The match's reward context.
+    pub context: RetailRewardContext,
+    /// Each player's evidence, by roster position.
+    pub evidence: [RetailRewardEvidence; MAX_STROKE_PLAYERS],
+}
+
 /// Request to settle exactly two authoritative player outcomes atomically.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommitStrokeMatch {
@@ -3197,6 +3296,7 @@ pub struct CommitStrokeMatch {
     result_key: MatchResultKey,
     config: MatchPlan,
     players: StrokeSeats<StrokePlayerCommit>,
+    retail: Option<RetailStrokeTerms>,
 }
 
 /// A participant who left the match: gave up, dropped, or timed out on their turn.
@@ -3279,21 +3379,33 @@ impl CommitStrokeMatch {
             result_key,
             config,
             players,
+            retail: None,
         })
+    }
+    /// The same commit with the terms a `retail-v1` match is paid from.
+    #[must_use]
+    pub const fn with_retail(mut self, terms: RetailStrokeTerms) -> Self {
+        self.retail = Some(terms);
+        self
+    }
+    /// The `retail-v1` terms, when supplied.
+    #[must_use]
+    pub const fn retail(&self) -> Option<&RetailStrokeTerms> {
+        self.retail.as_ref()
     }
     /// Durable aggregate ID.
     #[must_use]
-    pub const fn match_id(self) -> MatchId {
+    pub const fn match_id(&self) -> MatchId {
         self.match_id
     }
     /// Aggregate commit key.
     #[must_use]
-    pub const fn result_key(self) -> MatchResultKey {
+    pub const fn result_key(&self) -> MatchResultKey {
         self.result_key
     }
     /// Authoritative whole-card configuration.
     #[must_use]
-    pub const fn config(self) -> MatchPlan {
+    pub const fn config(&self) -> MatchPlan {
         self.config
     }
     /// Exact roster-ordered player inputs.
@@ -3387,6 +3499,88 @@ pub fn synthetic_stroke_player_reward_v1(
         return Ok(StrokeReward::from_persisted(Some(score), 0, 0));
     }
     synthetic_stroke_reward_v1(config, player.strokes(), player.completion())
+}
+
+/// A `retail-v1` settlement: the score and paid totals, and the formula's own record of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailSettlement {
+    /// The inputs the reward was computed from.
+    pub input: RetailRewardInput,
+    /// The reward before any quit rule; a quit is paid nothing.
+    pub reward: RetailReward,
+    /// What is paid: the formula's reward, or nothing for a quit.
+    pub paid: RetailReward,
+}
+
+/// The `retail-v1` reward for one settled stroke player.
+///
+/// The score is the same as the synthetic contract's. A player who quit, gave up, dropped or
+/// timed out is paid nothing, as SuperSS-Dev zeroes a departing player's Pang and grants
+/// experience only to players still in the game (`Game Server/GAME/game.cpp:1310-1314`,
+/// `GAME/versus.cpp:346-375`).
+///
+/// # Errors
+/// Propagates the synthetic score's value errors.
+pub fn retail_stroke_player_reward_v1(
+    config: MatchPlan,
+    player: StrokePlayerCommit,
+    context: RetailRewardContext,
+    evidence: RetailRewardEvidence,
+    players: u8,
+    level: u8,
+) -> Result<(StrokeReward, RetailSettlement), MatchValueError> {
+    let score = synthetic_stroke_player_reward_v1(config, player)?.score();
+    let input = context.input(
+        config.hole_count(),
+        players,
+        player.place().get().saturating_sub(1),
+        level,
+        evidence,
+    );
+    let reward = retail_reward_v1(input);
+    let paid = if player.completion().is_forfeit() || player.finished_card() {
+        RetailReward::default()
+    } else {
+        reward
+    };
+    Ok((
+        StrokeReward::from_persisted(score, paid.total_pang(), paid.experience),
+        RetailSettlement {
+            input,
+            reward,
+            paid,
+        },
+    ))
+}
+
+/// The `retail-v1` reward for a solo card, scored as the synthetic contract scores it.
+///
+/// # Errors
+/// Propagates the synthetic score's value errors.
+pub fn retail_solo_reward_v1(
+    config: MatchPlan,
+    strokes: StrokeCount,
+    context: RetailRewardContext,
+    evidence: RetailRewardEvidence,
+    level: u8,
+) -> Result<(SoloReward, RetailSettlement), MatchValueError> {
+    let score = synthetic_solo_reward_v1(config, strokes)?.score();
+    let input = context.input(
+        config.hole_count(),
+        context.card_field.max(1),
+        0,
+        level,
+        evidence,
+    );
+    let reward = retail_reward_v1(input);
+    Ok((
+        SoloReward::from_persisted(score, reward.total_pang(), reward.experience),
+        RetailSettlement {
+            input,
+            reward,
+            paid: reward,
+        },
+    ))
 }
 
 /// Exact persisted result for one participant, including its own post-commit balances.
@@ -3556,6 +3750,41 @@ impl MatchCardBonusGranted {
         pang_balance: 0,
         experience_balance: 0,
     };
+}
+
+/// One row of the operator's Treasure Hunter item table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreasureItem {
+    /// Item catalog id.
+    pub item_type_id: ItemTypeId,
+    /// Above one, a draw yields 1..=this many.
+    pub max_quantity: u32,
+    /// Relative chance; zero counts as 100, as in SuperSS.
+    pub weight: u32,
+}
+
+/// The treasure items one player drew from one settled match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasureGrant {
+    /// Settled match.
+    pub match_id: MatchId,
+    /// The player.
+    pub account_id: AccountId,
+    /// Each item's checked definition and quantity, in draw order.
+    pub items: Vec<(ItemDefinition, u32)>,
+}
+
+/// One treasure item filed into a player's inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreasureGranted {
+    /// Item catalog id.
+    pub item_type_id: ItemTypeId,
+    /// Inventory row it went to.
+    pub inventory_id: InventoryItemId,
+    /// Units granted.
+    pub quantity: u32,
+    /// Units on the row afterwards.
+    pub quantity_after: u32,
 }
 
 /// Exact persisted exactly-two aggregate result in captured roster order.
@@ -5200,6 +5429,47 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
+    /// The operator's active Treasure Hunter items. Repositories without durable data have
+    /// none.
+    fn treasure_items(&self) -> RepositoryFuture<'_, Result<Vec<TreasureItem>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Every course's treasure point, 0..=1000, as `(course, points)`. Repositories without
+    /// durable data have none.
+    fn course_treasure_points(&self) -> RepositoryFuture<'_, Result<Vec<(u8, u32)>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Takes one point from a course as a game on it starts. Repositories without durable data
+    /// do nothing.
+    fn spend_course_treasure_point(
+        &self,
+        _course: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// A course's treasure point, 0..=1000; a course without a row is full.
+    fn course_treasure_point(
+        &self,
+        _course: u8,
+    ) -> RepositoryFuture<'_, Result<u32, EconomyError>> {
+        Box::pin(std::future::ready(Ok(1_000)))
+    }
+
+    /// Files one player's treasure items from one settled match, once; a repeat returns what
+    /// was filed the first time, whatever it now asks. An item whose stack is full is left
+    /// out. Repositories without durable inventory refuse it without mutating.
+    fn grant_treasure(
+        &self,
+        _request: TreasureGrant,
+    ) -> RepositoryFuture<'_, Result<Vec<TreasureGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
     /// Pays one match card bonus, or returns the one already paid for that match and player
     /// whatever the request now asks; `None` when nothing was or is paid. Repositories without
     /// durable balances refuse it without mutating.
@@ -5207,6 +5477,17 @@ pub trait EconomyRepository: Send + Sync {
         &self,
         _request: MatchCardBonus,
     ) -> RepositoryFuture<'_, Result<Option<MatchCardBonusGranted>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// Rents or extends a part, or exactly replays the committed result. Repositories without
+    /// durable inventory refuse it without mutating.
+    fn change_rental(
+        &self,
+        _request: RentalChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<RentalChanged>, EconomyError>> {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))

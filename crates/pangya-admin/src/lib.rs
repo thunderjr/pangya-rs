@@ -45,6 +45,8 @@ mod audit;
 mod auth;
 mod catalog;
 mod inventory;
+mod live;
+mod loadout;
 mod preview;
 mod publish;
 mod server_status;
@@ -52,6 +54,7 @@ pub mod session;
 mod shop;
 
 pub use auth::LoginRequest;
+pub use loadout::LoadoutRepository;
 
 /// Path every route in this crate is mounted under.
 pub const ADMIN_PREFIX: &str = "/admin/v1";
@@ -97,6 +100,10 @@ pub struct AdminState {
     metrics: Option<Arc<pangya_observability::M2Metrics>>,
     config: AdminApiConfig,
     logins: Arc<FixedWindowLimiter<SourceAddressPrefix>>,
+    /// Each player's current hole, published by the game service. Absent when `[game]` is off.
+    live_board: Option<pangya_domain::LiveBoard>,
+    /// Player state for the read-only loadout. Absent when `[game]` is off.
+    players: Option<Arc<dyn LoadoutRepository>>,
 }
 
 impl AdminState {
@@ -125,7 +132,23 @@ impl AdminState {
             metrics,
             config,
             logins,
+            live_board: None,
+            players: None,
         }
+    }
+
+    /// Reads players' equipment for the loadout endpoint.
+    #[must_use]
+    pub fn with_players(mut self, players: Arc<dyn LoadoutRepository>) -> Self {
+        self.players = Some(players);
+        self
+    }
+
+    /// Reads players' current holes from the game service's live board.
+    #[must_use]
+    pub fn with_live_board(mut self, board: pangya_domain::LiveBoard) -> Self {
+        self.live_board = Some(board);
+        self
     }
 }
 
@@ -152,6 +175,8 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/accounts/{id}/ledger", get(accounts::ledger))
         .route("/accounts/{id}/matches", get(accounts::matches))
+        .route("/accounts/{id}/live", get(live::live))
+        .route("/accounts/{id}/loadout", get(loadout::loadout))
         .route("/accounts/{id}/balance", post(accounts::balance))
         .route("/accounts/{id}/password", post(accounts::password))
         .route("/catalog", get(catalog::list))

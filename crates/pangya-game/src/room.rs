@@ -292,6 +292,8 @@ pub enum RoomEvent {
     SoloCommitted(SoloMatchResult),
     /// Persisted checked stroke plan confirmed for both captured participants.
     StrokeStarted(StrokeStartPlan),
+    /// The versus room's shared Treasure Hunter meter after a finished hole (`0x0132`).
+    TreasurePoints(u32),
     /// Authoritative stroke phase changed.
     StrokePhase {
         /// Durable match identity.
@@ -777,6 +779,13 @@ struct ScheduledDeadline {
     kind: MatchDeadlineKind,
 }
 
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingStrokePersistence {
     Abort(AbortStrokeMatch),
@@ -932,6 +941,8 @@ struct RoomState {
     /// actor applies the result; replaying that idempotent commit must not duplicate the terminal
     /// wire event for members that already received it.
     stroke_terminal: Option<StrokeTerminal>,
+    /// The versus match's shared Treasure Hunter meter.
+    stroke_treasure: crate::treasure::SharedTreasure,
     deadlines: DeadlineScheduler,
     /// Player sale shops (issue #14), kept in memory as SuperSS does.
     sale_shops: SaleShops,
@@ -982,6 +993,7 @@ impl RoomState {
             stroke_persistence_event_delivered: false,
             stroke_persistence_control_delivered: false,
             stroke_terminal: None,
+            stroke_treasure: crate::treasure::SharedTreasure::default(),
             deadlines: DeadlineScheduler::default(),
             sale_shops: SaleShops::default(),
             tourney: None,
@@ -1902,6 +1914,7 @@ impl RoomState {
             return Err(StrokeMatchError::RosterMismatch);
         }
         let begin = self.stroke.prepare_start(plan)?;
+        self.stroke_treasure = crate::treasure::SharedTreasure::default();
         self.pending_stroke_persistence = None;
         self.stroke_persistence_recipient = None;
         self.stroke_persistence_event_delivered = false;
@@ -2118,6 +2131,9 @@ impl RoomState {
         ) {
             return Err(StrokeMatchError::InvalidPhase);
         }
+        if let RetailMatchRelay::Sync(body) = &relay {
+            self.report_stroke_pang(caller, body);
+        }
         if let RetailMatchRelay::Pause(pause) = relay {
             let now = Instant::now();
             let accepted = if pause {
@@ -2134,6 +2150,42 @@ impl RoomState {
             relay,
         });
         Ok(())
+    }
+
+    /// Takes a participant's own shot sync into their bounded `retail-v1` Pang tally.
+    ///
+    /// Only the shooter's own sync counts, as SuperSS updates a player's Pang only from their
+    /// own sync (`GAME/versus_base.cpp:3296-3313`). A body that does not decode is still
+    /// relayed; it just pays nothing.
+    fn report_stroke_pang(&mut self, caller: PlayerConnectionId, body: &[u8]) {
+        let Ok(sync) = pangya_protocol::decode_packet_payload::<
+            pangya_protocol::RetailPracticeShotSyncRequest,
+        >(
+            body,
+            &pangya_protocol::CompatibilityProfile::US_852,
+            pangya_protocol::ServiceKind::Game,
+        ) else {
+            return;
+        };
+        if u64::from(sync.connection_id) != caller.get() {
+            return;
+        }
+        let sample = crate::reward_tally::ShotPangSample {
+            pang: sync.pang,
+            bonus_pang: sync.bonus_pang,
+            display_state: sync.display_state,
+        };
+        if let Ok(removed) = self.stroke.report_pang(caller, sample)
+            && removed > 0
+        {
+            tracing::warn!(
+                connection = caller.get(),
+                reported_pang = sync.pang,
+                reported_bonus = sync.bonus_pang,
+                removed,
+                "client shot-sync Pang clamped"
+            );
+        }
     }
 
     /// Publishes one participant's loading progress to the whole match.
@@ -2194,11 +2246,42 @@ impl RoomState {
 
     /// Restarts the turn deadline and announces the turn after a transition that left the match
     /// running, when either the turn or the hole changed.
+    /// Adds the hole every player just finished to the shared Treasure Hunter meter and shows
+    /// it to the match (`0x0132`), as SuperSS's versus `changeHole` does once all have finished
+    /// (`GAME/versus.cpp:240`, `GAME/versus_base.cpp:4716-4746`).
+    fn publish_stroke_treasure(&mut self) {
+        let Some(finished) = self.stroke.take_finished_hole() else {
+            return;
+        };
+        let Some(plan) = self.stroke.match_plan() else {
+            return;
+        };
+        let par = plan
+            .par_through(finished.hole)
+            .saturating_sub(plan.par_through(finished.hole.saturating_sub(1)));
+        for (_, strokes) in &finished.strokes {
+            self.stroke_treasure.add_hole(u32::from(*strokes), par);
+        }
+        self.broadcast_match(RoomEvent::TreasurePoints(self.stroke_treasure.points));
+    }
+
+    /// One player's Treasure Hunter bonus joins the versus meter, once per match.
+    fn add_treasure_bonus(
+        &mut self,
+        caller: PlayerConnectionId,
+        bonus: crate::treasure::TreasureBonus,
+    ) -> Result<(), RoomError> {
+        self.member_index(caller).ok_or(RoomError::NotMember)?;
+        self.stroke_treasure.contribute(caller, bonus);
+        Ok(())
+    }
+
     fn announce_stroke_continuation(
         &mut self,
         active_before: Option<PlayerConnectionId>,
         hole_before: Option<u8>,
     ) -> Result<(), StrokeMatchError> {
+        self.publish_stroke_treasure();
         if self.offer_continue_alone() {
             return Ok(());
         }
@@ -2365,6 +2448,7 @@ impl RoomState {
         commit: CommitStrokeMatch,
         excluded: Option<PlayerConnectionId>,
     ) -> bool {
+        self.publish_stroke_treasure();
         self.request_stroke_persistence(PendingStrokePersistence::Settlement(commit), excluded)
     }
 
@@ -2828,6 +2912,11 @@ enum RoomCommand {
         wind: Option<(u8, u8)>,
         reply: oneshot::Sender<Result<(), RoomError>>,
     },
+    TreasureBonus {
+        caller: PlayerConnectionId,
+        bonus: crate::treasure::TreasureBonus,
+        reply: oneshot::Sender<Result<(), RoomError>>,
+    },
     UpdateMemberProjection {
         caller: PlayerConnectionId,
         card: MemberCard,
@@ -2883,6 +2972,11 @@ enum RoomCommand {
     SoloHoleOut {
         caller: PlayerConnectionId,
         reply: oneshot::Sender<Result<RelayDisposition, SoloMatchError>>,
+    },
+    ReportSoloPang {
+        caller: PlayerConnectionId,
+        sample: crate::reward_tally::ShotPangSample,
+        reply: oneshot::Sender<Result<u32, SoloMatchError>>,
     },
     PrepareSoloFinish {
         caller: PlayerConnectionId,
@@ -2995,6 +3089,13 @@ enum RoomCommand {
 }
 
 /// Persistence work retained by a room closure/control transition.
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoomCloseOutcome {
     /// No active persistence work.
@@ -3234,6 +3335,21 @@ impl RoomHandle {
         receive.await.map_err(|_| RoomError::Closed)?
     }
 
+    /// Adds the caller's Treasure Hunter bonus to the room's versus meter.
+    pub async fn treasure_bonus(
+        &self,
+        caller: PlayerConnectionId,
+        bonus: crate::treasure::TreasureBonus,
+    ) -> Result<(), RoomError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_normal(RoomCommand::TreasureBonus {
+            caller,
+            bonus,
+            reply,
+        })?;
+        receive.await.map_err(|_| RoomError::Closed)?
+    }
+
     /// Broadcasts an authoritative GM atmosphere change to all current room members.
     pub async fn atmosphere(
         &self,
@@ -3461,6 +3577,22 @@ impl RoomHandle {
     ) -> Result<RelayDisposition, SoloMatchError> {
         let (reply, receive) = oneshot::channel();
         self.send_solo(RoomCommand::SoloHoleOut { caller, reply })?;
+        receive.await.map_err(|_| SoloMatchError::Closed)?
+    }
+
+    /// Takes one shot sync's client Pang into the card's bounded tally; returns what the
+    /// bounds removed.
+    pub async fn report_solo_pang(
+        &self,
+        caller: PlayerConnectionId,
+        sample: crate::reward_tally::ShotPangSample,
+    ) -> Result<u32, SoloMatchError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_solo(RoomCommand::ReportSoloPang {
+            caller,
+            sample,
+            reply,
+        })?;
         receive.await.map_err(|_| SoloMatchError::Closed)?
     }
 
@@ -4175,6 +4307,14 @@ async fn handle_normal(
             let _ignored = reply.send(Ok(()));
             true
         }
+        RoomCommand::TreasureBonus {
+            caller,
+            bonus,
+            reply,
+        } => {
+            let _ignored = reply.send(state.add_treasure_bonus(caller, bonus));
+            true
+        }
         RoomCommand::Atmosphere {
             weather,
             wind,
@@ -4267,6 +4407,18 @@ async fn handle_normal(
         }
         RoomCommand::SoloHoleOut { caller, reply } => {
             let _ignored = reply.send(state.solo_hole_out(caller));
+            true
+        }
+        RoomCommand::ReportSoloPang {
+            caller,
+            sample,
+            reply,
+        } => {
+            let _ignored = reply.send(
+                state
+                    .solo_card(caller)
+                    .and_then(|card| card.report_pang(sample)),
+            );
             true
         }
         RoomCommand::PrepareSoloFinish { caller, reply } => {

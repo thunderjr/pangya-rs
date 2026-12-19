@@ -28,6 +28,13 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use unicode_normalization::is_nfc;
 
+mod equipment_stats;
+pub use equipment_stats::{
+    AuxPartStats, CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_RECORD_BYTES,
+    CLIENT_PAK_CHARACTER_RECORD_BYTES, CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, MascotStats,
+    StatArray,
+};
+
 /// Original M3-M6 manifest schema version (kept byte/fingerprint compatible).
 pub const MANIFEST_VERSION: u32 = 1;
 /// Exact typed synthetic M7 manifest schema version.
@@ -1370,6 +1377,30 @@ impl Catalog {
         Some(slots)
     }
 
+    /// Pang one rental of a part costs, for seven days; `None` when the part is not rentable.
+    ///
+    /// `valor_rental` is the second-to-last `u32` of a `Part.iff` record in both client
+    /// generations: SuperSS-Dev `IFF::Part` ends `valor_rental, ul_unknown3`
+    /// (`Projeto IOCP/TYPE/data_iff.h:368-369`), K4T `RentPang, Un4` (`Data/Part.cs:46-47`).
+    /// Measured on the U.S. tables: offset 516 of 524 and 536 of 544; "Blue Cowboy Hat"
+    /// (`0x08000802`) rents for 15,400 in both.
+    #[must_use]
+    pub fn part_rental_price(&self, type_id: ItemTypeId) -> Option<u32> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::CharacterPart, type_id)?;
+        let width = record_width(record);
+        if !matches!(
+            width,
+            CLIENT_PART_RECORD_BYTES | CLIENT_PAK_PART_RECORD_BYTES
+        ) {
+            return None;
+        }
+        let price = le_u32(&record.opaque, width - 8 - (CLIENT_TYPE_ID_OFFSET + 4)).ok()?;
+        (price > 0).then_some(price)
+    }
+
     /// Returns what kind of card `type_id` is, its rarity and the book it belongs to.
     ///
     /// Only the U.S. `Card.iff` layout is read (336-byte records, measured against the shipped
@@ -1884,11 +1915,11 @@ impl Catalog {
             .and_then(|at| record.opaque.get(at..at + 4))
             .and_then(|bytes| bytes.try_into().ok())
             .map(f32::from_le_bytes);
-        pangya_domain::RetailCourseReward {
-            star_num: star.map_or(0, |star| star & 0x0f),
-            pang_rate: rate.filter(|rate| rate.is_finite()).unwrap_or(1.0),
-            ..plain
-        }
+        pangya_domain::RetailCourseReward::new(
+            star.map_or(0, |star| star & 0x0f),
+            rate.filter(|rate| rate.is_finite()).unwrap_or(1.0),
+            plain.clear_bonus,
+        )
     }
 
     /// The contents of a set as `(catalog id, quantity)`, in slot order, from the PAK

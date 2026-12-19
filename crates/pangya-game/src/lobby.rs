@@ -170,6 +170,8 @@ pub enum LobbyRoomCommand {
     TeamChat(Vec<u8>),
     /// Broadcast a durable retail equipment change to every room member.
     EquipmentAnnounce(pangya_protocol::RetailEquipmentAnnounce),
+    /// Add the caller's Treasure Hunter bonus to the room's versus meter.
+    TreasureBonus(crate::treasure::TreasureBonus),
     /// Broadcast GM-controlled atmosphere to every room member.
     Atmosphere {
         /// Optional weather value.
@@ -238,6 +240,8 @@ pub enum LobbySoloCommand {
     ShotResult(ShotResult),
     /// Mark the already-counted retail shot as holed.
     HoleOut,
+    /// One shot sync's client Pang, for the card's bounded `retail-v1` tally.
+    ReportPang(crate::reward_tally::ShotPangSample),
     /// Prepare the server-owned commit request.
     PrepareFinish,
     /// Apply an exact trusted repository result.
@@ -265,6 +269,8 @@ pub enum LobbySoloRouteResult {
     Abort(Option<AbortMatch>),
     /// Command completed without a data payload.
     Applied,
+    /// Shot-sync Pang taken into the tally; the Pang its bounds removed.
+    Clamped(u32),
 }
 
 /// Typed stroke gameplay operation routed from authoritative room membership.
@@ -335,6 +341,13 @@ pub enum LobbyStrokeRouteResult {
 }
 
 /// Typed M6 persistence work retained independently of connection mappings.
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LobbyStrokePersistence {
     /// Aggregate no-reward abort.
@@ -1671,6 +1684,10 @@ impl LobbyRegistry {
                 .announce_equipment(announce)
                 .await
                 .map(|()| LobbyRouteResult::ChatAccepted),
+            LobbyRoomCommand::TreasureBonus(bonus) => handle
+                .treasure_bonus(connection_id, bonus)
+                .await
+                .map(|()| LobbyRouteResult::ChatAccepted),
             LobbyRoomCommand::Atmosphere { weather, wind } => handle
                 .atmosphere(weather, wind)
                 .await
@@ -1772,6 +1789,10 @@ impl LobbyRegistry {
                 .solo_hole_out(connection_id)
                 .await
                 .map(LobbySoloRouteResult::Relay),
+            LobbySoloCommand::ReportPang(sample) => handle
+                .report_solo_pang(connection_id, sample)
+                .await
+                .map(LobbySoloRouteResult::Clamped),
             LobbySoloCommand::PrepareFinish => {
                 match handle.prepare_solo_finish(connection_id).await? {
                     Some(commit) => Ok(LobbySoloRouteResult::Commit(commit)),

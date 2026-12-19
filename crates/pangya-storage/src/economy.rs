@@ -1093,6 +1093,34 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.use_special_card_economy(request)))
     }
 
+    fn treasure_items(
+        &self,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::TreasureItem>, EconomyError>> {
+        Box::pin(self.observed(self.treasure_items_inner()))
+    }
+
+    fn course_treasure_points(&self) -> RepositoryFuture<'_, Result<Vec<(u8, u32)>, EconomyError>> {
+        Box::pin(self.observed(self.course_treasure_points_inner()))
+    }
+
+    fn spend_course_treasure_point(
+        &self,
+        course: u8,
+    ) -> RepositoryFuture<'_, Result<(), EconomyError>> {
+        Box::pin(self.observed(self.spend_course_treasure_point_inner(course)))
+    }
+
+    fn course_treasure_point(&self, course: u8) -> RepositoryFuture<'_, Result<u32, EconomyError>> {
+        Box::pin(self.observed(self.course_treasure_point_inner(course)))
+    }
+
+    fn grant_treasure(
+        &self,
+        request: pangya_domain::TreasureGrant,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::TreasureGranted>, EconomyError>> {
+        Box::pin(self.observed(self.grant_treasure_inner(request)))
+    }
+
     fn grant_match_card_bonus(
         &self,
         request: pangya_domain::MatchCardBonus,
@@ -1106,6 +1134,14 @@ impl EconomyRepository for PgRepository {
         account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::ActiveSpecialCard>, EconomyError>> {
         Box::pin(self.observed(self.active_special_cards_economy(account_id)))
+    }
+
+    fn change_rental(
+        &self,
+        request: pangya_domain::RentalChange,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::RentalChanged>, EconomyError>>
+    {
+        Box::pin(self.observed(self.change_rental_economy(request)))
     }
 
     fn open_card_pack(

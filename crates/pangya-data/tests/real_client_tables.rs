@@ -181,6 +181,41 @@ fn the_shipped_client_tables_load() {
         .club_set(pangya_domain::ItemTypeId::new(0x1000_0005))
         .expect("SY Afterburner");
     assert_eq!((afterburner.rank_s_stat, afterburner.rank_exp_type), (3, 2));
+    // Equipment stats for loadout totals, anchored on rows whose descriptions state them.
+    let id = pangya_domain::ItemTypeId::new;
+    assert_eq!(
+        catalog.character_base_stats(id(0x0400_0000)),
+        Some([9, 11, 6, 2, 2])
+    );
+    assert_eq!(catalog.part_stats(id(0x0800_6007)), Some([1, 0, 0, 0, 0]));
+    assert_eq!(catalog.caddie_stats(id(0x1c00_0001)), Some([2, 0, 0, 0, 0]));
+    // Power Ring: +1 power; The Eon Ring: a slot in every stat; Crimson Ring: "drive 4y further".
+    let ring = |type_id| catalog.aux_part_stats(id(type_id)).expect("ring");
+    assert_eq!(ring(0x7000_0000).stats, [1, 0, 0, 0, 0]);
+    assert_eq!(ring(0x7001_0082).slots, [1, 1, 1, 1, 1]);
+    assert_eq!(ring(0x7001_0080).power_drive, 4);
+    // Ember: "+1 to all your stats"; Wikky (P): "increases your Drive by 2 yards".
+    let mascot = |type_id| catalog.mascot_stats(id(type_id)).expect("mascot");
+    assert_eq!(
+        mascot(0x4000_001e),
+        pangya_data::MascotStats {
+            stats: [1; 5],
+            power_drive: 0
+        }
+    );
+    assert_eq!(
+        mascot(0x4000_0014),
+        pangya_data::MascotStats {
+            stats: [0; 5],
+            power_drive: 2
+        }
+    );
+    // Pippin (N): +1 yard; Lolo (SC): +8 yards on a power shot; Nuri (SC): two control and one
+    // spin slot.
+    let card = |type_id| catalog.card_stats(id(type_id)).expect("card");
+    assert_eq!((card(0x7c40_0004).effect, card(0x7c40_0004).amount), (2, 1));
+    assert_eq!((card(0x7c40_0013).effect, card(0x7c40_0013).amount), (5, 8));
+    assert_eq!(card(0x7c00_0002).slots, [0, 2, 0, 1, 0]);
     // Wingtross Evo-Knight's family: five sets, one per rank from slots adding to 35 to 55.
     let family = catalog.club_set_family(pangya_domain::ItemTypeId::new(0x1000_005d));
     assert_eq!(
@@ -357,6 +392,15 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // Rentals (#26): a part's seven-day rental price, zero for one that cannot be rented.
+    assert_eq!(
+        catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_0802)),
+        Some(15_400)
+    );
+    assert_eq!(
+        catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_081a)),
+        None
+    );
     assert_eq!(catalog.level_up_prizes(70)[0].quantity, 1_000_000);
     let golfers = catalog.grand_prix_golfers();
     assert_eq!(golfers.len(), 990);

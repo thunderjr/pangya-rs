@@ -65,6 +65,17 @@ rather than verified against a client, so neither is a retail-compatibility clai
 [`protocol/US852_RETAIL_BOOTSTRAP.md`](protocol/US852_RETAIL_BOOTSTRAP.md) and
 [`RUNNING_THE_CLIENT.md`](RUNNING_THE_CLIENT.md).
 
+`[game.rewards]` settles retail matches under the `retail-v1` reward, SuperSS-Dev's Pang
+and experience, and applies only with `game.retail_bootstrap`. It is on by default.
+The client reports its own cumulative Pang in every shot sync. The server keeps those figures
+but bounds them in three ways:
+- A figure never goes down.
+- A figure rises by at most `max_pang_per_sync` (4000) in one sync.
+- A card reports at most `max_pang_per_hole` (1500) × holes of Pang plus bonus.
+Anything the bounds remove is logged and recorded in `match_player_rewards.pang_clamped`.
+`experience_rate` and `pang_rate` are the server rates in percent; 100 is neutral.
+Set `enabled = false` to keep the synthetic `solo-v1`/`stroke-two-v1` contracts.
+
 `[game.economy]` is the independent disabled-by-default synthetic M7 inventory/shop
 boundary and claims no retail compatibility. Enabling it requires `game.enabled=true` and
 a catalog that carries at least one shop offer, of which at least one is a consumable;

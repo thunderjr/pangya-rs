@@ -83,24 +83,46 @@ pub enum RetailRewardMode {
 }
 
 /// What a course contributes to its rewards.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// The Pang rate is kept as its `f32` bits so the value compares, hashes and persists exactly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetailCourseReward {
     /// Difficulty stars, `Course.iff` `star.star_num` (`TYPE/data_iff.h`, `struct Course`).
     pub star_num: u8,
-    /// `Course.iff` `rate_pang`; anything below one counts as one (`GAME/game.cpp:1259`).
-    pub pang_rate: f32,
+    pang_rate_bits: u32,
     /// Clear bonus per hole (`UTIL/map.cpp:95-162`).
     pub clear_bonus: u32,
 }
 
 impl RetailCourseReward {
+    /// A course's stars, `Course.iff` `rate_pang` and clear bonus.
+    #[must_use]
+    pub const fn new(star_num: u8, pang_rate: f32, clear_bonus: u32) -> Self {
+        Self {
+            star_num,
+            pang_rate_bits: pang_rate.to_bits(),
+            clear_bonus,
+        }
+    }
+
     /// A course with no stars, a neutral Pang rate and its reference clear bonus.
     #[must_use]
     pub const fn plain(course: u8) -> Self {
+        Self::new(0, 1.0, clear_bonus(course))
+    }
+
+    /// `Course.iff` `rate_pang`; anything below one counts as one (`GAME/game.cpp:1259`).
+    #[must_use]
+    pub const fn pang_rate(self) -> f32 {
+        f32::from_bits(self.pang_rate_bits)
+    }
+
+    /// The same course with another Pang rate.
+    #[must_use]
+    pub const fn with_pang_rate(self, pang_rate: f32) -> Self {
         Self {
-            star_num: 0,
-            pang_rate: 1.0,
-            clear_bonus: clear_bonus(course),
+            pang_rate_bits: pang_rate.to_bits(),
+            ..self
         }
     }
 
@@ -149,7 +171,7 @@ impl Default for RetailRewardRates {
 }
 
 /// Everything one player's reward depends on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetailRewardInput {
     /// The kind of game.
     pub mode: RetailRewardMode,
@@ -175,6 +197,77 @@ pub struct RetailRewardInput {
     pub shuffle: bool,
     /// Server rates.
     pub rates: RetailRewardRates,
+}
+
+/// The reward contract a match settles under, fixed when it begins.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RewardFormula {
+    /// The original synthetic contracts, `solo-v1` and `stroke-two-v1`.
+    #[default]
+    Legacy,
+    /// [`retail_reward_v1`].
+    RetailV1,
+}
+
+/// What the server knows of a match's reward terms: the same for every player in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailRewardContext {
+    /// The kind of game.
+    pub mode: RetailRewardMode,
+    /// The course.
+    pub course: RetailCourseReward,
+    /// The room shuffles its course.
+    pub shuffle: bool,
+    /// Server rates.
+    pub rates: RetailRewardRates,
+    /// Players in the tournament a solo card belongs to, which its experience scales with
+    /// (`GAME/tourney.cpp:530`); one for Practice and the Grand Prix. A stroke match counts its
+    /// own roster instead.
+    pub card_field: u8,
+}
+
+/// One player's play as the match ends: how far they got and the client's bounded Pang.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailRewardEvidence {
+    /// The sequence number of the hole reached, zero if the first was never holed.
+    pub holes_reached: u8,
+    /// Cumulative shot-sync Pang, after the server's bounds. The client's own field is a
+    /// `u32` (SuperSS-Dev `ShotSyncData`).
+    pub client_pang: u32,
+    /// Cumulative shot-sync bonus Pang, after the server's bounds.
+    pub client_bonus_pang: u32,
+    /// The last hole was cleared with the client's clear-bonus flag.
+    pub cleared: bool,
+    /// Pang the server's bounds removed from the client's figures, kept for the record.
+    pub pang_clamped: u32,
+}
+
+impl RetailRewardContext {
+    /// One player's complete reward input.
+    #[must_use]
+    pub const fn input(
+        self,
+        hole_count: u8,
+        players: u8,
+        place: u8,
+        level: u8,
+        evidence: RetailRewardEvidence,
+    ) -> RetailRewardInput {
+        RetailRewardInput {
+            mode: self.mode,
+            course: self.course,
+            hole_count,
+            players,
+            place,
+            holes_reached: evidence.holes_reached,
+            level,
+            client_pang: evidence.client_pang as u64,
+            client_bonus_pang: evidence.client_bonus_pang as u64,
+            cleared: evidence.cleared,
+            shuffle: self.shuffle,
+            rates: self.rates,
+        }
+    }
 }
 
 /// One player's settled `retail-v1` reward.
@@ -223,8 +316,8 @@ fn clear_bonus_pang(input: RetailRewardInput) -> u64 {
 }
 
 fn pang(input: RetailRewardInput) -> (u64, u64) {
-    let course_rate = if input.course.pang_rate >= 1.0 {
-        input.course.pang_rate
+    let course_rate = if input.course.pang_rate() >= 1.0 {
+        input.course.pang_rate()
     } else {
         1.0
     };
@@ -312,11 +405,7 @@ mod tests {
     fn versus(players: u8, place: u8, holes: u8) -> RetailRewardInput {
         RetailRewardInput {
             mode: RetailRewardMode::Versus,
-            course: RetailCourseReward {
-                star_num: 1,
-                pang_rate: 1.0,
-                clear_bonus: 20,
-            },
+            course: RetailCourseReward::new(1, 1.0, 20),
             hole_count: holes,
             players,
             place,
@@ -388,7 +477,7 @@ mod tests {
     #[test]
     fn course_pang_rate_and_shuffle_compound() {
         let mut input = versus(2, 0, 3);
-        input.course.pang_rate = 1.1;
+        input.course = input.course.with_pang_rate(1.1);
         input.shuffle = true;
         input.client_bonus_pang = 0;
         // (500 × 1.1 × 1.1 − 500) = 105 in f32.
@@ -398,7 +487,7 @@ mod tests {
     #[test]
     fn a_course_rate_below_one_counts_as_one() {
         let mut input = versus(2, 0, 3);
-        input.course.pang_rate = 0.5;
+        input.course = input.course.with_pang_rate(0.5);
         assert_eq!(retail_reward_v1(input).bonus_pang, 30);
     }
 

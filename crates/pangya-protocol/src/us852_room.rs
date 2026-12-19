@@ -883,6 +883,10 @@ pub struct RetailPurchaseItem {
 /// licensed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetailPurchaseRequest {
+    /// The leading option byte is `1` for a rental (K4T `TBuyItem.Flag`,
+    /// `Defines/PangyaEnums.cs:813-823`; SuperSS `ShopItemRequest::option`,
+    /// `GAME/channel.cpp:5853`), zero for a purchase.
+    pub rental: bool,
     /// Requested line items.
     pub items: Vec<RetailPurchaseItem>,
 }
@@ -895,7 +899,7 @@ impl DecodePacket for RetailPurchaseRequest {
         profile: &CompatibilityProfile,
     ) -> Result<Self, PacketDecodeError> {
         check_decode_profile(profile, reader)?;
-        let _unknown = reader.u8()?;
+        let rental = reader.u8()? == 1;
         let count = usize::from(reader.u16_le()?);
         if count > MAX_RETAIL_PURCHASE_ITEMS {
             return Err(reader.invalid("purchase carries too many items"));
@@ -904,7 +908,7 @@ impl DecodePacket for RetailPurchaseRequest {
         for _ in 0..count {
             items.push(RetailPurchaseItem::decode(reader)?);
         }
-        Ok(Self { items })
+        Ok(Self { rental, items })
     }
 }
 
@@ -1014,8 +1018,10 @@ pub struct RetailSlotAssignItem {
     /// Rental length, zero for a permanent item; thirty days for a monthly caddie
     /// (`item_manager.cpp:477-488`).
     pub rental_days: u16,
-    /// Time flag: `2` (days) with a rental length, else zero.
+    /// Time flag: `2` (days) with a rental length, `6` for a rented part, else zero.
     pub time_flag: u8,
+    /// When a rented part's rental ends, Unix seconds; written as the `SYSTEMTIME` end date.
+    pub ends_at: Option<i64>,
 }
 
 /// Inventory slot assignment after a shop purchase, server opcode `0x00aa`.
@@ -1065,7 +1071,10 @@ impl EncodePacket for RetailInventorySlotAssign {
             writer.u16_le(item.rental_days);
             writer.u8(item.time_flag);
             writer.u16_le(item.quantity_after);
-            writer.bytes(&[0; 16]); // SYSTEMTIME end date
+            match item.ends_at {
+                Some(ends_at) => writer.bytes(&crate::packed_system_time(ends_at, 0)),
+                None => writer.bytes(&[0; 16]),
+            }
             writer.bytes(&[0; 9]); // UCC index
             if item.item_type_id == RETAIL_TICKET_REPORT_TYPE_ID {
                 writer.u16_le(0);

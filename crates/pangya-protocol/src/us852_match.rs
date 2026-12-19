@@ -448,6 +448,173 @@ impl EncodePacket for RetailHoleWeather {
     }
 }
 
+/// The Treasure Hunter meter, server opcode `0x0132`.
+///
+/// PacketDoc `gameservice/server/0132.ksy`: one `u32`, the points so far, which may pass the
+/// 1,000 the meter draws. SuperSS sends it as each hole is finished
+/// (`GAME/tourney_base.cpp:2066-2097`, `GAME/versus_base.cpp:4716-4746`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailTreasurePoints {
+    /// Points so far.
+    pub points: u32,
+}
+
+impl EncodePacket for RetailTreasurePoints {
+    const OPCODE: u16 = 0x0132;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.points);
+        Ok(())
+    }
+}
+
+/// Every course's Treasure Hunter point, server opcode `0x0131`.
+///
+/// PacketDoc `gameservice/server/0131.ksy`: a `u8` (SuperSS always writes 1), a `u8` count, then
+/// `{u8 course, u32 points}` each; the course select bar shows nothing below about 720 and is
+/// full at 1,000. Sent at login (SuperSS `GAME/login_task.cpp:146`, `PACKET/packet_func_sv.cpp:
+/// 5364-5381`; K4T `GameTools/PacketCreator.cs:193-196`, 21 U.S. courses).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailCourseTreasurePoints {
+    /// `(course, points)` for every course.
+    pub courses: Vec<(u8, u32)>,
+}
+
+impl EncodePacket for RetailCourseTreasurePoints {
+    const OPCODE: u16 = 0x0131;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = u8::try_from(self.courses.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "treasure courses",
+            actual: self.courses.len(),
+            maximum: usize::from(u8::MAX),
+        })?;
+        writer.u8(1);
+        writer.u8(count);
+        for (course, points) in &self.courses {
+            writer.u8(*course);
+            writer.u32_le(*points);
+        }
+        Ok(())
+    }
+}
+
+/// One drawn treasure item on the end-of-match screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailTreasureDrawn {
+    /// Whose item it is (the account's user id).
+    pub user_id: u32,
+    /// Item catalog id.
+    pub item_type_id: u32,
+    /// Units.
+    pub quantity: u16,
+}
+
+/// The Treasure Hunter draw shown at the end of a match, server opcode `0x0133`.
+///
+/// PacketDoc `gameservice/server/0133.ksy`: `u8` count, then `{u32 user, u32 item, u16
+/// quantity, u8}` each. A versus room shows every player's items, a tournament only the
+/// player's own; it is sent only when something was drawn. SuperSS writes the same 11 bytes
+/// (`GAME/versus_base.cpp:4874-4891`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailTreasureDraw {
+    /// Drawn items, in draw order.
+    pub items: Vec<RetailTreasureDrawn>,
+}
+
+impl EncodePacket for RetailTreasureDraw {
+    const OPCODE: u16 = 0x0133;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = u8::try_from(self.items.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "treasure items",
+            actual: self.items.len(),
+            maximum: usize::from(u8::MAX),
+        })?;
+        writer.u8(count);
+        for item in &self.items {
+            writer.u32_le(item.user_id);
+            writer.u32_le(item.item_type_id);
+            writer.u16_le(item.quantity);
+            writer.u8(0);
+        }
+        Ok(())
+    }
+}
+
+/// One treasure item filed into the player's inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailTreasureWon {
+    /// The player's user id.
+    pub user_id: u32,
+    /// Item catalog id.
+    pub item_type_id: u32,
+    /// Inventory row it went to.
+    pub inventory_id: u32,
+    /// Units granted.
+    pub quantity: u32,
+    /// Units on the row afterwards.
+    pub quantity_after: u32,
+}
+
+/// The player's own Treasure Hunter winnings, server opcode `0x0134`.
+///
+/// `u8` count, then 21 bytes each. PacketDoc `gameservice/server/0134.ksy` names `u32 user,
+/// u32 item, u32 inventory slot, u16 quantity` and seven unknown bytes; SuperSS writes the
+/// quantity as a `u32`, a zero byte, then the stack's count afterwards split as
+/// `after / 0x8000` and `after % 0x8000` (`GAME/game.cpp:2209-2269`). Always sent, even
+/// empty, and sorted by item id as PacketDoc notes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailTreasureWinnings {
+    /// Items won.
+    pub items: Vec<RetailTreasureWon>,
+}
+
+impl EncodePacket for RetailTreasureWinnings {
+    const OPCODE: u16 = 0x0134;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = u8::try_from(self.items.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "treasure winnings",
+            actual: self.items.len(),
+            maximum: usize::from(u8::MAX),
+        })?;
+        writer.u8(count);
+        let mut items = self.items.clone();
+        items.sort_by_key(|item| item.item_type_id);
+        for item in &items {
+            writer.u32_le(item.user_id);
+            writer.u32_le(item.item_type_id);
+            writer.u32_le(item.inventory_id);
+            writer.u32_le(item.quantity);
+            writer.u8(0);
+            writer.u16_le(u16::try_from(item.quantity_after / 0x8000).unwrap_or(u16::MAX));
+            writer.u16_le(u16::try_from(item.quantity_after % 0x8000).unwrap_or(0));
+        }
+        Ok(())
+    }
+}
+
 /// Hole wind, server opcode `0x005b`.
 ///
 /// Layout and units from SuperSS-Dev `GAME/versus_base.cpp:237-243` and
@@ -456,6 +623,9 @@ impl EncodePacket for RetailHoleWeather {
 pub struct RetailHoleWind {
     /// Zero-based wind strength: the client shows `strength + 1` metres, so `0..=8` is 1–9 m.
     pub strength: u8,
+    /// Set when a caddie wind card lowered `strength`; the client then shows the "blue" wind
+    /// (SuperSS `GAME/versus_base.cpp:238`).
+    pub card_calmed: bool,
     /// Wind bearing in 255ths of a turn (`0..255`), not degrees.
     pub direction: u16,
 }
@@ -470,7 +640,7 @@ impl EncodePacket for RetailHoleWind {
     ) -> Result<(), PacketEncodeError> {
         check_encode_profile(profile)?;
         writer.u8(self.strength);
-        writer.u8(0); // silent-wind flag
+        writer.u8(u8::from(self.card_calmed));
         writer.u16_le(self.direction);
         // 1 sets the value outright; 0 would add to the current wind.
         writer.u8(1);
@@ -578,6 +748,12 @@ impl EncodePacket for RetailTurnEnd {
     }
 }
 
+/// `ShotSyncData` display flag: the shot holed out (`acerto_hole`, bit 8 of SuperSS-Dev's
+/// `_stDisplay`, `TYPE/game_type.hpp:266-290`).
+pub const SHOT_DISPLAY_HOLED: u32 = 1 << 8;
+/// `ShotSyncData` display flag: the card's clear bonus is due (`clear_bonus`, bit 13).
+pub const SHOT_DISPLAY_CLEAR_BONUS: u32 = 1 << 13;
+
 /// Client-owned post-shot state submitted by Practice as client opcode `0x001b`.
 ///
 /// The full request is the packed 38-byte `ShotSyncData`; only fields needed to produce the
@@ -593,6 +769,13 @@ pub struct RetailPracticeShotSyncRequest {
     pub z: f32,
     /// Coarse lie outcome (`2` playable, `3` out of bounds, `4` holed, `5` unplayable).
     pub state: u8,
+    /// The client's cumulative Pang for the match so far (`ShotSyncData::pang`).
+    pub pang: u32,
+    /// The client's cumulative bonus Pang (`ShotSyncData::bonus_pang`).
+    pub bonus_pang: u32,
+    /// Display flags (`state_shot.display`); see [`SHOT_DISPLAY_HOLED`] and
+    /// [`SHOT_DISPLAY_CLEAR_BONUS`].
+    pub display_state: u32,
     /// Client shot-state bitfield returned by the server.
     pub shot_state: u32,
     /// Client-observed shot duration.
@@ -616,9 +799,9 @@ impl DecodePacket for RetailPracticeShotSyncRequest {
         let state = reader.u8()?;
         let _bunker = reader.u8()?;
         let _unknown = reader.u8()?;
-        let _pang = reader.u32_le()?;
-        let _bonus_pang = reader.u32_le()?;
-        let _display_state = reader.u32_le()?;
+        let pang = reader.u32_le()?;
+        let bonus_pang = reader.u32_le()?;
+        let display_state = reader.u32_le()?;
         let shot_state = reader.u32_le()?;
         let shot_time = reader.u16_le()?;
         let _grand_prix_penalty = reader.u8()?;
@@ -633,6 +816,9 @@ impl DecodePacket for RetailPracticeShotSyncRequest {
             x,
             z,
             state,
+            pang,
+            bonus_pang,
+            display_state,
             shot_state,
             shot_time,
         })
@@ -1148,16 +1334,88 @@ mod tests {
     }
 
     #[test]
+    fn course_treasure_points_list_each_course_in_five_bytes() {
+        let bytes = encode_packet_payload(
+            &RetailCourseTreasurePoints {
+                courses: vec![(0, 1_000), (20, 720)],
+            },
+            &profile(),
+        )
+        .expect("encode");
+        assert_eq!(bytes[..2], [1, 2]);
+        assert_eq!(bytes.len(), 2 + 2 * 5);
+        assert_eq!(&bytes[7..12], &[20, 0xd0, 0x02, 0, 0]);
+    }
+
+    #[test]
+    fn treasure_draw_and_winnings_have_the_reference_widths() {
+        let draw = encode_packet_payload(
+            &RetailTreasureDraw {
+                items: vec![RetailTreasureDrawn {
+                    user_id: 7,
+                    item_type_id: 0x1800_0000,
+                    quantity: 2,
+                }],
+            },
+            &profile(),
+        )
+        .expect("encode");
+        assert_eq!(draw.len(), 1 + 11);
+        let won = |item_type_id| RetailTreasureWon {
+            user_id: 7,
+            item_type_id,
+            inventory_id: 9,
+            quantity: 2,
+            quantity_after: 0x8003,
+        };
+        let winnings = encode_packet_payload(
+            &RetailTreasureWinnings {
+                items: vec![won(0x1800_0006), won(0x1800_0000)],
+            },
+            &profile(),
+        )
+        .expect("encode");
+        assert_eq!(winnings.len(), 1 + 2 * 21);
+        assert_eq!(
+            &winnings[5..9],
+            &0x1800_0000_u32.to_le_bytes(),
+            "sorted by item"
+        );
+        assert_eq!(&winnings[18..22], &[1, 0, 3, 0], "after split by 0x8000");
+        assert_eq!(
+            encode_packet_payload(&RetailTreasureWinnings::default(), &profile())
+                .expect("encode")
+                .as_slice(),
+            &[0]
+        );
+    }
+
+    #[test]
     fn wind_sets_rather_than_accumulates() {
         let payload = encode_packet_payload(
             &RetailHoleWind {
                 strength: 7,
+                card_calmed: false,
                 direction: 180,
             },
             &profile(),
         )
         .expect("encode");
         assert_eq!(payload.as_slice(), &[7, 0, 180, 0, 1]);
+    }
+
+    #[test]
+    fn a_card_calmed_wind_sets_the_blue_wind_flag() {
+        let payload = encode_packet_payload(
+            &RetailHoleWind {
+                strength: 5,
+                card_calmed: true,
+                direction: 9,
+            },
+            &profile(),
+        )
+        .expect("encode");
+        assert_eq!(payload.as_slice(), &[5, 1, 9, 0, 1]);
     }
 
     #[test]

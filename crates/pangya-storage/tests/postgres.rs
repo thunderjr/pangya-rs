@@ -25,6 +25,10 @@ use pangya_domain::{
     StrokeRosterOrder, Username, Weather, WindConditions,
 };
 use pangya_domain::{InventoryItemId, InventoryRemoval, InventoryRemovalKind};
+use pangya_domain::{
+    RetailCourseReward, RetailRewardContext, RetailRewardEvidence, RetailRewardMode,
+    RetailRewardRates, RetailStrokeTerms, RewardFormula,
+};
 use pangya_login::{generate_handover, parse_handover};
 use pangya_storage::{MIGRATOR, PgRepository, migrate};
 use sqlx::PgPool;
@@ -3368,6 +3372,259 @@ async fn a_quit_after_finishing_the_card_keeps_its_score_and_earns_nothing(pool:
             .execute(&pool)
             .await;
     assert!(mutated.is_err(), "settled rows stay immutable");
+}
+
+fn retail_context(mode: RetailRewardMode) -> RetailRewardContext {
+    RetailRewardContext {
+        mode,
+        course: RetailCourseReward::new(1, 1.0, 20),
+        shuffle: false,
+        rates: RetailRewardRates::default(),
+        card_field: 1,
+    }
+}
+
+fn retail_evidence(holes: u8, pang: u32, bonus: u32) -> RetailRewardEvidence {
+    RetailRewardEvidence {
+        holes_reached: holes,
+        client_pang: pang,
+        client_bonus_pang: bonus,
+        cleared: false,
+        pang_clamped: 0,
+    }
+}
+
+/// `retail-v1` solo: Practice keeps a third of the client's Pang and pays one experience per
+/// hole; the inputs and the clamp are kept, and a replay pays nothing twice.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn retail_solo_commit_pays_the_reference_reward_once_and_records_its_inputs(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_account(account("RetailSolo", Some("RetailSolo")))
+        .await
+        .expect("account");
+    let begin = solo_begin(player.account.id).with_reward_formula(RewardFormula::RetailV1);
+    repository.begin_solo(begin.clone()).await.expect("begin");
+    assert_eq!(
+        repository.begin_solo(begin.clone()).await,
+        Ok(BeginSoloMatchOutcome::Existing)
+    );
+    let legacy_replay = solo_begin(player.account.id);
+    assert!(
+        repository.begin_solo(legacy_replay).await.is_ok(),
+        "a new match"
+    );
+    repository
+        .mark_solo_in_game(solo_mark(&begin))
+        .await
+        .expect("in game");
+    let evidence = RetailRewardEvidence {
+        pang_clamped: 900,
+        ..retail_evidence(1, 300, 60)
+    };
+    assert_eq!(
+        repository.commit_solo_hole(solo_commit(&begin, 3)).await,
+        Err(MatchRepositoryError::InputDrift),
+        "a retail-v1 match needs its evidence"
+    );
+    let commit = solo_commit(&begin, 3).with_retail(
+        retail_context(RetailRewardMode::Practice { hole_repeat: false }),
+        evidence,
+    );
+    let result = repository.commit_solo_hole(commit).await.expect("commit");
+    // A third of 300 and of 60; one hole.
+    assert_eq!((result.pang_reward(), result.experience_reward()), (120, 1));
+    assert_eq!(repository.commit_solo_hole(commit).await, Ok(result));
+    let (formula,): (String,) = sqlx::query_as("SELECT reward_formula FROM matches WHERE id = $1")
+        .bind(begin.match_id().get())
+        .fetch_one(&pool)
+        .await
+        .expect("formula");
+    assert_eq!(formula, "retail-v1");
+    let reasons: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT reason, delta FROM currency_ledger WHERE match_id = $1 \
+         UNION ALL SELECT reason, delta FROM progression_ledger WHERE match_id = $1 ORDER BY 2",
+    )
+    .bind(begin.match_id().get())
+    .fetch_all(&pool)
+    .await
+    .expect("ledgers");
+    assert_eq!(
+        reasons,
+        [("retail-v1".to_owned(), 1), ("retail-v1".to_owned(), 120)]
+    );
+    let row: (String, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT reward_mode, client_pang, client_bonus_pang, pang_clamped, paid_pang, \
+                paid_experience FROM match_player_rewards WHERE match_id = $1",
+    )
+    .bind(begin.match_id().get())
+    .fetch_one(&pool)
+    .await
+    .expect("reward record");
+    assert_eq!(row, ("practice".to_owned(), 300, 60, 900, 120, 1));
+}
+
+/// `retail-v1` stroke: a finisher is paid by the formula, a quitter nothing, and a zero
+/// experience reward (here: no hole reached) is a valid settlement with no ledger row.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn retail_stroke_commit_pays_finishers_and_records_quitters_at_zero(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_account(account("RetailStrokeA", Some("RetailStrokeA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("RetailStrokeB", Some("RetailStrokeB")))
+        .await
+        .expect("second account");
+    let begin = stroke_begin(first.account.id, second.account.id)
+        .with_reward_formula(RewardFormula::RetailV1);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let commit = CommitStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        begin.config(),
+        [
+            StrokePlayerCommit::new(
+                begin.participants()[0],
+                2,
+                StrokePlace::First,
+                StrokeCompletion::Holed,
+            )
+            .expect("winner"),
+            StrokePlayerCommit::new(
+                begin.participants()[1],
+                0,
+                StrokePlace::Second,
+                StrokeCompletion::GiveUp,
+            )
+            .expect("quitter"),
+        ],
+    )
+    .expect("commit")
+    .with_retail(RetailStrokeTerms {
+        context: retail_context(RetailRewardMode::Versus),
+        evidence: [
+            retail_evidence(1, 200, 0),
+            retail_evidence(1, 150, 0),
+            RetailRewardEvidence::default(),
+            RetailRewardEvidence::default(),
+        ],
+    });
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("settle");
+    // (int)(2 players × 1 hole × 1.1 stars) = 2; the client's 200 Pang as reported.
+    let winner = result.players()[0];
+    assert_eq!((winner.pang_reward(), winner.experience_reward()), (200, 2));
+    let quitter = result.players()[1];
+    assert_eq!((quitter.pang_reward(), quitter.experience_reward()), (0, 0));
+    assert_eq!(repository.commit_stroke_match(commit).await, Ok(result));
+    let records: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT pang, paid_pang, paid_experience FROM match_player_rewards \
+         WHERE match_id = $1 ORDER BY place",
+    )
+    .bind(begin.match_id().get())
+    .fetch_all(&pool)
+    .await
+    .expect("reward records");
+    assert_eq!(records, [(200, 200, 2), (150, 0, 0)]);
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM course_records")
+        .fetch_one(&pool)
+        .await
+        .expect("record count");
+    assert_eq!(records, 1, "a retail-v1 finisher keeps a course record");
+
+    // No hole reached: zero experience is a valid retail-v1 settlement.
+    let begin = stroke_begin(first.account.id, second.account.id)
+        .with_reward_formula(RewardFormula::RetailV1);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let commit = CommitStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        begin.config(),
+        [
+            StrokePlayerCommit::new(
+                begin.participants()[0],
+                3,
+                StrokePlace::First,
+                StrokeCompletion::Holed,
+            )
+            .expect("first"),
+            StrokePlayerCommit::new(
+                begin.participants()[1],
+                4,
+                StrokePlace::Second,
+                StrokeCompletion::StrokeCap,
+            )
+            .expect("second"),
+        ],
+    )
+    .expect("commit")
+    .with_retail(RetailStrokeTerms {
+        context: retail_context(RetailRewardMode::Versus),
+        evidence: [
+            retail_evidence(0, 0, 0),
+            retail_evidence(0, 0, 0),
+            RetailRewardEvidence::default(),
+            RetailRewardEvidence::default(),
+        ],
+    });
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("zero settle");
+    assert!(
+        result
+            .players()
+            .iter()
+            .all(|player| player.pang_reward() == 0 && player.experience_reward() == 0)
+    );
+    let ledgers: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM currency_ledger WHERE match_id = $1) + \
+                (SELECT count(*) FROM progression_ledger WHERE match_id = $1)",
+    )
+    .bind(begin.match_id().get())
+    .fetch_one(&pool)
+    .await
+    .expect("ledgers");
+    assert_eq!(ledgers, 0);
+}
+
+/// The relaxed table check still leaves the legacy formulas exact: a zero stroke-two-v1 reward
+/// is refused by the per-formula trigger.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn legacy_formulas_still_refuse_a_zero_finisher_reward(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_account(account("LegacyZeroA", Some("LegacyZeroA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("LegacyZeroB", Some("LegacyZeroB")))
+        .await
+        .expect("second account");
+    let begin = stroke_begin(first.account.id, second.account.id);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    let refused = sqlx::query(
+        "UPDATE match_players SET strokes = 2, score = 0, place = 1, completion = 'holed', \
+                pang_reward = 0, experience_reward = 0, pang_balance_after = 0, \
+                experience_balance_after = 0 \
+         WHERE match_id = $1 AND participant_order = 0",
+    )
+    .bind(begin.match_id().get())
+    .execute(&pool)
+    .await;
+    assert!(refused.is_err());
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -8341,4 +8598,59 @@ async fn system_mail_is_sent_once_and_a_pang_pouch_claims_as_pang(pool: PgPool) 
     .execute(&pool)
     .await;
     assert!(forged.is_err());
+}
+
+/// Issues #5/#90: a course's treasure point regrows 50 every 30 minutes up to 1,000 when read,
+/// and a game spends one from the regrown value while keeping the partial period.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn course_treasure_points_regrow_when_read_and_spend_one_per_game(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    sqlx::query(
+        "UPDATE course_treasure_points SET points = 900, \
+         updated_at = now() - interval '65 minutes' WHERE course = 3",
+    )
+    .execute(&pool)
+    .await
+    .expect("age course 3");
+    sqlx::query("UPDATE course_treasure_points SET points = 0 WHERE course = 4")
+        .execute(&pool)
+        .await
+        .expect("empty course 4");
+    let courses = repository.course_treasure_points().await.expect("courses");
+    assert_eq!(courses.len(), 21);
+    assert_eq!(
+        courses[3],
+        (3, 1_000),
+        "two periods regrew 100, capped at 1,000"
+    );
+    assert_eq!(courses[4], (4, 0));
+    repository
+        .spend_course_treasure_point(3)
+        .await
+        .expect("spend");
+    repository
+        .spend_course_treasure_point(4)
+        .await
+        .expect("spend at zero");
+    assert_eq!(repository.course_treasure_point(3).await.expect("3"), 999);
+    assert_eq!(
+        repository.course_treasure_point(4).await.expect("4"),
+        0,
+        "never below zero"
+    );
+    let anchor_minutes: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - updated_at)::float8 / 60 \
+         FROM course_treasure_points WHERE course = 3",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("anchor");
+    assert!(
+        (4.0..6.5).contains(&anchor_minutes),
+        "the anchor moved by the two whole periods: {anchor_minutes}"
+    );
+    assert_eq!(
+        repository.course_treasure_point(99).await.expect("absent"),
+        1_000
+    );
 }
