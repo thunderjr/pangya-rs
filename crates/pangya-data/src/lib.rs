@@ -1370,6 +1370,30 @@ impl Catalog {
         Some(slots)
     }
 
+    /// Pang one rental of a part costs, for seven days; `None` when the part is not rentable.
+    ///
+    /// `valor_rental` is the second-to-last `u32` of a `Part.iff` record in both client
+    /// generations: SuperSS-Dev `IFF::Part` ends `valor_rental, ul_unknown3`
+    /// (`Projeto IOCP/TYPE/data_iff.h:368-369`), K4T `RentPang, Un4` (`Data/Part.cs:46-47`).
+    /// Measured on the U.S. tables: offset 516 of 524 and 536 of 544; "Blue Cowboy Hat"
+    /// (`0x08000802`) rents for 15,400 in both.
+    #[must_use]
+    pub fn part_rental_price(&self, type_id: ItemTypeId) -> Option<u32> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::CharacterPart, type_id)?;
+        let width = record_width(record);
+        if !matches!(
+            width,
+            CLIENT_PART_RECORD_BYTES | CLIENT_PAK_PART_RECORD_BYTES
+        ) {
+            return None;
+        }
+        let price = le_u32(&record.opaque, width - 8 - (CLIENT_TYPE_ID_OFFSET + 4)).ok()?;
+        (price > 0).then_some(price)
+    }
+
     /// Returns what kind of card `type_id` is, its rarity and the book it belongs to.
     ///
     /// Only the U.S. `Card.iff` layout is read (336-byte records, measured against the shipped
