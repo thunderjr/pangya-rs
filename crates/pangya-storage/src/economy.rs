@@ -1085,6 +1085,21 @@ impl EconomyRepository for PgRepository {
         Box::pin(self.observed(self.change_card_slot_economy(request)))
     }
 
+    fn use_special_card(
+        &self,
+        request: pangya_domain::SpecialCardUse,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<pangya_domain::SpecialCardUsed>, EconomyError>>
+    {
+        Box::pin(self.observed(self.use_special_card_economy(request)))
+    }
+
+    fn active_special_cards(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::ActiveSpecialCard>, EconomyError>> {
+        Box::pin(self.observed(self.active_special_cards_economy(account_id)))
+    }
+
     fn open_card_pack(
         &self,
         request: pangya_domain::CardPackOpen,

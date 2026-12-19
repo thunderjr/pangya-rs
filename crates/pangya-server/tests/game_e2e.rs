@@ -12339,6 +12339,12 @@ const CARD_BOOK_TWO: u32 = 0x7c40_0000;
 /// (one of each rarity) and one book-two caddie card, laid out as the U.S. `Card.iff` is: 336-byte
 /// records, rarity at 0x98, volume at 330.
 fn card_catalog(tag: &str) -> Catalog {
+    card_catalog_with(tag, &[])
+}
+
+/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`, written
+/// where the U.S. `Card.iff` keeps them.
+fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
     let base = std::env::temp_dir().join(format!("pangya-e2e-cards-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("temp");
@@ -12391,6 +12397,15 @@ fn card_catalog(tag: &str) -> Catalog {
     ];
     for (rarity, type_id) in CARDS_BOOK_ONE.into_iter().enumerate() {
         cards.push(card(type_id, u8::try_from(rarity).expect("rarity"), 1));
+    }
+    for &(type_id, effect, amount, minutes) in specials {
+        let mut row = card(type_id, 0, 0);
+        let at = pangya_data::CLIENT_CARD_EFFECT_OFFSET;
+        row[at..at + 2].copy_from_slice(&effect.to_le_bytes());
+        row[at + 2..at + 4].copy_from_slice(&amount.to_le_bytes());
+        let at = pangya_data::CLIENT_CARD_MINUTES_OFFSET;
+        row[at..at + 2].copy_from_slice(&minutes.to_le_bytes());
+        cards.push(row);
     }
     manifest += &stat_client_table(
         &base,
@@ -12975,6 +12990,175 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
     }
     drop(visitor);
     drop(host);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Issues #5/#90: special cards (`0x00BD`) pay experience or Pang at once, or start a timed
+/// effect that a second use of the same card extends; each answers SuperSS's `0x0160`, a replayed
+/// frame uses nothing twice, a card not owned or not special is refused, and the running effect
+/// is listed in the next login's `0x0137`.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool) {
+    const EXPERIENCE_CARD: u32 = 0x7c80_0000;
+    const PANG_CARD: u32 = 0x7c80_0009;
+    const PANG_RATE_CARD: u32 = 0x7c80_0003;
+    let owner = create_account(&pool, "SpecialCards", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    sqlx::query("UPDATE profiles SET pang = 100, experience = 7 WHERE account_id = $1")
+        .bind(account.get())
+        .execute(&pool)
+        .await
+        .expect("balances");
+    for (type_id, key) in [
+        (EXPERIENCE_CARD, "e2e.special.exp"),
+        (PANG_CARD, "e2e.special.pang"),
+        (PANG_RATE_CARD, "e2e.special.rate1"),
+        (PANG_RATE_CARD, "e2e.special.rate2"),
+    ] {
+        sqlx::query(
+            "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+             VALUES ($1, $2, $3, 1, 'card')",
+        )
+        .bind(account.get())
+        .bind(i64::from(type_id))
+        .bind(key)
+        .execute(&pool)
+        .await
+        .expect("card row");
+    }
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            card_catalog_with(
+                "special",
+                &[
+                    (EXPERIENCE_CARD, 1, 25, 0),
+                    (PANG_CARD, 4, 2000, 0),
+                    (PANG_RATE_CARD, 2, 10, 120),
+                ],
+            ),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("special card service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _, equipped) =
+        connect_retail_cards(&pool, address, account, "SpecialCards").await;
+    assert_eq!(equipped, vec![0, 0], "nothing running yet");
+
+    // Experience card: 0x0160 success with zero dates. 7 + 25 passes Rookie F's 30, so 0x010F
+    // announces level 1, then 0x01D9 carries level 1 and the 2 experience within it.
+    send_packet(&mut stream, key, 3, 0x00bd, &EXPERIENCE_CARD.to_le_bytes()).await;
+    let (opcode, used) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0160);
+    assert_eq!(used.len(), 62);
+    assert_eq!(&used[0..4], &[0; 4]);
+    assert_eq!(&used[8..12], &EXPERIENCE_CARD.to_le_bytes());
+    assert_eq!(&used[28..60], &[0; 32], "an instant card has no dates");
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x010f, vec![0, 0, 0, 0, 1, 1])
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01d9, vec![1, 0, 0, 0, 2, 0, 0, 0])
+    );
+    // Replaying the frame uses nothing twice.
+    send_packet(&mut stream, key, 3, 0x00bd, &EXPERIENCE_CARD.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0160);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x010f);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01d9);
+
+    // Pang card: 0x0160, then the balance in 0x00C8.
+    send_packet(&mut stream, key, 4, 0x00bd, &PANG_CARD.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0160);
+    let (opcode, pang) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(&pang[0..8], &2100_u64.to_le_bytes());
+
+    // A timed card starts its effect, and the same card again extends it by its minutes.
+    send_packet(&mut stream, key, 5, 0x00bd, &PANG_RATE_CARD.to_le_bytes()).await;
+    let (opcode, first) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, &first[0..4]), (0x0160, &[0_u8; 4][..]));
+    assert_ne!(&first[28..44], &[0; 16], "a timed card has a start date");
+    send_packet(&mut stream, key, 6, 0x00bd, &PANG_RATE_CARD.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0160);
+    let minutes: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM expires_at - started_at)::float8 / 60 \
+         FROM special_card_effects WHERE account_id = $1 AND effect = 2",
+    )
+    .bind(account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("effect");
+    assert!(
+        (minutes - 240.0).abs() < 1.0,
+        "two uses run 240 minutes, got {minutes}"
+    );
+
+    // No card left, and a card that is not special, are refused with SuperSS's codes.
+    send_packet(&mut stream, key, 7, 0x00bd, &PANG_RATE_CARD.to_le_bytes()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0160, 0x0550_0352_u32.to_le_bytes().to_vec())
+    );
+    send_packet(
+        &mut stream,
+        key,
+        8,
+        0x00bd,
+        &CARDS_BOOK_ONE[0].to_le_bytes(),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0160, 0x0550_0354_u32.to_le_bytes().to_vec())
+    );
+
+    let (pang, experience, rank): (i64, i64, i32) =
+        sqlx::query_as("SELECT pang, experience, rank::int4 FROM profiles WHERE account_id = $1")
+            .bind(account.get())
+            .fetch_one(&pool)
+            .await
+            .expect("profile");
+    assert_eq!((pang, experience, rank), (2100, 32, 1));
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM inventory_items WHERE account_id = $1 AND inventory_class = 'card'",
+    )
+    .bind(account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("cards");
+    assert_eq!(left, 0, "every card was used once");
+    drop(stream);
+
+    // The next login lists the running effect: kind 2, effect and amount, both dates.
+    let (stream, _, _, equipped) =
+        connect_retail_cards(&pool, address, account, "SpecialCards").await;
+    assert_eq!(u16::from_le_bytes([equipped[0], equipped[1]]), 1);
+    let entry = &equipped[2..67];
+    assert_eq!(&entry[4..8], &PANG_RATE_CARD.to_le_bytes());
+    assert_eq!(&entry[16..20], &2_u32.to_le_bytes());
+    assert_eq!(&entry[20..24], &10_u32.to_le_bytes());
+    assert_ne!(&entry[28..44], &[0; 16]);
+    assert_ne!(&entry[44..60], &[0; 16]);
+    assert_eq!(&entry[60..64], &2_u32.to_le_bytes());
+    drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }

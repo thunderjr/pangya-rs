@@ -57,7 +57,9 @@ pub fn match_statistics_delta(
         completion,
         StrokeCompletion::Disconnect | StrokeCompletion::TurnTimeout
     ));
-    let holes = if is_direct_forfeit(completion) {
+    // A quitter who had already finished the card keeps its holes and score, as SuperSS saves
+    // a quitter's score (`GAME/game.cpp:1329`).
+    let holes = if is_direct_forfeit(completion) && player.score().is_none() {
         0
     } else {
         u32::from(holes)
@@ -294,6 +296,15 @@ mod tests {
             StrokeCompletion::Holed,
             Some(0)
         )));
+    }
+
+    #[test]
+    fn a_quitter_who_finished_the_card_keeps_its_holes_and_score() {
+        let quit = match_statistics_delta(&player(11, StrokeCompletion::GiveUp, Some(-1)), 3, None);
+        assert_eq!(
+            (quit.games_quit, quit.holes, quit.score, quit.strokes),
+            (1, 3, -1, 11)
+        );
     }
 
     #[test]
