@@ -166,6 +166,8 @@ pub enum LobbyRoomCommand {
     SetReady(bool),
     /// Broadcast validated chat.
     Chat(ChatText),
+    /// Send a message to the caller's own team (client `0x0054`).
+    TeamChat(Vec<u8>),
     /// Broadcast a durable retail equipment change to every room member.
     EquipmentAnnounce(pangya_protocol::RetailEquipmentAnnounce),
     /// Add the caller's Treasure Hunter bonus to the room's versus meter.
@@ -1649,6 +1651,10 @@ impl LobbyRegistry {
                 .map(LobbyRouteResult::Snapshot),
             LobbyRoomCommand::Chat(text) => handle
                 .chat(connection_id, text)
+                .await
+                .map(|()| LobbyRouteResult::ChatAccepted),
+            LobbyRoomCommand::TeamChat(message) => handle
+                .team_chat(connection_id, message)
                 .await
                 .map(|()| LobbyRouteResult::ChatAccepted),
             LobbyRoomCommand::SaleShop(command) => handle

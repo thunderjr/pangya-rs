@@ -3096,12 +3096,19 @@ impl PlayerRepository for PgRepository {
         Box::pin(self.observed(self.send_mail_inner(mail)))
     }
 
+    fn send_system_mail(
+        &self,
+        mail: pangya_domain::SystemMail,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MailSendCommit, RepositoryError>> {
+        Box::pin(self.observed(self.send_system_mail_inner(mail)))
+    }
+
     fn claim_mail(
         &self,
         account_id: AccountId,
         mail_id: i64,
         definitions: Vec<pangya_domain::ItemDefinition>,
-    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::MailClaimedItem>, RepositoryError>> {
+    ) -> RepositoryFuture<'_, Result<pangya_domain::MailClaim, RepositoryError>> {
         Box::pin(self.observed(self.claim_mail_inner(account_id, mail_id, definitions)))
     }
 

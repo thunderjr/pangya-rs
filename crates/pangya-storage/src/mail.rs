@@ -9,14 +9,15 @@
 use super::*;
 use pangya_domain::{
     ItemDefinition, MAILS_PER_PAGE, MAX_MAIL_ATTACHMENTS, MAX_MAIL_MESSAGE_BYTES, MAX_UNREAD_MAILS,
-    MailAttachment, MailClaimedItem, MailDetail, MailKind, MailSend, MailSendCommit, MailSummary,
-    MailboxPage,
+    MailAttachment, MailClaim, MailClaimedItem, MailDetail, MailKind, MailSend, MailSendCommit,
+    MailSummary, MailboxPage, PANG_POUCH, SystemMail,
 };
 
 const fn mail_kind_text(kind: MailKind) -> &'static str {
     match kind {
         MailKind::Letter => "letter",
         MailKind::Gift => "gift",
+        MailKind::System => "system",
     }
 }
 
@@ -245,6 +246,7 @@ impl PgRepository {
             || mail.sender_name.is_empty()
             || (mail.kind == MailKind::Letter && mail.escrow.len() != mail.attachments.len())
             || (mail.kind == MailKind::Gift && !mail.escrow.is_empty())
+            || mail.kind == MailKind::System
             || mail.attachments.iter().any(|item| item.quantity == 0)
             || mail
                 .escrow
@@ -364,12 +366,91 @@ impl PgRepository {
         })
     }
 
+    /// Delivers a mail from the server itself (issue #125): no sender, nothing paid. A
+    /// replayed `operation_id` returns the original mail rather than sending a second one.
+    pub(crate) async fn send_system_mail_inner(
+        &self,
+        mail: SystemMail,
+    ) -> Result<MailSendCommit, RepositoryError> {
+        if mail.message.len() > MAX_MAIL_MESSAGE_BYTES
+            || mail.attachments.is_empty()
+            || mail.attachments.len() > MAX_MAIL_ATTACHMENTS
+            || mail.sender_name.is_empty()
+            || mail.attachments.iter().any(|item| item.quantity == 0)
+        {
+            return Err(RepositoryError::CorruptData);
+        }
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 7))")
+            .bind(mail.operation_id.get())
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?;
+        if let Some(row) =
+            sqlx::query("SELECT id, recipient_account_id, kind FROM mails WHERE operation_id = $1")
+                .bind(mail.operation_id.get())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?
+        {
+            let recipient: i64 = row
+                .try_get("recipient_account_id")
+                .map_err(repository_db_error)?;
+            let kind: String = row.try_get("kind").map_err(repository_db_error)?;
+            if recipient != mail.recipient.get() || kind != mail_kind_text(MailKind::System) {
+                return Err(RepositoryError::CorruptData);
+            }
+            let mail_id = row.try_get("id").map_err(repository_db_error)?;
+            transaction.commit().await.map_err(repository_db_error)?;
+            return Ok(MailSendCommit {
+                mail_id,
+                sender_pang: 0,
+                replayed: true,
+                escrowed: Vec::new(),
+            });
+        }
+        lock_active_account(&mut transaction, mail.recipient).await?;
+        let mail_id: i64 = sqlx::query_scalar(
+            "INSERT INTO mails (operation_id, recipient_account_id, sender_account_id, \
+                 sender_name, kind, message, pang_cost, sender_pang_after) \
+             VALUES ($1, $2, NULL, $3, $4, $5, 0, 0) RETURNING id",
+        )
+        .bind(mail.operation_id.get())
+        .bind(mail.recipient.get())
+        .bind(&mail.sender_name)
+        .bind(mail_kind_text(MailKind::System))
+        .bind(&mail.message)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        for (slot, attachment) in mail.attachments.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO mail_attachments (mail_id, slot, item_type_id, quantity) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(mail_id)
+            .bind(i16::try_from(slot).map_err(|_| RepositoryError::CorruptData)?)
+            .bind(i64::from(attachment.item_type_id.get()))
+            .bind(i32::try_from(attachment.quantity).map_err(|_| RepositoryError::CorruptData)?)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_db_error)?;
+        }
+        transaction.commit().await.map_err(repository_db_error)?;
+        Ok(MailSendCommit {
+            mail_id,
+            sender_pang: 0,
+            replayed: false,
+            escrowed: Vec::new(),
+        })
+    }
+
     pub(crate) async fn claim_mail_inner(
         &self,
         account_id: AccountId,
         mail_id: i64,
         definitions: Vec<ItemDefinition>,
-    ) -> Result<Vec<MailClaimedItem>, RepositoryError> {
+    ) -> Result<MailClaim, RepositoryError> {
         let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
         lock_active_account(&mut transaction, account_id).await?;
         let owned: Option<i64> = sqlx::query_scalar(
@@ -395,12 +476,35 @@ impl PgRepository {
             return Err(RepositoryError::NotFound);
         }
         let mut claimed = Vec::with_capacity(rows.len());
+        let mut pang_balance = None;
         for row in &rows {
             let attachment_id: i64 = row.try_get("id").map_err(repository_db_error)?;
             let attachment = attachment_from_row(
                 row.try_get("item_type_id").map_err(repository_db_error)?,
                 row.try_get("quantity").map_err(repository_db_error)?,
             )?;
+            if attachment.item_type_id == PANG_POUCH {
+                // A Pang Pouch is Pang, not an item (SuperSS-Dev `item_manager::addItem`,
+                // `Game Server/GAME/item_manager.cpp:1597-1617`).
+                let balance: i64 = sqlx::query_scalar(
+                    "UPDATE profiles SET pang = pang + $2, updated_at = now() \
+                     WHERE account_id = $1 RETURNING pang",
+                )
+                .bind(account_id.get())
+                .bind(i64::from(attachment.quantity))
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?
+                .ok_or(RepositoryError::CorruptData)?;
+                sqlx::query("UPDATE mail_attachments SET claimed_at = now() WHERE id = $1")
+                    .bind(attachment_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                pang_balance =
+                    Some(u64::try_from(balance).map_err(|_| RepositoryError::CorruptData)?);
+                continue;
+            }
             let definition = definitions
                 .iter()
                 .find(|definition| definition.type_id == attachment.item_type_id)
@@ -426,7 +530,10 @@ impl PgRepository {
             claimed.push(item);
         }
         transaction.commit().await.map_err(repository_db_error)?;
-        Ok(claimed)
+        Ok(MailClaim {
+            items: claimed,
+            pang_balance,
+        })
     }
 }
 
