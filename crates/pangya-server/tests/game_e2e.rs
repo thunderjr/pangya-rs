@@ -505,6 +505,7 @@ fn retail_economy_service_with_catalog(
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             metrics,
         )
@@ -543,6 +544,7 @@ fn economy_service_with(
                 economy,
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             metrics,
         )
@@ -667,6 +669,7 @@ fn solo_service(
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             metrics,
         )
@@ -726,6 +729,7 @@ fn stroke_service_with_deadlines(
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             metrics,
         )
@@ -753,6 +757,7 @@ fn game_service_with_policy(
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             metrics,
         )
@@ -1931,6 +1936,7 @@ async fn login_bearer_to_game_snapshot_catalog_segments_and_channel_is_real_db(p
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             metrics.clone(),
         )
@@ -4834,6 +4840,7 @@ async fn game_m6_shutdown_replacement_retains_the_only_cleanup_claim(pool: PgPoo
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             metrics.clone(),
         )
@@ -6428,6 +6435,7 @@ async fn game_m7_economy_command_deadline_reports_timeout_without_persisting(poo
                 }),
                 login_bonus: None,
                 retail_bootstrap: false,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -6502,6 +6510,7 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
                     calendar_days: 30,
                 }),
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             metrics.clone(),
         )
@@ -7603,6 +7612,7 @@ async fn game_retail_offline_note_encrypted_write_failure_retries_after_lease(po
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             delivery_observation.clone(),
         )
@@ -7726,6 +7736,7 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8194,6 +8205,7 @@ async fn game_retail_social_rate_limit_closes_without_partial_delivery(pool: PgP
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8249,6 +8261,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8593,6 +8606,7 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8879,6 +8893,7 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9265,6 +9280,7 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9429,6 +9445,192 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
     send_packet(&mut stream, key, 11, 0x0006, &[0; 239]).await;
     let _ = drain_available(&mut stream, key, Duration::from_millis(600)).await;
     assert_eq!(mana(pool.clone()).await, 2, "spent once");
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// A Practice card under `retail-v1`: the client's shot-sync Pang is bounded and the clamp
+/// recorded, and the card pays SuperSS's Practice reward (`GAME/practice.cpp:94-115, 277-301`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_practice_settles_retail_v1_with_bounded_client_pang(pool: PgPool) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
+        .expect("one-hole course");
+    let account = create_account(&pool, "RewardHost", 1, 0x1000_0000).await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(2),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: None,
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: Some(pangya_game::RetailRewardConfig::default()),
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail match service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RewardHost".to_vec(),
+            user_id: u32::try_from(account.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    let (character_id, clubset_id): (i64, i64) = sqlx::query_as(
+        "SELECT character_id, COALESCE(club_item_id, 0) FROM equipment_sets WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("equipped practice items");
+
+    // Room create carries the artifact in its trailing four bytes.
+    let mut writer = pangya_protocol::PacketWriter::default();
+    writer.u8(0);
+    writer.u32_le(30_000);
+    writer.u32_le(600_000);
+    writer.u8(1);
+    writer.u8(0x13);
+    writer.u8(1);
+    writer.u8(1);
+    writer.bytes(&[0; 5]);
+    writer.pstring(b"Odd Wind", 64).expect("name");
+    writer.pstring(b"", 64).expect("password");
+    send_packet(&mut stream, key, 3, 0x0008, &writer.into_inner()).await;
+    let (opcode, _created) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0049, "room created");
+    let _census = receive_packet(&mut stream, key).await;
+
+    let mut practice_start = pangya_protocol::PacketWriter::default();
+    practice_start.u8(7);
+    practice_start.u32_le(u32::try_from(character_id).expect("character id"));
+    practice_start.u32_le(0);
+    practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
+    practice_start.u32_le(0);
+    send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
+    let start: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+        .await
+        .into_iter()
+        .map(|(opcode, _)| opcode)
+        .collect();
+    assert!(start.contains(&0x0052), "match plan in {start:04x?}");
+
+    send_packet(&mut stream, key, 5, 0x0011, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
+    let (opcode, wind) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x005b, "wind");
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
+    let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0053, "hole intro");
+    let connection_id = u32::from_le_bytes(
+        hole_intro[..4]
+            .try_into()
+            .expect("hole intro connection ID"),
+    );
+    for _ in 0..3 {
+        assert_eq!(receive_packet(&mut stream, key).await.0, 0x0115);
+    }
+    let mut shot = vec![0, 0];
+    shot.extend_from_slice(&[1; 77]);
+    send_packet(&mut stream, key, 6, 0x0012, &shot).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0055);
+    let mut sync = pangya_protocol::PacketWriter::default();
+    sync.u32_le(connection_id);
+    sync.f32_le(1.0);
+    sync.f32_le(0.0);
+    sync.f32_le(1.0);
+    sync.bytes(&[2, 0, 0]);
+    // 9 000 Pang in one sync: the 4 000 step, then the one-hole 1 500 cap.
+    sync.u32_le(9000);
+    sync.u32_le(0);
+    sync.u32_le(pangya_protocol::SHOT_DISPLAY_HOLED | pangya_protocol::SHOT_DISPLAY_CLEAR_BONUS);
+    sync.u32_le(0);
+    sync.u16_le(10);
+    sync.u8(0);
+    send_packet(&mut stream, key, 7, 0x001b, &sync.into_inner()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x006e);
+    send_packet(&mut stream, key, 8, 0x001c, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
+    send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    // The Treasure Hunter meter (`0x0132`) precedes the finish.
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0132);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0065);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0066, "settled");
+    let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
+
+    let (formula,): (String,) = sqlx::query_as(
+        "SELECT reward_formula FROM matches m JOIN match_players mp ON mp.match_id = m.id \
+         WHERE mp.account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("match");
+    assert_eq!(formula, "retail-v1");
+    let row: (i64, i64, i64, bool, i16, i64, i64) = sqlx::query_as(
+        "SELECT client_pang, client_bonus_pang, pang_clamped, cleared, holes_reached, \
+                paid_pang, paid_experience FROM match_player_rewards WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("reward record");
+    // Practice keeps a third: 1 500 / 3 = 500 Pang, and a third of the Blue Moon clear bonus
+    // (50 x 1 hole / 2 = 25), 8; one experience for the hole.
+    assert_eq!(row, (1500, 0, 7500, true, 1, 508, 1));
+    let (pang, experience): (i64, i64) =
+        sqlx::query_as("SELECT pang, experience FROM profiles WHERE account_id = $1")
+            .bind(account.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("profile");
+    assert_eq!((pang, experience), (508, 1));
 
     drop(stream);
     shutdown.cancel();
@@ -9616,6 +9818,7 @@ async fn retail_two_player_match_with(
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10053,6 +10256,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10348,6 +10552,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10655,6 +10860,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11627,6 +11833,7 @@ async fn game_issue11_my_room_visit_layout_character_mascot_and_restart(pool: Pg
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11690,6 +11897,7 @@ async fn game_issue11_my_room_visit_layout_character_mascot_and_restart(pool: Pg
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11788,6 +11996,7 @@ async fn game_issue23_topology_utility_opcodes_work_over_encrypted_tcp(pool: PgP
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11901,6 +12110,7 @@ fn stat_client_table(
 }
 
 const STAT_PART: u32 = 0x0800_0001;
+const STAT_PART_RENTAL: u32 = 1_500;
 
 /// A client-schema catalog whose one part opens a power and an accuracy slot, and whose
 /// `Enchant.iff` prices power level 0 (2,100) and control level 0 (1,700) only.
@@ -11941,6 +12151,8 @@ fn character_stat_catalog(tag: &str) -> Catalog {
         let offset = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET + 2 * index;
         part[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
+    // `valor_rental`, the second-to-last word: the part rents for 1,500 a week.
+    part[516..520].copy_from_slice(&STAT_PART_RENTAL.to_le_bytes());
     manifest += &stat_client_table(&base, "part.bin", "character_part", 524, &[part]);
     let enchant = |type_id: u32, pang: u64| {
         let mut row = record(type_id, 16);
@@ -11979,6 +12191,7 @@ fn character_stat_service(pool: PgPool, tag: &str) -> Arc<GameService<PgReposito
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12347,6 +12560,149 @@ async fn game_retail_inventory_lifecycle_answers_every_button_without_disconnect
     assert!(task.await.expect("join").is_ok());
 }
 
+/// Issue #26: a part rented from the shop (`0x001d` option 1) is charged its `Part.iff` rental
+/// price for seven days and filed by `0x00aa` with SuperSS's rental flag, end date and days
+/// (`GAME/item_manager.cpp:259-266`); renting it again while it runs is refused; extending it
+/// (`0x00e6`) charges the price again for seven days from now and answers `0x00c8` then
+/// `0x018f` (`GAME/channel.cpp:6747-6760`); a relog lists it with flag `0x60` and its window.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_parts_rent_for_a_week_and_extend(pool: PgPool) {
+    let account = create_account(&pool, "RetailRent", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    sqlx::query("UPDATE profiles SET pang = 5000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let (address, shutdown, task) =
+        start_service(character_stat_service(pool.clone(), "rent")).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailRent").await;
+
+    let mut rent = shop_line(STAT_PART, STAT_PART_RENTAL);
+    rent[0] = 1;
+    send_packet(&mut stream, key, 3, 0x001d, &rent).await;
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+    assert_eq!(opcodes, [0x00c8, 0x0096, 0x00aa, 0x0068]);
+    let spent = &frames[0].1;
+    assert_eq!(
+        u64::from_le_bytes(spent[0..8].try_into().expect("left")),
+        3_500
+    );
+    assert_eq!(
+        u64::from_le_bytes(spent[8..16].try_into().expect("spent")),
+        1_500
+    );
+    let (row_id, hours_left, end_year): (i64, f64, i32) = sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM expires_at - now())::float8 / 3600, \
+                EXTRACT(YEAR FROM expires_at AT TIME ZONE 'UTC')::int \
+         FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(STAT_PART))
+    .fetch_one(&pool)
+    .await
+    .expect("rented row");
+    assert!(
+        (167.0..=168.0).contains(&hours_left),
+        "seven days: {hours_left} hours"
+    );
+    let assign = &frames[2].1;
+    assert_eq!(&assign[2..6], &STAT_PART.to_le_bytes());
+    assert_eq!(
+        &assign[6..10],
+        &u32::try_from(row_id).expect("id").to_le_bytes()
+    );
+    assert_eq!(&assign[10..13], &[7, 0, 6], "seven days, time flag 6");
+    let year = u16::try_from(end_year).expect("year");
+    assert_eq!(&assign[15..17], &year.to_le_bytes(), "the end date's year");
+
+    // Renting it again while it runs is refused and charges nothing.
+    send_packet(&mut stream, key, 4, 0x001d, &rent).await;
+    let refused = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    assert!(!refused.iter().any(|(opcode, _)| *opcode == 0x00aa));
+
+    // Extend: the price again, seven days from now.
+    sqlx::query("UPDATE inventory_items SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(row_id)
+        .execute(&pool)
+        .await
+        .expect("age the rental");
+    let id = u32::try_from(row_id).expect("id");
+    send_packet(&mut stream, key, 5, 0x00e6, &id.to_le_bytes()).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(
+        u64::from_le_bytes(spent[0..8].try_into().expect("left")),
+        2_000
+    );
+    let mut extended = vec![0_u8];
+    extended.extend_from_slice(&STAT_PART.to_le_bytes());
+    extended.extend_from_slice(&id.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x018f, extended));
+    let hours: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM expires_at - now())::float8 / 3600 FROM inventory_items WHERE id = $1",
+    )
+    .bind(row_id)
+    .fetch_one(&pool)
+    .await
+    .expect("extended");
+    assert!(
+        (167.0..=168.0).contains(&hours),
+        "extended to a week: {hours}"
+    );
+    // Short of Pang: refused, nothing moves.
+    sqlx::query("UPDATE profiles SET pang = 10 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("drain");
+    send_packet(&mut stream, key, 6, 0x00e6, &id.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x018f, vec![1]));
+    drop(stream);
+
+    // A relog lists the rental with flag 0x60, its hours left and its window.
+    let token = issue_token(&pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RetailRent".to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut inventory = Vec::new();
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0073 {
+            inventory.extend_from_slice(&body);
+        }
+    }
+    let mut needle = id.to_le_bytes().to_vec();
+    needle.extend_from_slice(&STAT_PART.to_le_bytes());
+    let at = inventory
+        .windows(8)
+        .position(|window| window == needle.as_slice())
+        .expect("rental row listed");
+    let row = &inventory[at..];
+    assert_eq!(row[23], 0x60, "rental flag");
+    let start = i64::from_le_bytes(row[24..32].try_into().expect("start"));
+    let end = i64::from_le_bytes(row[32..40].try_into().expect("end"));
+    assert_eq!(end - start, 7 * 86_400);
+    assert!(u32::from_le_bytes(row[8..12].try_into().expect("hours")) >= 167);
+    drop(stream);
+
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// A client-schema catalog with three daily quests (difficulties 1, 2, 2, as in the U.S. table),
 /// each with one objective counting to three, and a reward of two `0x1a000001` consumables.
 fn daily_quest_catalog() -> Catalog {
@@ -12512,6 +12868,7 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12813,6 +13170,7 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13022,17 +13380,55 @@ const CARD_GOLD_TICKET: u32 = 0x7cc0_0001;
 const CARDS_BOOK_ONE: [u32; 4] = [0x7c00_0000, 0x7c00_0001, 0x7c00_0002, 0x7c00_0003];
 const CARD_BOOK_TWO: u32 = 0x7c40_0000;
 
-/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
-/// (one of each rarity) and one book-two caddie card, laid out as the U.S. `Card.iff` is: 336-byte
-/// records, rarity at 0x98, volume at 330.
-fn card_catalog(tag: &str) -> Catalog {
-    card_catalog_with(tag, &[])
+/// Which `Card.iff` generation a card catalog is laid out as (issue #162).
+#[derive(Clone, Copy, Debug)]
+enum CardTable {
+    /// The U.S. base table: 336-byte records, rarity at 0x98, volume at 330.
+    Us,
+    /// The PAK table the server deploys: 360-byte records, every field 16 bytes later.
+    Pak,
 }
 
-/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`, written
-/// where the U.S. `Card.iff` keeps them.
-fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
-    let base = std::env::temp_dir().join(format!("pangya-e2e-cards-{tag}-{}", std::process::id()));
+impl CardTable {
+    const fn width(self) -> usize {
+        match self {
+            Self::Us => pangya_data::CLIENT_CARD_RECORD_BYTES,
+            Self::Pak => pangya_data::CLIENT_PAK_CARD_RECORD_BYTES,
+        }
+    }
+
+    /// `(rarity, volume, effect, minutes)` offsets.
+    const fn offsets(self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::Us => (
+                pangya_data::CLIENT_CARD_RARITY_OFFSET,
+                pangya_data::CLIENT_CARD_VOLUME_OFFSET,
+                pangya_data::CLIENT_CARD_EFFECT_OFFSET,
+                pangya_data::CLIENT_CARD_MINUTES_OFFSET,
+            ),
+            Self::Pak => (
+                pangya_data::CLIENT_PAK_CARD_RARITY_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_VOLUME_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_EFFECT_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_MINUTES_OFFSET,
+            ),
+        }
+    }
+}
+
+/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
+/// (one of each rarity) and one book-two caddie card, laid out as `table`.
+fn card_catalog(tag: &str, table: CardTable) -> Catalog {
+    card_catalog_with(tag, table, &[])
+}
+
+/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`.
+fn card_catalog_with(tag: &str, table: CardTable, specials: &[(u32, u16, u16, u16)]) -> Catalog {
+    let (rarity_at, volume_at, effect_at, minutes_at) = table.offsets();
+    let base = std::env::temp_dir().join(format!(
+        "pangya-e2e-cards-{tag}-{table:?}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("temp");
     let record = |type_id: u32, size: usize| {
@@ -13042,10 +13438,9 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
         record
     };
     let card = |type_id: u32, rarity: u8, volume: u16| {
-        let mut row = record(type_id, pangya_data::CLIENT_CARD_RECORD_BYTES);
-        row[pangya_data::CLIENT_CARD_RARITY_OFFSET] = rarity;
-        row[pangya_data::CLIENT_CARD_VOLUME_OFFSET..pangya_data::CLIENT_CARD_VOLUME_OFFSET + 2]
-            .copy_from_slice(&volume.to_le_bytes());
+        let mut row = record(type_id, table.width());
+        row[rarity_at] = rarity;
+        row[volume_at..volume_at + 2].copy_from_slice(&volume.to_le_bytes());
         row
     };
     let mut manifest = String::from("manifest_version = 3\n\n");
@@ -13087,20 +13482,12 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
     }
     for &(type_id, effect, amount, minutes) in specials {
         let mut row = card(type_id, 0, 0);
-        let at = pangya_data::CLIENT_CARD_EFFECT_OFFSET;
-        row[at..at + 2].copy_from_slice(&effect.to_le_bytes());
-        row[at + 2..at + 4].copy_from_slice(&amount.to_le_bytes());
-        let at = pangya_data::CLIENT_CARD_MINUTES_OFFSET;
-        row[at..at + 2].copy_from_slice(&minutes.to_le_bytes());
+        row[effect_at..effect_at + 2].copy_from_slice(&effect.to_le_bytes());
+        row[effect_at + 2..effect_at + 4].copy_from_slice(&amount.to_le_bytes());
+        row[minutes_at..minutes_at + 2].copy_from_slice(&minutes.to_le_bytes());
         cards.push(row);
     }
-    manifest += &stat_client_table(
-        &base,
-        "card.bin",
-        "card",
-        pangya_data::CLIENT_CARD_RECORD_BYTES,
-        &cards,
-    );
+    manifest += &stat_client_table(&base, "card.bin", "card", table.width(), &cards);
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("card catalog");
@@ -13114,6 +13501,19 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
 /// with SuperSS's single code.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
+    game_retail_card_packs_open_once_and_list_in_card_holic_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_packs_open_once_and_list_in_card_holic_pak(pool: PgPool) {
+    game_retail_card_packs_open_once_and_list_in_card_holic_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_packs_open_once_and_list_in_card_holic_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardOwner", 0, 0x1000_0000).await;
     let mut pack_ids = Vec::new();
     for (key, type_id) in [
@@ -13135,7 +13535,7 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("packs"),
+            card_catalog("packs", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13149,6 +13549,7 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13362,6 +13763,16 @@ async fn connect_retail_cards(
 /// character block.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
+    game_retail_card_slots_equip_patch_remove_and_persist_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slots_equip_patch_remove_and_persist_pak(pool: PgPool) {
+    game_retail_card_slots_equip_patch_remove_and_persist_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_slots_equip_patch_remove_and_persist_on(pool: PgPool, table: CardTable) {
     let owner = create_account(&pool, "CardSlots", 0, 0x1000_0000).await;
     let account = owner.account.id;
     let (character_id, character_type): (i64, i64) = sqlx::query_as(
@@ -13396,7 +13807,7 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("slots"),
+            card_catalog("slots", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13410,6 +13821,7 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13571,6 +13983,19 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
 /// SuperSS sends for an in-room character change (`GAME/channel.cpp:5052-5061`).
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
+    game_retail_card_slot_in_a_room_is_announced_to_members_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slot_in_a_room_is_announced_to_members_pak(pool: PgPool) {
+    game_retail_card_slot_in_a_room_is_announced_to_members_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_slot_in_a_room_is_announced_to_members_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardRoomHost", 0, 0x1000_0000).await;
     let guest = create_account(&pool, "CardRoomGuest", 0, 0x1000_0000).await;
     let account = owner.account.id;
@@ -13593,7 +14018,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("room"),
+            card_catalog("room", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13607,6 +14032,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13687,6 +14113,19 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
 /// is listed in the next login's `0x0137`.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool) {
+    game_retail_special_cards_pay_out_or_run_for_their_minutes_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_pak(pool: PgPool) {
+    game_retail_special_cards_pay_out_or_run_for_their_minutes_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     const EXPERIENCE_CARD: u32 = 0x7c80_0000;
     const PANG_CARD: u32 = 0x7c80_0009;
     const PANG_RATE_CARD: u32 = 0x7c80_0003;
@@ -13719,6 +14158,7 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
             Arc::new(PgRepository::new(pool.clone())),
             card_catalog_with(
                 "special",
+                table,
                 &[
                     (EXPERIENCE_CARD, 1, 25, 0),
                     (PANG_CARD, 4, 2000, 0),
@@ -13738,6 +14178,7 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13855,6 +14296,19 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
 /// wrong fee, a Secret card or a card not owned is refused with `0x022A` and changes nothing.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool) {
+    game_retail_card_exchange_charges_once_and_grants_one_card_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_exchange_charges_once_and_grants_one_card_pak(pool: PgPool) {
+    game_retail_card_exchange_charges_once_and_grants_one_card_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_exchange_charges_once_and_grants_one_card_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardSwap", 0, 0x1000_0000).await;
     let account = owner.account.id;
     for (index, type_id) in [
@@ -13885,7 +14339,7 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("swap"),
+            card_catalog("swap", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13899,6 +14353,7 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14150,6 +14605,7 @@ async fn game_retail_shop_sells_characters_and_sets(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14337,6 +14793,7 @@ async fn game_retail_papel_shuffle_and_big_papel_pay_draw_and_grant_once(pool: P
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14512,6 +14969,7 @@ async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14689,6 +15147,7 @@ async fn game_retail_club_set_stats_upgrade_to_the_catalog_ceiling(pool: PgPool)
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14851,6 +15310,7 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14987,6 +15447,7 @@ async fn game_retail_box_open_spends_box_and_key_and_mails_the_prize_once(pool: 
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15207,6 +15668,7 @@ async fn game_retail_club_workshop_level_up_cycle(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15420,6 +15882,7 @@ async fn game_retail_club_workshop_rank_up(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15644,6 +16107,7 @@ async fn game_retail_club_workshop_tools(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16174,6 +16638,7 @@ async fn game_retail_mastery_slots_unlock_from_the_catalog(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16349,6 +16814,7 @@ async fn game_retail_legacy_tiki_shop_trades_both_ways(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16546,6 +17012,7 @@ async fn game_retail_tiki_recycle_mints_points_from_mileage(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17007,6 +17474,7 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )

@@ -9,10 +9,13 @@
 //!   same without a placement factor (`GAME/tourney.cpp:513-567`, whose `i / size` factor is
 //!   always one); Practice pays one per hole (`GAME/practice.cpp:277-301`); a Grand Prix pays a
 //!   per-card amount by hole count (`GAME/grand_prix.cpp:1422-1477`). A hole sequence of one
-//!   whose hole was not holed counts as none, and level 70 earns nothing.
+//!   whose hole was not holed counts as none, and level 70 earns nothing. Match (team) play pays
+//!   Versus's figure without the placement factor, and the losing team keeps `1 − 0.4` of it
+//!   (`GAME/match.cpp:1128-1166`).
 //! - **Pang** starts from the client's own cumulative shot-sync Pang and bonus Pang, which
 //!   SuperSS stores as reported (`GAME/versus_base.cpp:3312-3313`). The server adds the
-//!   course's clear bonus when the last hole is cleared (`UTIL/map.cpp:95-162`, `:258-276`) and
+//!   course's clear bonus when the last hole is cleared (`UTIL/map.cpp:95-162`, `:258-276`; a
+//!   Match pays it to both teams once its last hole is played, `GAME/match.cpp:399-426`) and
 //!   scales the bonus by the rates (`GAME/game.cpp:1253-1265`); Practice keeps a third (a sixth
 //!   in Hole Repeat) and a Rookie Grand Prix a third (`GAME/practice.cpp:94-115`,
 //!   `GAME/grand_prix.cpp:672-676`). The caller bounds the client's figures before they reach
@@ -68,6 +71,12 @@ fn float(value: u64) -> f32 {
 pub enum RetailRewardMode {
     /// A versus (stroke) room.
     Versus,
+    /// A team Match room. Set the context's mode with `lost: false`; each player's
+    /// [`RetailRewardEvidence::team_lost`] decides it per seat.
+    Match {
+        /// The player's team lost; a draw loses for nobody (`GAME/match.cpp:1140-1141`).
+        lost: bool,
+    },
     /// A Practice card; Hole Repeat keeps a sixth of the Pang instead of a third.
     Practice {
         /// The room repeats one hole.
@@ -220,6 +229,10 @@ pub struct RetailRewardContext {
     pub shuffle: bool,
     /// Server rates.
     pub rates: RetailRewardRates,
+    /// Players in the tournament a solo card belongs to, which its experience scales with
+    /// (`GAME/tourney.cpp:530`); one for Practice and the Grand Prix. A stroke match counts its
+    /// own roster instead.
+    pub card_field: u8,
 }
 
 /// One player's play as the match ends: how far they got and the client's bounded Pang.
@@ -236,6 +249,8 @@ pub struct RetailRewardEvidence {
     pub cleared: bool,
     /// Pang the server's bounds removed from the client's figures, kept for the record.
     pub pang_clamped: u32,
+    /// The player's team lost a Match; ignored in every other mode.
+    pub team_lost: bool,
 }
 
 impl RetailRewardContext {
@@ -249,8 +264,14 @@ impl RetailRewardContext {
         level: u8,
         evidence: RetailRewardEvidence,
     ) -> RetailRewardInput {
+        let mode = match self.mode {
+            RetailRewardMode::Match { .. } => RetailRewardMode::Match {
+                lost: evidence.team_lost,
+            },
+            mode => mode,
+        };
         RetailRewardInput {
-            mode: self.mode,
+            mode,
             course: self.course,
             hole_count,
             players,
@@ -304,6 +325,8 @@ fn clear_bonus_pang(input: RetailRewardInput) -> u64 {
     match input.mode {
         // `Map::calculeClearVS` (`UTIL/map.cpp:258-260`).
         RetailRewardMode::Versus => per_card * u64::from(input.players.saturating_sub(1)),
+        // `Map::calculeClearMatch` (`UTIL/map.cpp:262-264`).
+        RetailRewardMode::Match { .. } => per_card,
         // `Map::calculeClear30s` (`UTIL/map.cpp:266-274`), used by Practice, tournaments and the
         // Grand Prix (`GAME/practice.cpp:353-364`, `GAME/tourney_base.cpp:2259-2271`,
         // `GAME/grand_prix.cpp:946`).
@@ -333,6 +356,7 @@ fn pang(input: RetailRewardInput) -> (u64, u64) {
         RetailRewardMode::Practice { hole_repeat: false }
         | RetailRewardMode::GrandPrix { rookie: true } => Some(1.0 / 3.0),
         RetailRewardMode::Versus
+        | RetailRewardMode::Match { .. }
         | RetailRewardMode::Tourney
         | RetailRewardMode::GrandPrix { rookie: false } => None,
     };
@@ -361,6 +385,14 @@ fn experience(input: RetailRewardInput) -> u64 {
         RetailRewardMode::Tourney => {
             let exp = truncate(float(players * holes) * input.course.stars());
             truncate(float(exp) * rates)
+        }
+        // `Match::requestFinishExpGame` (`GAME/match.cpp:1128-1166`): the losing team's
+        // factor is the float `1.f - 0.4f`, kept as is.
+        RetailRewardMode::Match { lost } => {
+            let exp = truncate(float(players * holes) * input.course.stars());
+            let exp = truncate(float(exp) * rates);
+            let share = if lost { 1.0_f32 - 0.4_f32 } else { 1.0 };
+            truncate(float(exp) * share)
         }
         // Practice ignores the course's stars and the field (`GAME/practice.cpp:280-297`).
         RetailRewardMode::Practice { .. } => truncate(
@@ -430,6 +462,73 @@ mod tests {
         input.rates.experience_percent = 200;
         // (int)(2 × 9 × 1.1) = 19; × 2 = 38; × 0.9 = 34.
         assert_eq!(retail_reward_v1(input).experience, 34);
+    }
+
+    fn team_match(players: u8, place: u8, holes: u8, lost: bool) -> RetailRewardInput {
+        RetailRewardInput {
+            mode: RetailRewardMode::Match { lost },
+            ..versus(players, place, holes)
+        }
+    }
+
+    /// `(int)(4 × 18 × 1.1)` = 79 whatever the place; the losing team keeps `(int)(79 × 0.6)`.
+    #[test]
+    fn match_experience_ignores_place_and_cuts_the_losing_team() {
+        let won: Vec<u64> = (0..4)
+            .map(|place| retail_reward_v1(team_match(4, place, 18, false)).experience)
+            .collect();
+        assert_eq!(won, [79; 4]);
+        assert_eq!(retail_reward_v1(team_match(4, 3, 18, true)).experience, 47);
+    }
+
+    #[test]
+    fn match_rates_apply_before_the_losing_cut() {
+        let mut input = team_match(2, 0, 9, true);
+        input.rates.experience_percent = 200;
+        // (int)(2 × 9 × 1.1) = 19; × 2 = 38; × 0.6 = 22.
+        assert_eq!(retail_reward_v1(input).experience, 22);
+    }
+
+    #[test]
+    fn match_clear_bonus_is_per_hole_without_opponents() {
+        let mut input = team_match(4, 0, 9, true);
+        input.cleared = true;
+        // 20 × 9 = 180 on top of the client's 30, and the Pang is not shared.
+        let reward = retail_reward_v1(input);
+        assert_eq!((reward.pang, reward.bonus_pang), (500, 210));
+    }
+
+    #[test]
+    fn a_match_context_takes_each_seats_loss_from_its_evidence() {
+        let context = RetailRewardContext {
+            mode: RetailRewardMode::Match { lost: false },
+            course: RetailCourseReward::new(1, 1.0, 20),
+            shuffle: false,
+            rates: RetailRewardRates::default(),
+            card_field: 1,
+        };
+        let lost = RetailRewardEvidence {
+            team_lost: true,
+            ..RetailRewardEvidence::default()
+        };
+        assert_eq!(
+            context.input(3, 4, 0, 10, lost).mode,
+            RetailRewardMode::Match { lost: true }
+        );
+        assert_eq!(
+            context
+                .input(3, 4, 0, 10, RetailRewardEvidence::default())
+                .mode,
+            RetailRewardMode::Match { lost: false }
+        );
+        let versus = RetailRewardContext {
+            mode: RetailRewardMode::Versus,
+            ..context
+        };
+        assert_eq!(
+            versus.input(3, 4, 0, 10, lost).mode,
+            RetailRewardMode::Versus
+        );
     }
 
     #[test]

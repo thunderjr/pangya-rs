@@ -51,12 +51,11 @@ pub const CLIENT_PAK_MASCOT_POWER_DRIVE_OFFSET: usize = 0x107;
 /// PAK `Card.iff` width: `IFF::Card` after the 168-byte base, with `flag1`/`flag2`
 /// (`data_iff.h:680-705`).
 pub const CLIENT_PAK_CARD_RECORD_BYTES: usize = 360;
-/// U.S. base `Card.iff` width.
-const CLIENT_US_CARD_RECORD_BYTES: usize = super::CLIENT_CARD_RECORD_BYTES;
 /// Card `c[5]` (`u16`) sits ten bytes before the effect in both generations.
 const CARD_STATS_BEFORE_EFFECT: usize = 2 * CHARACTER_STAT_COUNT;
-/// PAK `Card.iff`: effect type and amount. Pippin (N) reads `2, 1`, Lolo (SC) `5, 8`.
-pub const CLIENT_PAK_CARD_EFFECT_OFFSET: usize = 0xdc;
+/// PAK `Card.iff`: effect type and amount, 16 bytes after the U.S. table's. Pippin (N) reads
+/// `2, 1`, Lolo (SC) `5, 8`.
+pub const CLIENT_PAK_CARD_EFFECT_OFFSET: usize = CLIENT_CARD_EFFECT_OFFSET + 16;
 
 /// `Ability.iff` width: `typeid`, `EfeitoOrNo[3]`, `type[3]`, `rate[3]` (`f32`), two
 /// `SYSTEMTIME`s and two flags (SuperSS-Dev `IFF::Ability`, `data_iff.h:938-1000`). Unlike every
@@ -272,11 +271,7 @@ fn mascot_stats(record: &CatalogRecord) -> Option<MascotStats> {
 }
 
 fn card_stats(record: &CatalogRecord) -> Option<CardStats> {
-    let effect = match record_width(record) {
-        CLIENT_US_CARD_RECORD_BYTES => CLIENT_CARD_EFFECT_OFFSET,
-        CLIENT_PAK_CARD_RECORD_BYTES => CLIENT_PAK_CARD_EFFECT_OFFSET,
-        _ => return None,
-    };
+    let effect = super::card_layout(record_width(record))?.effect;
     Some(CardStats {
         slots: words(record, effect - CARD_STATS_BEFORE_EFFECT)?,
         effect: u16_at(record, effect)?,
@@ -355,7 +350,10 @@ mod tests {
     #[test]
     fn a_card_reads_in_both_table_generations() {
         for (width, effect) in [
-            (CLIENT_US_CARD_RECORD_BYTES, CLIENT_CARD_EFFECT_OFFSET),
+            (
+                super::super::CLIENT_CARD_RECORD_BYTES,
+                CLIENT_CARD_EFFECT_OFFSET,
+            ),
             (CLIENT_PAK_CARD_RECORD_BYTES, CLIENT_PAK_CARD_EFFECT_OFFSET),
         ] {
             let row = record(

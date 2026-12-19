@@ -50,6 +50,7 @@ async fn game_retail_sale_shop_opens_stocks_is_browsed_and_closes(pool: PgPool) 
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -207,6 +208,7 @@ async fn game_retail_sale_shop_purchase_moves_pang_and_item_once(pool: PgPool) {
                 economy: Some(default_economy()),
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )

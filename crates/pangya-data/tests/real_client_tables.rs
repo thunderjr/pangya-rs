@@ -239,6 +239,21 @@ fn the_shipped_client_tables_load() {
         None,
         "the Crimson Ring has none"
     );
+    // Issue #162: the shipped 360-byte Card.iff reads through `card()`. Lolo (SC) is a secret
+    // caddie card in book 4; Cocoa's Sweetness runs 120 minutes; packs are never drawable.
+    let lolo = catalog.card(id(0x7c40_0013)).expect("Lolo (SC)");
+    assert_eq!(
+        (lolo.rarity, lolo.volume, lolo.effect, lolo.effect_amount),
+        (pangya_data::CardRarity::Secret, 4, 5, 8)
+    );
+    assert_eq!(
+        catalog
+            .card(id(0x7c80_0003))
+            .expect("Cocoa's Sweetness")
+            .minutes,
+        120
+    );
+    assert!(catalog.drawable_cards().count() > 100);
     // Wingtross Evo-Knight's family: five sets, one per rank from slots adding to 35 to 55.
     let family = catalog.club_set_family(pangya_domain::ItemTypeId::new(0x1000_005d));
     assert_eq!(
@@ -415,6 +430,15 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // Rentals (#26): a part's seven-day rental price, zero for one that cannot be rented.
+    assert_eq!(
+        catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_0802)),
+        Some(15_400)
+    );
+    assert_eq!(
+        catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_081a)),
+        None
+    );
     assert_eq!(catalog.level_up_prizes(70)[0].quantity, 1_000_000);
     let golfers = catalog.grand_prix_golfers();
     assert_eq!(golfers.len(), 990);

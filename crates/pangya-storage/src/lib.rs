@@ -63,6 +63,7 @@ mod mail;
 mod mastery;
 mod papel;
 mod quests;
+mod rentals;
 mod sale_shop;
 mod shop_bundles;
 mod statistics;
@@ -4383,6 +4384,8 @@ async fn insert_match_ledger(
 const fn retail_mode_text(mode: RetailRewardMode) -> &'static str {
     match mode {
         RetailRewardMode::Versus => "versus",
+        RetailRewardMode::Match { lost: false } => "match",
+        RetailRewardMode::Match { lost: true } => "match_lost",
         RetailRewardMode::Practice { hole_repeat: false } => "practice",
         RetailRewardMode::Practice { hole_repeat: true } => "hole_repeat",
         RetailRewardMode::Tourney => "tourney",
