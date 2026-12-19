@@ -39,6 +39,10 @@ pub enum TourneyCommand {
     ShotSync(RetailPracticeShotSync),
     /// Where this player's shot came to rest, for everyone (`0x01f7`).
     ShotEnd(RetailShotEndAnnounce),
+    /// Start this scheduled Grand Prix room's tournament after the delay, counting down to it
+    /// (`RoomGrandPrix::RoomGrandPrix`, `room_grand_prix.cpp:40-64`). A room already counting
+    /// down keeps its start.
+    ScheduleGrandPrix(std::time::Duration),
 }
 
 /// The room's answer to a [`TourneyCommand`].
@@ -48,6 +52,8 @@ pub enum TourneyReply {
     Started,
     /// The frame went to the other players.
     Relayed,
+    /// The Grand Prix start is scheduled.
+    Scheduled,
     /// Not a tournament room, not everyone is ready, or the caller is not playing a card.
     Refused,
 }
@@ -96,6 +102,10 @@ pub enum TourneyEvent {
     },
     /// Nobody is still playing: the ranked field.
     Results(Vec<TourneyStanding>),
+    /// Seconds until the room's scheduled Grand Prix starts.
+    GrandPrixCountdown(u32),
+    /// The scheduled Grand Prix is due: the room master's connection starts it.
+    GrandPrixStartDue,
 }
 
 enum Outcome {

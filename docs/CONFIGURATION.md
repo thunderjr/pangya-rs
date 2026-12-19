@@ -79,6 +79,16 @@ Anything the bounds remove is logged and recorded in `match_player_rewards.pang_
 rain artifacts and rain cards add to it. With rewards disabled the default rate applies.
 Set `enabled = false` to keep the synthetic `solo-v1`/`stroke-two-v1` contracts.
 
+`[game.grand_prix]` sets the Grand Prix event types that are on and the clock that
+scheduled events follow. `event_types` lists the types that are on, from 1 to 16, and
+defaults to `[1]`, SuperSS-Dev's default. An event of type 0 is always on, and an event of a
+type that is off is refused with `0x0670000B`. Every event outside the Rookie tab is
+scheduled. It takes entrants from its open time to its start time, which come from
+`GrandPrixData.iff`, and refuses them with `0x0670000C` outside that window. Its entrants
+share one 30-seat room per channel, and the room starts on its own at the start time.
+`utc_offset_minutes` puts that clock in minutes east of UTC, from -720 to 840, and defaults
+to 0.
+
 `[game.economy]` is the independent disabled-by-default synthetic M7 inventory/shop
 boundary and claims no retail compatibility. Enabling it requires `game.enabled=true` and
 a catalog that carries at least one shop offer, of which at least one is a consumable;

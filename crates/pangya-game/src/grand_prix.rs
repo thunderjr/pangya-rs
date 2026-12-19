@@ -12,7 +12,7 @@
 //! - the hole's wind and weather, which only weight how a card's strokes are spread over its
 //!   holes: here every hole is calm and dry.
 
-use pangya_data::GrandPrixEvent;
+use pangya_data::{GrandPrixClock, GrandPrixEvent};
 use pangya_protocol::RetailGrandPrixBotHole;
 use rand::Rng;
 
@@ -270,9 +270,225 @@ pub(crate) fn finishing_position(field: &[GrandPrixBot], score: i32, pang: u64) 
     u32::try_from(ahead + 1).unwrap_or(u32::MAX)
 }
 
+/// Which Grand Prix event types are on and the clock the schedule follows (issue #16).
+///
+/// SuperSS keeps the active event types as a bit field, bit `n - 1` for type `n`, on by default
+/// for type 1 (`Projeto IOCP/TYPE/pangya_st.h:219-253`, `game_server.cpp:5002`), and reads the
+/// schedule against the server's local time (`channel.cpp:4378-4395`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrandPrixSchedule {
+    /// Active event types, bit `n - 1` for type `n`.
+    pub event_types: u16,
+    /// Offset of the schedule's clock from UTC, in minutes.
+    pub utc_offset_minutes: i32,
+}
+
+impl Default for GrandPrixSchedule {
+    fn default() -> Self {
+        Self {
+            event_types: 1,
+            utc_offset_minutes: 0,
+        }
+    }
+}
+
+impl GrandPrixSchedule {
+    /// The active event types, lowest first, as `0x0250` lists them
+    /// (`getValueBitGrandPrixEvent`).
+    #[must_use]
+    pub fn active_types(self) -> Vec<u32> {
+        (0..16)
+            .filter(|bit| (self.event_types >> bit) & 1 == 1)
+            .map(|bit| bit + 1)
+            .collect()
+    }
+
+    /// Whether an event of `event_type` may be entered: type 0 always, any other only while its
+    /// bit is on (`checkBitGrandPrixEvent`, `channel.cpp:4460-4465`).
+    #[must_use]
+    pub fn admits(self, event_type: u32) -> bool {
+        event_type == 0
+            || (1..=16).contains(&event_type) && (self.event_types >> (event_type - 1)) & 1 == 1
+    }
+
+    /// Seconds since midnight on the schedule's clock.
+    #[must_use]
+    pub fn seconds_of_day(self, now: std::time::SystemTime) -> u32 {
+        let unix = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let unix = i64::try_from(unix).unwrap_or(i64::MAX);
+        let local = unix.saturating_add(i64::from(self.utc_offset_minutes) * 60);
+        u32::try_from(local.rem_euclid(DAY_SECONDS)).unwrap_or(0)
+    }
+}
+
+/// Seconds in a day.
+const DAY_SECONDS: i64 = 86_400;
+
+/// An event's open and start times in seconds since midnight, `None` when unset. A start just
+/// after midnight of an event that opens at 23h falls on the next day (`channel.cpp:4386-4387`).
+fn window(event: &GrandPrixEvent) -> (Option<u32>, Option<u32>) {
+    let seconds =
+        |clock: GrandPrixClock| u32::from(clock.hour) * 3600 + u32::from(clock.minute) * 60;
+    let open = (!event.open.is_empty()).then(|| seconds(event.open));
+    let start = (!event.start.is_empty()).then(|| {
+        let next_day = event.open.hour >= 23 && event.start.hour <= 1;
+        seconds(event.start) + if next_day { 86_400 } else { 0 }
+    });
+    (open, start)
+}
+
+/// Whether a scheduled event takes entrants at `now` seconds into the day: from its open time
+/// up to its start (`channel::requestEnterRoomGrandPrix`, `channel.cpp:4378-4395`).
+#[must_use]
+pub(crate) fn entry_open(event: &GrandPrixEvent, now: u32) -> bool {
+    let (open, start) = window(event);
+    open.is_none_or(|open| now >= open) && start.is_none_or(|start| now <= start)
+}
+
+/// Seconds from `now` to the event's start, zero once it is due or when it has none
+/// (`RoomGrandPrix::RoomGrandPrix`, `room_grand_prix.cpp:44-63`).
+#[must_use]
+pub(crate) fn seconds_to_start(event: &GrandPrixEvent, now: u32) -> u32 {
+    window(event).1.map_or(0, |start| start.saturating_sub(now))
+}
+
+/// Seconds until the next countdown notice when `remaining` are left: every half minute down
+/// to forty seconds, then every ten down to eleven, then every second, landing on round
+/// numbers (`RoomGrandPrix::count_down_to_start`, `room_grand_prix.cpp:660-712`).
+#[must_use]
+pub(crate) fn countdown_step(remaining: u32) -> u32 {
+    let round = |interval: u32| match remaining % interval {
+        0 => interval,
+        rest => rest,
+    };
+    if remaining >= 40 {
+        round(30)
+    } else if remaining >= 11 {
+        round(10)
+    } else {
+        1
+    }
+}
+
+/// A player's overall place in a Grand Prix with other players: AI golfers and players ahead
+/// on score, then on pang, with an exact tie going to the earlier seat
+/// (`GrandPrix::requestCalculeRankPlace`, `grand_prix.cpp:881-895`).
+pub(crate) fn field_position(
+    field: &[GrandPrixBot],
+    players: &[(u32, i32, u64)],
+    own: (u32, i32, u64),
+) -> u32 {
+    let (seat, score, pang) = own;
+    let players_ahead = players
+        .iter()
+        .filter(|(other, other_score, other_pang)| {
+            *other != seat
+                && (*other_score < score
+                    || (*other_score == score
+                        && (*other_pang > pang || (*other_pang == pang && *other < seat))))
+        })
+        .count();
+    finishing_position(field, score, pang).saturating_add(u32::try_from(players_ahead).unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_types_list_each_set_bit_and_type_zero_is_always_admitted() {
+        let schedule = GrandPrixSchedule {
+            event_types: 0b101,
+            utc_offset_minutes: 0,
+        };
+        assert_eq!(schedule.active_types(), [1, 3]);
+        assert!(schedule.admits(0) && schedule.admits(1) && schedule.admits(3));
+        assert!(!schedule.admits(2) && !schedule.admits(17));
+    }
+
+    #[test]
+    fn seconds_of_day_follow_the_schedule_offset() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400 * 3 + 3_600);
+        let utc = GrandPrixSchedule::default();
+        assert_eq!(utc.seconds_of_day(at), 3_600);
+        let behind = GrandPrixSchedule {
+            utc_offset_minutes: -180,
+            ..utc
+        };
+        assert_eq!(behind.seconds_of_day(at), 86_400 - 2 * 3_600);
+    }
+
+    fn scheduled(open: (u16, u16), start: (u16, u16)) -> GrandPrixEvent {
+        GrandPrixEvent {
+            open: GrandPrixClock {
+                hour: open.0,
+                minute: open.1,
+            },
+            start: GrandPrixClock {
+                hour: start.0,
+                minute: start.1,
+            },
+            ..event((-3, 0, 3), 3)
+        }
+    }
+
+    #[test]
+    fn entry_is_open_from_the_open_time_to_the_start() {
+        let event = scheduled((10, 0), (10, 10));
+        assert!(!entry_open(&event, 9 * 3_600 + 59 * 60));
+        assert!(entry_open(&event, 10 * 3_600));
+        assert!(entry_open(&event, 10 * 3_600 + 600));
+        assert!(!entry_open(&event, 10 * 3_600 + 601));
+        assert_eq!(seconds_to_start(&event, 10 * 3_600 + 5 * 60), 300);
+        assert_eq!(seconds_to_start(&event, 11 * 3_600), 0);
+    }
+
+    #[test]
+    fn a_start_after_midnight_belongs_to_the_next_day() {
+        let event = scheduled((23, 50), (0, 30));
+        assert!(entry_open(&event, 23 * 3_600 + 55 * 60));
+        assert_eq!(seconds_to_start(&event, 23 * 3_600 + 55 * 60), 35 * 60);
+        assert!(!entry_open(&event, 12 * 3_600));
+    }
+
+    #[test]
+    fn an_unscheduled_event_is_always_open_and_due() {
+        let event = scheduled((0, 0), (0, 0));
+        assert!(entry_open(&event, 12 * 3_600));
+        assert_eq!(seconds_to_start(&event, 12 * 3_600), 0);
+    }
+
+    #[test]
+    fn countdown_lands_on_round_numbers() {
+        let mut remaining = 125;
+        let mut notices = Vec::new();
+        while remaining > 0 {
+            notices.push(remaining);
+            remaining -= countdown_step(remaining);
+        }
+        assert_eq!(
+            notices,
+            [125, 120, 90, 60, 30, 20, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn field_position_counts_golfers_and_players_ahead() {
+        let golfer = |score: i32, pang: u64| GrandPrixBot {
+            id: 0,
+            holes: Vec::new(),
+            score,
+            pang,
+        };
+        let field = [golfer(-2, 0), golfer(1, 0)];
+        let players = [(1, 0, 100), (2, 0, 100), (3, -5, 0)];
+        // Seat 3 leads everyone; seats 1 and 2 tie and the earlier seat goes first.
+        assert_eq!(field_position(&field, &players, players[2]), 1);
+        assert_eq!(field_position(&field, &players, players[0]), 3);
+        assert_eq!(field_position(&field, &players, players[1]), 4);
+    }
     use rand::SeedableRng as _;
 
     fn event(bot_scores: (i32, i32, i32), hole_count: u8) -> GrandPrixEvent {

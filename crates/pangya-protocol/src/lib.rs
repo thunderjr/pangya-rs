@@ -200,9 +200,10 @@ pub use us852_effects::{
 pub use us852_grand_prix::{
     GRAND_PRIX_ROOM_REFUSED, RETAIL_GRAND_PRIX_ENTER_LOBBY, RETAIL_GRAND_PRIX_LEAVE_LOBBY,
     RETAIL_GRAND_PRIX_LEAVE_ROOM, RetailGrandPrixBotHole, RetailGrandPrixBots,
-    RetailGrandPrixClearUpdated, RetailGrandPrixEnterRoom, RetailGrandPrixLobbyJoined,
-    RetailGrandPrixLobbyLeft, RetailGrandPrixPodium, RetailGrandPrixPodiumEntry,
-    RetailGrandPrixRoomLeft, RetailGrandPrixRoomRefused, grand_prix_average_score,
+    RetailGrandPrixClearUpdated, RetailGrandPrixCountdown, RetailGrandPrixEnterRoom,
+    RetailGrandPrixLobbyJoined, RetailGrandPrixLobbyLeft, RetailGrandPrixPodium,
+    RetailGrandPrixPodiumEntry, RetailGrandPrixRoomLeft, RetailGrandPrixRoomRefused,
+    grand_prix_average_score,
 };
 pub use us852_inventory::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,

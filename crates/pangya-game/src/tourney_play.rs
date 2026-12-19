@@ -71,6 +71,7 @@ where
     /// Begins this connection's own card of a tournament the master started.
     pub(crate) async fn begin_tourney_card(
         &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
         identity: &RoomIdentity,
         setup: TourneySetup,
         match_context: &mut ConnectionMatchContext,
@@ -83,8 +84,9 @@ where
             .ok_or(GameRuntimeError::InvalidConfig)?;
         let (weather, wind) =
             deterministic_conditions(setup.seed).map_err(|_| GameRuntimeError::InvalidConfig)?;
+        let match_id = MatchId::new(uuid::Uuid::new_v4());
         let begin = BeginSoloMatch::new(
-            MatchId::new(uuid::Uuid::new_v4()),
+            match_id,
             MatchResultKey::new(uuid::Uuid::new_v4()),
             identity.account_id,
             setup.course,
@@ -96,7 +98,7 @@ where
         let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
         // A tournament's experience scales with its field (`GAME/tourney.cpp:530`).
-        let (field, artifact_id) = match self
+        let (field, artifact_id, grand_prix) = match self
             .lobby
             .route(identity.connection_id, LobbyRoomCommand::GetState)
             .await
@@ -104,11 +106,33 @@ where
             Ok(LobbyRouteResult::Snapshot(snapshot)) => (
                 u8::try_from(snapshot.members().len()).unwrap_or(u8::MAX),
                 snapshot.summary().profile().artifact_id,
+                snapshot
+                    .summary()
+                    .profile()
+                    .grand_prix
+                    .and_then(|event| self.catalog.grand_prix_event(event.event_type_id)),
             ),
-            _ => (1, 0),
+            _ => (1, 0, None),
+        };
+        // A scheduled Grand Prix spends each player's tickets as it starts. One that cannot be
+        // spent is logged and the player plays on, as SuperSS does (`GrandPrix::consomeTicket`,
+        // `grand_prix.cpp:1356-1420`).
+        if let Some(event) = &grand_prix
+            && !self
+                .spend_grand_prix_tickets(framed, identity.account_id, match_id, event.ticket)
+                .await?
+        {
+            tracing::warn!(event = event.type_id, "Grand Prix tickets not spent");
+        }
+        // A Grand Prix pays as a Grand Prix (`GAME/grand_prix.cpp:672-676`).
+        let mode = match &grand_prix {
+            Some(event) => pangya_domain::RetailRewardMode::GrandPrix {
+                rookie: event.is_rookie_instance(),
+            },
+            None => pangya_domain::RetailRewardMode::Tourney,
         };
         let plan = match self.retail_reward_terms(
-            pangya_domain::RetailRewardMode::Tourney,
+            mode,
             setup.course,
             setup.course.hole_mode() == 3,
             field,
@@ -223,7 +247,14 @@ where
     ) -> Result<RoomEventEffect, GameRuntimeError> {
         match event {
             // Consumed by the connection loop, which owns the persistence deadlines.
-            TourneyEvent::Started(_) => {}
+            TourneyEvent::Started(_) | TourneyEvent::GrandPrixStartDue => {}
+            TourneyEvent::GrandPrixCountdown(seconds) => {
+                self.send(
+                    framed,
+                    &pangya_protocol::RetailGrandPrixCountdown { seconds },
+                )
+                .await?;
+            }
             TourneyEvent::ShotSync(sync) => self.send(framed, &sync).await?,
             TourneyEvent::ShotEnd(announce) => self.send(framed, &announce).await?,
             TourneyEvent::Progress(progress) => self.send(framed, &progress).await?,
@@ -295,6 +326,7 @@ where
         else {
             return Ok(RoomEventEffect::EnterRoom);
         };
+        let own_connection = own;
         let own = u32::try_from(own.get()).unwrap_or(0);
         let experience = standings
             .iter()
@@ -349,6 +381,18 @@ where
                 self.grant_retail_treasure(match_id, account_id, drawn)
                     .await,
             );
+        }
+        // A scheduled Grand Prix then shows its podium and pays its places, after the placard
+        // as SuperSS's `GrandPrix::requestFinishData` does (`grand_prix.cpp:1562-1581`).
+        if let Some(field) = match_context.grand_prix.take() {
+            self.finish_scheduled_grand_prix(
+                framed,
+                field,
+                own_connection,
+                pending.account_id,
+                standings,
+            )
+            .await?;
         }
         self.send(
             framed,

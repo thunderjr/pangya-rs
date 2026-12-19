@@ -141,6 +141,13 @@ section_default!(RetailRewardsSection {
     pang_rate: u32 = 100,
     rain_rate: u32 = 100
 });
+section_default!(GrandPrixSection {
+    // Grand Prix event types that are on, 1 to 16; type 0 events are always on. SuperSS turns
+    // type 1 on by default (`game_server.cpp:5002`).
+    event_types: Vec<u32> = vec![1],
+    // The scheduled events' open and start times are read on this clock: minutes east of UTC.
+    utc_offset_minutes: i32 = 0
+});
 section_default!(GameSection {
     enabled: bool = false,
     retail_bootstrap: bool = false,
@@ -165,7 +172,8 @@ section_default!(GameSection {
     solo_practice: SoloPracticeSection = SoloPracticeSection::default(),
     stroke_two: StrokeTwoSection = StrokeTwoSection::default(),
     economy: EconomySection = EconomySection::default(),
-    rewards: RetailRewardsSection = RetailRewardsSection::default()
+    rewards: RetailRewardsSection = RetailRewardsSection::default(),
+    grand_prix: GrandPrixSection = GrandPrixSection::default()
 });
 section_default!(MessageSection {
     bind: String = "127.0.0.1:30303".to_owned(),
@@ -408,6 +416,8 @@ pub struct AppConfig {
     pub retail_bootstrap: bool,
     /// The `retail-v1` reward bounds and rates, when retail matches settle under it.
     pub retail_rewards: Option<pangya_game::RetailRewardConfig>,
+    /// Which Grand Prix event types are on and the clock their schedule follows.
+    pub grand_prix_schedule: pangya_game::GrandPrixSchedule,
     /// Admin HTTP listener.
     pub http_bind: SocketAddr,
     /// Optional validated client patch/theme web service.
@@ -866,6 +876,24 @@ fn validate(
         &mut issues,
     );
     let data_load_timeout = duration(&raw.data.load_timeout, "data.load_timeout", &mut issues);
+    let mut grand_prix_types = 0_u16;
+    for event_type in &raw.game.grand_prix.event_types {
+        match u16::try_from(*event_type) {
+            Ok(event_type @ 1..=16) => grand_prix_types |= 1 << (event_type - 1),
+            _ => issue(
+                &mut issues,
+                "game.grand_prix.event_types",
+                "Grand Prix event types run from 1 to 16",
+            ),
+        }
+    }
+    if !(-720..=840).contains(&raw.game.grand_prix.utc_offset_minutes) {
+        issue(
+            &mut issues,
+            "game.grand_prix.utc_offset_minutes",
+            "the offset must lie between -720 and 840 minutes",
+        );
+    }
     if raw.data.price_override_pang == Some(0) {
         // Zero would hand out the entire shop for nothing, which is never what an operator
         // means by an override; it is far more likely to be a typo.
@@ -1770,6 +1798,10 @@ fn validate(
                 rain_rate: raw.game.rewards.rain_rate,
             },
         ),
+        grand_prix_schedule: pangya_game::GrandPrixSchedule {
+            event_types: grand_prix_types,
+            utc_offset_minutes: raw.game.grand_prix.utc_offset_minutes,
+        },
         http_bind: required(http_bind)?,
         client_web,
         admin_api,

@@ -51,6 +51,9 @@ impl DecodePacket for RetailGrandPrixEnterRoom {
 /// as `GrandPrixClear { typeid, position }` pairs, then the player's average score.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetailGrandPrixLobbyJoined {
+    /// The event types the server has on beyond type 0, which is always on
+    /// (`channel.cpp:549-555`).
+    pub event_types: Vec<u32>,
     /// The player's clears: event link and best finishing position.
     pub clears: Vec<(u32, u32)>,
     /// The player's average score (`UserInfo::getMediaScore`).
@@ -67,7 +70,13 @@ impl EncodePacket for RetailGrandPrixLobbyJoined {
     ) -> Result<(), PacketEncodeError> {
         profile.require_us852()?;
         writer.u32_le(0); // OK
-        writer.u32_le(0); // active event types beyond type 0
+        writer.u32_le(
+            u32::try_from(self.event_types.len())
+                .map_err(|_| PacketEncodeError::Overflow("Grand Prix event types"))?,
+        );
+        for event_type in &self.event_types {
+            writer.u32_le(*event_type);
+        }
         writer.u32_le(
             u32::try_from(self.clears.len())
                 .map_err(|_| PacketEncodeError::Overflow("Grand Prix count"))?,
@@ -77,6 +86,32 @@ impl EncodePacket for RetailGrandPrixLobbyJoined {
             writer.u32_le(*position);
         }
         writer.f32_le(self.average_score);
+        Ok(())
+    }
+}
+
+/// Server `0x0040` subtype `11`: seconds until a scheduled Grand Prix starts, sent to its room
+/// as the start nears (`RoomGrandPrix::count_down_to_start`, `room_grand_prix.cpp:699-708`):
+/// `11:u8`, empty nickname and message, `seconds:u32`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixCountdown {
+    /// Seconds left.
+    pub seconds: u32,
+}
+
+impl EncodePacket for RetailGrandPrixCountdown {
+    const OPCODE: u16 = 0x0040;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u8(11);
+        writer.u16_le(0);
+        writer.u16_le(0);
+        writer.u32_le(self.seconds);
         Ok(())
     }
 }
@@ -308,6 +343,7 @@ mod tests {
     fn the_lobby_reply_is_empty_but_the_average() {
         let body = encode_packet_payload(
             &RetailGrandPrixLobbyJoined {
+                event_types: Vec::new(),
                 clears: Vec::new(),
                 average_score: 70.5,
             },
@@ -325,10 +361,41 @@ mod tests {
     }
 
     #[test]
+    fn the_lobby_lists_the_active_event_types_before_the_clears() {
+        let body = encode_packet_payload(
+            &RetailGrandPrixLobbyJoined {
+                event_types: vec![1, 3],
+                clears: Vec::new(),
+                average_score: 0.0,
+            },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encodes");
+        assert_eq!(
+            body.to_vec(),
+            [0_u32, 2, 1, 3, 0, 0]
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_countdown_is_a_subtype_11_notice() {
+        let body = encode_packet_payload(
+            &RetailGrandPrixCountdown { seconds: 90 },
+            &CompatibilityProfile::US_852,
+        )
+        .expect("encodes");
+        assert_eq!(body.to_vec(), [11, 0, 0, 0, 0, 90, 0, 0, 0]);
+    }
+
+    #[test]
     fn clears_and_bots_encode_their_records() {
         let profile = CompatibilityProfile::US_852;
         let lobby = encode_packet_payload(
             &RetailGrandPrixLobbyJoined {
+                event_types: Vec::new(),
                 clears: vec![(0x100, 1)],
                 average_score: 0.0,
             },
