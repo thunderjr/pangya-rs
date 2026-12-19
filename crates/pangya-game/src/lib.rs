@@ -7564,15 +7564,19 @@ where
         plan: MatchPlan,
         shuffle: bool,
         card_field: u8,
+        artifact_id: u32,
     ) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
         let config = self.config.retail_rewards?;
         let ordinal = u8::try_from(plan.course_id().get().saturating_sub(1)).unwrap_or(0);
+        // An experience artifact adds its points to the server rate, as SuperSS's
+        // `Game::initArtefact` does (`GAME/game.cpp:837-853`).
+        let rates = artifacts::with_experience_points(config.rates, artifact_id);
         Some((
             pangya_domain::RetailRewardContext {
                 mode,
                 course: self.catalog.course_reward(ordinal),
                 shuffle,
-                rates: config.rates,
+                rates,
                 card_field,
             },
             config,
@@ -7834,7 +7838,7 @@ where
     /// Whether `account_id` may put `artifact_id` on its room: an artifact whose effect this
     /// server applies, owned together with at least one unit of its mana.
     async fn retail_artifact_selectable(&self, account_id: AccountId, artifact_id: u32) -> bool {
-        if !artifacts::is_supported(artifact_id) {
+        if !artifacts::is_supported(artifact_id, self.config.retail_rewards.is_some()) {
             return false;
         }
         let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
@@ -7864,7 +7868,9 @@ where
             return None;
         };
         let profile = snapshot.summary().profile();
-        if profile.grand_prix.is_some() || !artifacts::is_supported(profile.artifact_id) {
+        if profile.grand_prix.is_some()
+            || !artifacts::is_supported(profile.artifact_id, self.config.retail_rewards.is_some())
+        {
             return None;
         }
         let master = snapshot
@@ -8115,7 +8121,24 @@ where
         };
         // The match's persisted weather stays its own record; the client is told each hole's
         // own sky, drawn from the room's rain rate and every player's rain cards.
-        let mut rain = match_state::RainTerms::default();
+        let mut rain = match_state::RainTerms {
+            rate: self
+                .config
+                .retail_rewards
+                .map_or(match_state::SERVER_RAIN_RATE, |config| config.rain_rate),
+            persist: false,
+        };
+        // A rain artifact adds its points to the room's rate (`GAME/game.cpp:855-866`). A Grand
+        // Prix room's "artifact" is its rule, which carries no rain points.
+        if let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            rain.rate = rain.rate.saturating_add(artifacts::rain_points(
+                snapshot.summary().profile().artifact_id,
+            ));
+        }
         for member in roster {
             if let Ok(running) = self
                 .repository
@@ -9361,6 +9384,7 @@ where
                     course,
                     profile.hole_progression == 3,
                     1,
+                    profile.artifact_id,
                 ) {
                     Some((context, config)) => plan.with_retail(context, config),
                     None => plan,
@@ -10867,6 +10891,7 @@ where
             course,
             profile.hole_progression == 3,
             1,
+            profile.artifact_id,
         ) {
             Some((context, config)) => plan.with_retail(context, config),
             None => plan,
