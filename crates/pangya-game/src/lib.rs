@@ -25,6 +25,7 @@ pub mod stroke_state;
 mod tiki;
 pub mod tourney;
 mod tourney_play;
+mod treasure;
 
 use crate::room::{RoomOutbound, TerminalDelivery, TerminalOutboxSender};
 pub use boxes::{BoxDefinition, BoxPrize, BoxTableError, BoxTables};
@@ -164,27 +165,27 @@ use pangya_protocol::{
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
     RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
     RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
-    RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd, RetailTurnStart,
-    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
-    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
-    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTreasurePoints, RetailTurnEnd,
+    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
+    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
+    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
+    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -905,6 +906,9 @@ struct ConnectionMatchContext {
     settled: Option<SettledStatistics>,
     /// This player's holes and strokes in the current match, for the achievement hooks.
     tally: achievements::MatchTally,
+    /// This player's Treasure Hunter meter in the current solo card (practice, tournament,
+    /// Grand Prix).
+    treasure: treasure::TreasureMeter,
     /// A settled match whose achievement counters wait for the same `0x0006` as
     /// [`Self::settled`], so the client-reported counters join the server's in one batch.
     pending_achievements: Option<PendingAchievements>,
@@ -5640,6 +5644,75 @@ where
         }
     }
 
+    /// The Treasure Hunter bonus this connection's player carries into a match: caddie cards
+    /// in slots 5–8 of the equipped character and running special cards
+    /// ([`treasure::TreasureBonus::from_cards`]).
+    async fn retail_treasure_bonus(
+        &self,
+        connection_id: PlayerConnectionId,
+    ) -> treasure::TreasureBonus {
+        let Some(account_id) = self.retail_member_account(connection_id).await else {
+            return treasure::TreasureBonus::default();
+        };
+        let caddie = match self.repository.load_player_snapshot(account_id).await {
+            Ok(snapshot) => snapshot
+                .characters
+                .iter()
+                .find(|character| character.id == snapshot.equipment.character_id)
+                .map(|character| {
+                    character
+                        .progress
+                        .cards
+                        .iter()
+                        .skip(4)
+                        .take(4)
+                        .filter_map(|card| self.catalog.card(ItemTypeId::new(*card)))
+                        .filter(|info| info.kind == pangya_data::CardKind::Caddie)
+                        .map(|info| (info.effect, info.effect_amount))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let special = self
+            .repository
+            .active_special_cards(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|card| (card.effect, card.amount));
+        treasure::TreasureBonus::from_cards(caddie, special)
+    }
+
+    /// The account seated on this connection, from its room.
+    async fn retail_member_account(&self, connection_id: PlayerConnectionId) -> Option<AccountId> {
+        match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => snapshot
+                .members()
+                .iter()
+                .find(|member| member.connection_id() == connection_id)
+                .map(MemberSnapshot::account_id),
+            _ => None,
+        }
+    }
+
+    /// Adds a finished solo hole to the player's Treasure Hunter meter and shows it
+    /// (`0x0132`), as SuperSS's tournament and practice `changeHole` do
+    /// (`GAME/tourney.cpp:248`, `GAME/practice.cpp:59`, `GAME/tourney_base.cpp:2066-2097`).
+    async fn send_retail_treasure_points(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+        strokes: u32,
+    ) -> Result<(), GameRuntimeError> {
+        let points = match_context.treasure.finish_hole(strokes);
+        self.send(framed, &RetailTreasurePoints { points }).await
+    }
+
     async fn persist_stroke_abort_by_room(
         &self,
         room_id: RoomId,
@@ -6314,6 +6387,10 @@ where
                             begin.config().hole_mode(),
                         )
                         .await;
+                    match_context.treasure = treasure::TreasureMeter::new(
+                        self.retail_treasure_bonus(connection_id).await,
+                        &played_hole_pars(begin.config()),
+                    );
                     match_context.grand_prix = self
                         .draw_retail_grand_prix_field(
                             connection_id,
@@ -8855,6 +8932,15 @@ where
                     .lobby
                     .route_solo(identity.connection_id, LobbySoloCommand::PrepareFinish)
                     .await;
+                // SuperSS's `changeHole` adds the hole to the Treasure Hunter meter before it
+                // reports the hole finished (`GAME/practice.cpp:57-65`, `GAME/tourney.cpp:244-252`).
+                if matches!(
+                    prepared,
+                    Ok(LobbySoloRouteResult::Commit(_) | LobbySoloRouteResult::Applied)
+                ) {
+                    self.send_retail_treasure_points(framed, match_context, *strokes)
+                        .await?;
+                }
                 self.send(framed, &RetailFinishHole).await?;
                 let commit = match prepared {
                     Ok(LobbySoloRouteResult::Commit(commit)) => commit,
@@ -15813,6 +15899,16 @@ fn observe_stroke_result(
             stroke_error_outcome(*error)
         }
     }
+}
+
+/// Each played hole's par in play order, from the plan's per-hole pars or its declared par.
+fn played_hole_pars(plan: MatchPlan) -> Vec<u8> {
+    (1..=plan.hole_count())
+        .map(|holes| {
+            let par = plan.par_through(holes) - plan.par_through(holes - 1);
+            u8::try_from(par).unwrap_or(0)
+        })
+        .collect()
 }
 
 const fn retail_weather(weather: pangya_domain::Weather) -> RetailWeather {

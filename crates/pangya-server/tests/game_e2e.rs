@@ -8508,11 +8508,13 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
         .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
         .expect("one-hole course");
     let account = create_account(&pool, "RetailGolfer", 1, 0x1000_0000).await;
-    // A running Pang % special card (effect 2, 50%) pays half the reward again (issues #5/#90).
+    // A running Pang % special card (effect 2, 50%) pays half the reward again, and a Treasure
+    // Hunt card (effect 18, +5) adds to every hole's treasure points (issues #5/#90).
     sqlx::query(
         "INSERT INTO special_card_effects \
          (account_id, effect, card_type_id, amount, started_at, expires_at) \
-         VALUES ($1, 2, 2088763395, 50, now(), now() + interval '1 hour')",
+         VALUES ($1, 2, 2088763395, 50, now(), now() + interval '1 hour'), \
+                ($1, 18, 2088763425, 5, now(), now() + interval '1 hour')",
     )
     .bind(account.account.id.get())
     .execute(&pool)
@@ -8735,8 +8737,15 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     send_packet(&mut stream, key, 20, 0x0019, &relief).await;
     assert_eq!(receive_packet(&mut stream, key).await, (0x0060, relief));
 
-    // Finishing marks that already-counted stroke as holed and settles durably.
+    // Finishing marks that already-counted stroke as holed and settles durably. The Treasure
+    // Hunter meter comes first: a hole in one earns 100 points, and the running Treasure Hunt
+    // card (special effect 18) adds 5 (issues #5/#90).
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0132, 105_u32.to_le_bytes().to_vec()),
+        "treasure meter"
+    );
     assert_eq!(
         receive_packet(&mut stream, key).await.0,
         0x0065,
@@ -9006,8 +9015,9 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
 
     // Finishing hole one answers 0x0065 alone: the next hole is introduced only once the
     // client reports it loaded (pangbox `game/room/room.go:767-777`, `:558-565`; SuperSS
-    // `GAME/tourney_base.cpp:242-276`).
+    // `GAME/tourney_base.cpp:242-276`). The Treasure Hunter meter precedes it.
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0132);
     assert_eq!(
         receive_packet(&mut stream, key).await.0,
         0x0065,
@@ -9092,6 +9102,11 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
         assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
         send_packet(&mut stream, key, salt, 0x0031, &[]).await;
         salt += 1;
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            0x0132,
+            "hole {hole} treasure meter"
+        );
         assert_eq!(
             receive_packet(&mut stream, key).await.0,
             0x0065,
@@ -9325,6 +9340,7 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0132);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0065);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0066, "settled");
     let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
@@ -16905,9 +16921,9 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
     let opcodes: Vec<u16> = finished.iter().map(|(opcode, _)| *opcode).collect();
     assert_eq!(
-        opcodes[..2],
-        [0x0065, 0x0066],
-        "hole finished, card settled"
+        opcodes[..3],
+        [0x0132, 0x0065, 0x0066],
+        "treasure meter, hole finished, card settled"
     );
     // Then the podium, the event's reward and the clear, in SuperSS's order.
     let tail: Vec<u16> = opcodes

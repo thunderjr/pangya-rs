@@ -200,7 +200,7 @@ async fn game_retail_tournament_plays_every_card_at_once_and_ranks_the_field(poo
     let host_frames = play_hole(&mut players[0]).await;
     assert_eq!(
         host_frames,
-        [0x0065, 0x006d, 0x0040, 0x006c],
+        [0x0132, 0x0065, 0x006d, 0x0040, 0x006c],
         "the host's card is settled and announced, and it waits for the field"
     );
     let host_id = players[0].id;
@@ -221,12 +221,12 @@ async fn game_retail_tournament_plays_every_card_at_once_and_ranks_the_field(poo
     // The guest finishes last, which closes the tournament for both.
     let guest_frames = play_hole(&mut players[1]).await;
     assert_eq!(
-        guest_frames[..4],
-        [0x0065, 0x006d, 0x0040, 0x006c],
+        guest_frames[..5],
+        [0x0132, 0x0065, 0x006d, 0x0040, 0x006c],
         "{guest_frames:04x?}"
     );
     assert_eq!(
-        guest_frames[4..7],
+        guest_frames[5..8],
         [0x00ce, 0x0079, 0x00c8],
         "{guest_frames:04x?}"
     );
@@ -307,8 +307,10 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
 
     let frames = play_hole(&mut players[0]).await;
     assert_eq!(
-        frames[..7],
-        [0x0065, 0x006d, 0x0040, 0x006c, 0x00ce, 0x0079, 0x00c8],
+        frames[..8],
+        [
+            0x0132, 0x0065, 0x006d, 0x0040, 0x006c, 0x00ce, 0x0079, 0x00c8
+        ],
         "{frames:04x?}"
     );
 

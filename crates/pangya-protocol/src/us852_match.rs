@@ -448,6 +448,31 @@ impl EncodePacket for RetailHoleWeather {
     }
 }
 
+/// The Treasure Hunter meter, server opcode `0x0132`.
+///
+/// PacketDoc `gameservice/server/0132.ksy`: one `u32`, the points so far, which may pass the
+/// 1,000 the meter draws. SuperSS sends it as each hole is finished
+/// (`GAME/tourney_base.cpp:2066-2097`, `GAME/versus_base.cpp:4716-4746`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailTreasurePoints {
+    /// Points so far.
+    pub points: u32,
+}
+
+impl EncodePacket for RetailTreasurePoints {
+    const OPCODE: u16 = 0x0132;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.points);
+        Ok(())
+    }
+}
+
 /// Hole wind, server opcode `0x005b`.
 ///
 /// Layout and units from SuperSS-Dev `GAME/versus_base.cpp:237-243` and
