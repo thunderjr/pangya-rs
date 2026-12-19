@@ -774,6 +774,13 @@ struct ScheduledDeadline {
     kind: MatchDeadlineKind,
 }
 
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingStrokePersistence {
     Abort(AbortStrokeMatch),
@@ -2960,6 +2967,13 @@ enum RoomCommand {
 }
 
 /// Persistence work retained by a room closure/control transition.
+// A settlement carries the whole roster with each player's retail-v1 evidence. These values
+// are built once per match end and stay `Copy` across the room, lobby and connection tasks;
+// boxing them would only trade that for an allocation.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one settlement per match end; kept Copy across actor boundaries"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoomCloseOutcome {
     /// No active persistence work.
