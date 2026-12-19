@@ -1189,6 +1189,16 @@ impl RoomState {
             if let Some(index) = next_owner {
                 self.members[index].owner = true;
             }
+            // An artifact is the master's own item, paid for with the master's mana at the
+            // end of the game (SuperSS-Dev `GAME/game.cpp:1597-1620`). A new master does not
+            // inherit it. A Grand Prix room's "artifact" is the event's rule and stays.
+            let profile = self.settings.profile();
+            if profile.grand_prix.is_none() && profile.artifact_id != 0 {
+                self.settings = self.settings.with_profile(pangya_domain::RoomProfile {
+                    artifact_id: 0,
+                    ..profile
+                });
+            }
         }
         Ok(Some(self.snapshot()))
     }
@@ -5043,6 +5053,49 @@ mod tests {
                 .len(),
             snapshot.members().len()
         );
+    }
+
+    /// The artifact is the departing master's item and mana (SuperSS-Dev
+    /// `GAME/game.cpp:1597-1620`), so the new master does not inherit it.
+    #[test]
+    fn pure_owner_transfer_clears_the_artifact() {
+        let (mut state, _rx) = state(4, None);
+        let (tx, _receiver) = mpsc::channel(8);
+        assert!(state.join(identity(2), None, tx).is_ok());
+        let settings = state.settings.with_profile(pangya_domain::RoomProfile {
+            artifact_id: 0x1A00_01A6,
+            ..state.settings.profile()
+        });
+        assert!(state.update_settings(id(1), settings).is_ok());
+        let snapshot = state
+            .remove(id(1))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(snapshot.summary().profile().artifact_id, 0);
+    }
+
+    #[test]
+    fn pure_owner_departure_keeps_a_grand_prix_rule() {
+        let (mut state, _rx) = state(4, None);
+        let (tx, _receiver) = mpsc::channel(8);
+        assert!(state.join(identity(2), None, tx).is_ok());
+        let settings = state.settings.with_profile(pangya_domain::RoomProfile {
+            artifact_id: 0x1A00_0266,
+            grand_prix: Some(pangya_domain::RoomGrandPrix {
+                event_type_id: 1,
+                link: 0,
+                hole_time_ms: 0,
+            }),
+            ..state.settings.profile()
+        });
+        state.settings = settings;
+        let snapshot = state
+            .remove(id(1))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(snapshot.summary().profile().artifact_id, 0x1A00_0266);
     }
 
     #[test]

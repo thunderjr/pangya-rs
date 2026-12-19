@@ -583,6 +583,12 @@ pub struct RetailRoomCreate {
     pub name: Vec<u8>,
     /// Password; empty means public.
     pub password: Vec<u8>,
+    /// Artifact the creator selected, or zero for none.
+    ///
+    /// PacketDoc `gameservice/client/0008.ksy` leaves the trailing four bytes as `unknown_c`;
+    /// SuperSS-Dev reads them as the room's artifact (`GAME/channel.cpp:1465`,
+    /// `ri.artefato = _packet->readUint32()`). A frame without them selects none.
+    pub artifact_id: u32,
 }
 
 impl DecodePacket for RetailRoomCreate {
@@ -603,6 +609,11 @@ impl DecodePacket for RetailRoomCreate {
         let _unknown_b = reader.array::<5>()?;
         let name = reader.pstring(ROOM_NAME_BYTES)?.to_vec();
         let password = reader.pstring(ROOM_NAME_BYTES)?.to_vec();
+        let artifact_id = if reader.remaining() >= 4 {
+            reader.u32_le()?
+        } else {
+            0
+        };
         Ok(Self {
             shot_timer_ms,
             game_timer_ms,
@@ -612,6 +623,7 @@ impl DecodePacket for RetailRoomCreate {
             course,
             name,
             password,
+            artifact_id,
         })
     }
 }
@@ -2969,6 +2981,29 @@ mod tests {
         assert_eq!(decoded.course, 1);
         assert_eq!(decoded.name, b"My Room");
         assert!(decoded.password.is_empty());
+        assert_eq!(decoded.artifact_id, 0);
+    }
+
+    /// SuperSS-Dev `GAME/channel.cpp:1465` reads the trailing `u32` as the artifact.
+    #[test]
+    fn room_create_decodes_the_trailing_artifact() {
+        let mut writer = PacketWriter::default();
+        writer.u8(0);
+        writer.u32_le(30_000);
+        writer.u32_le(600_000);
+        writer.u8(4);
+        writer.u8(RetailRoomType::Versus as u8);
+        writer.u8(3);
+        writer.u8(1);
+        writer.bytes(&[0; 5]);
+        writer.pstring(b"My Room", ROOM_NAME_BYTES).expect("name");
+        writer.pstring(b"", ROOM_NAME_BYTES).expect("password");
+        writer.u32_le(0x1A00_01A6);
+        let payload = writer.into_inner();
+        let decoded =
+            decode_packet_payload::<RetailRoomCreate>(&payload, &profile(), ServiceKind::Game)
+                .expect("decode");
+        assert_eq!(decoded.artifact_id, 0x1A00_01A6);
     }
 
     /// `pangbox--packetdoc` `gameservice/client/000a.ksy` defines this tagged sequence;
