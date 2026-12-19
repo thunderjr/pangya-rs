@@ -889,6 +889,8 @@ enum AbortResolution {
 #[derive(Clone, Debug, Default)]
 struct ConnectionMatchContext {
     stroke: Option<ConnectionStrokeContext>,
+    /// The match this connection is playing, for the live board.
+    live: Option<LiveMatch>,
     /// One-based hole currently loading/playing in a retail card.
     solo_hole: u8,
     /// A practice card moved to its next hole and the client is loading it: the hole's
@@ -1094,6 +1096,40 @@ struct ConnectionStrokeContext {
     /// The participant this connection was last told owns the turn, so a handover can name
     /// the player whose turn ended. Retail has no phase frame that carries it.
     active: Option<PlayerConnectionId>,
+}
+
+/// The begin requests a live match can start from.
+trait LiveMatchSource {
+    fn live_match_id(&self) -> uuid::Uuid;
+    fn live_course_id(&self) -> u32;
+}
+
+impl LiveMatchSource for pangya_domain::BeginSoloMatch {
+    fn live_match_id(&self) -> uuid::Uuid {
+        self.match_id().get()
+    }
+    fn live_course_id(&self) -> u32 {
+        self.config().course_id().get()
+    }
+}
+
+impl LiveMatchSource for BeginStrokeMatch {
+    fn live_match_id(&self) -> uuid::Uuid {
+        self.match_id().get()
+    }
+    fn live_course_id(&self) -> u32 {
+        self.config().course_id().get()
+    }
+}
+
+/// What the live board needs about the match being played, fixed at its start.
+#[derive(Clone, Copy, Debug)]
+struct LiveMatch {
+    account_id: AccountId,
+    room_id: Option<u32>,
+    match_id: uuid::Uuid,
+    /// The course's zero-based wire ordinal.
+    course: u8,
 }
 
 struct Admission {
@@ -1548,6 +1584,8 @@ where
     box_tables: Arc<BoxTables>,
     /// Scratchy cards and prizes (`data.scratchy_table`); empty unless the operator supplies one.
     scratchy_table: Arc<ScratchyTable>,
+    /// Each player's current hole, for the read-only operator view.
+    live_board: pangya_domain::LiveBoard,
     config: GameRuntimeConfig,
     clock: Arc<dyn GameClock>,
     message_server: pangya_protocol::MessageServerEntry,
@@ -1595,6 +1633,13 @@ where
     #[must_use]
     pub fn with_shop_overlay(mut self, overlay: watch::Receiver<ShopOverlay>) -> Self {
         self.shop_overlay = overlay;
+        self
+    }
+    /// Publishes each player's current hole on `board`, which a read-only operator endpoint
+    /// reads.
+    #[must_use]
+    pub fn with_live_board(mut self, board: pangya_domain::LiveBoard) -> Self {
+        self.live_board = board;
         self
     }
     /// Installs the box prize tables client `0x00EF` draws from. Without them every box is
@@ -1840,6 +1885,7 @@ where
             shop_overlay: watch::channel(ShopOverlay::default()).1,
             box_tables: Arc::new(BoxTables::default()),
             scratchy_table: Arc::new(ScratchyTable::default()),
+            live_board: pangya_domain::LiveBoard::default(),
             connection_ids: AtomicU64::new(1),
             global_connections: Arc::new(Semaphore::new(limits.global_connections)),
             source_connections: KeyedCapacityRegistry::new(
@@ -2197,6 +2243,16 @@ where
             } else {
                 idle_deadline
             };
+            // A player out of every match has no live hole, however it left the last one.
+            if !matches!(
+                state,
+                GameState::InMatchLoading
+                    | GameState::InMatch
+                    | GameState::InStrokeLoading
+                    | GameState::InStrokeMatch
+            ) {
+                self.end_live_match(&mut match_context);
+            }
             let sleeper = sleep_until(deadline.into());
             tokio::pin!(sleeper);
             tokio::select! {
@@ -2305,12 +2361,14 @@ where
                         Ok(RoomEventEffect::Remain) => {}
                         Ok(RoomEventEffect::EnterChannel) => {
                             retail_stroke_sequence.clear();
+                            self.end_live_match(&mut match_context);
                             state = GameState::InChannel;
                             room_id = None;
                             self.social.set_room(connection_id, None);
                         }
                         Ok(RoomEventEffect::EnterRoom) => {
                             retail_stroke_sequence.clear();
+                            self.end_live_match(&mut match_context);
                             state = GameState::InRoom;
                             match_context = ConnectionMatchContext {
                                 settled: match_context.settled.take(),
@@ -3892,6 +3950,9 @@ where
             }
         };
         self.social.remove(connection_id);
+        if let Some(identity) = identity.as_ref() {
+            self.live_board.clear(identity.account_id);
+        }
         if let Some(identity) = identity.as_ref()
             && let Ok(mut targets) = self.invite_targets.lock()
         {
@@ -6434,6 +6495,7 @@ where
                     match_context.artifact_charge = self
                         .retail_artifact_charge(connection_id, begin.match_id())
                         .await;
+                    match_context.live = self.live_match(connection_id, room_id, begin);
                     // A solo hole has no turn arbitration, so the client's own timers are the
                     // only ones, and it is told the same defaults it shows for practice.
                     let roster = self.retail_match_roster(connection_id).await;
@@ -6503,6 +6565,7 @@ where
                                 framed,
                                 atmosphere,
                                 match_context.solo_hole,
+                                match_context.live,
                             )
                             .await?;
                         }
@@ -6575,6 +6638,7 @@ where
                 // Settlement is acknowledged by the retail hole-finished frame the command
                 // handler sends, so the synthetic result/balance pair is redundant.
                 RoomEvent::SoloCommitted(result) => {
+                    self.end_live_match(match_context);
                     if let Some(field) = match_context.grand_prix.take() {
                         self.finish_retail_grand_prix(framed, field, *result)
                             .await?;
@@ -6590,6 +6654,7 @@ where
                     match_context.artifact_charge = self
                         .retail_artifact_charge(connection_id, begin.match_id())
                         .await;
+                    match_context.live = self.live_match(connection_id, room_id, begin);
                     // The timers the client counts down with are the ones the room actor will
                     // actually enforce, so a shot that runs out on screen is the shot the
                     // server forfeits.
@@ -6680,6 +6745,7 @@ where
                                 wind_card: context.wind_card,
                             },
                             hole,
+                            match_context.live,
                         )
                         .await?;
                         self.send(
@@ -6716,6 +6782,7 @@ where
                                         framed,
                                         atmosphere,
                                         context.hole,
+                                        match_context.live,
                                     )
                                     .await?;
                                 }
@@ -6946,6 +7013,7 @@ where
                 }
                 RoomEvent::StrokeCommitted(result)
                 | RoomEvent::StrokeCommittedWithGeneration { result, .. } => {
+                    self.end_live_match(match_context);
                     // The actor emitted this only after durable settlement. Recording before the
                     // completion frames keeps a client-visible completed match and its history
                     // atomic from an observer's point of view.
@@ -7049,6 +7117,7 @@ where
                 // An abort pays nothing, and there is no retail frame that says so. The room
                 // is what the client returns to either way.
                 RoomEvent::StrokeAborted(_) => {
+                    self.end_live_match(match_context);
                     match_context.stroke = None;
                     return Ok(RoomEventEffect::EnterRoom);
                 }
@@ -8120,11 +8189,43 @@ where
     /// Sends the weather and wind the hole is played under, once its players are all loaded.
     ///
     /// `hole` is the one-based hole of the card being introduced; each one draws its own wind.
+    /// What the live board keeps about a match this connection starts.
+    fn live_match(
+        &self,
+        connection_id: PlayerConnectionId,
+        room_id: Option<RoomId>,
+        begin: &impl LiveMatchSource,
+    ) -> Option<LiveMatch> {
+        let live = LiveMatch {
+            account_id: self.social.account_for_connection(connection_id)?,
+            room_id: room_id.map(RoomId::get),
+            match_id: begin.live_match_id(),
+            // Domain course ids are one above the wire ordinal (`retail_match_plan`).
+            course: u8::try_from(begin.live_course_id().saturating_sub(1)).ok()?,
+        };
+        self.live_board.begin_match(
+            live.account_id,
+            self.clock.now(),
+            live.room_id,
+            Some(live.match_id),
+            Some(live.course),
+        );
+        Some(live)
+    }
+
+    /// Ends this connection's live-board entry: its match is over or it left.
+    fn end_live_match(&self, match_context: &mut ConnectionMatchContext) {
+        if let Some(live) = match_context.live.take() {
+            self.live_board.clear(live.account_id);
+        }
+    }
+
     async fn send_retail_hole_atmosphere(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
         atmosphere: RetailHoleAtmosphere,
         hole: u8,
+        live: Option<LiveMatch>,
     ) -> Result<(), GameRuntimeError> {
         let RetailHoleAtmosphere {
             card_weather,
@@ -8136,6 +8237,27 @@ where
             .get(usize::from(hole.saturating_sub(1)))
             .copied()
             .unwrap_or(RetailWeather::Clear);
+        // The live board starts the hole with what the client is about to be told.
+        if let Some(live) = live {
+            let wind = retail_hole_wind(seed, hole, wind_range);
+            self.live_board.start_hole(
+                live.account_id,
+                self.clock.now(),
+                live.room_id,
+                Some(live.match_id),
+                Some(live.course),
+                hole.saturating_sub(1),
+                match weather {
+                    RetailWeather::Clear => pangya_domain::LiveWeather::Clear,
+                    RetailWeather::Cloudy => pangya_domain::LiveWeather::Cloudy,
+                    RetailWeather::Raining => pangya_domain::LiveWeather::Rain,
+                },
+                pangya_domain::LiveWind {
+                    strength: wind.strength(),
+                    heading: wind.heading(),
+                },
+            );
+        }
         self.send(framed, &RetailHoleWeather { weather }).await?;
         let mut wind = retail_hole_wind_frame(seed, hole, wind_range);
         // The hole's wind is the room's, already inside its artifact range; a caddie wind card
@@ -9165,6 +9287,7 @@ where
                             framed,
                             atmosphere,
                             match_context.solo_hole,
+                            match_context.live,
                         )
                         .await?;
                     }
@@ -9561,6 +9684,15 @@ where
                     &CompatibilityProfile::US_852,
                     ServiceKind::Game,
                 ) {
+                    let live_point = |[x, z]: [f32; 2]| pangya_domain::LivePoint { x, y: None, z };
+                    self.live_board.hole_info(
+                        identity.account_id,
+                        self.clock.now(),
+                        info.hole,
+                        info.par,
+                        live_point(info.tee),
+                        live_point(info.pin),
+                    );
                     let point = |[x, z]: [f32; 2]| BallPosition { x, y: 0.0, z };
                     let _tracked = self
                         .lobby
@@ -9649,6 +9781,12 @@ where
                 ) && u64::from(report.connection_id) == identity.connection_id.get()
                 {
                     let [x, y, z] = report.position;
+                    self.live_board.ball_moved(
+                        identity.account_id,
+                        self.clock.now(),
+                        pangya_domain::LivePoint { x, y: Some(y), z },
+                        Some(report.state),
+                    );
                     let _tracked = self
                         .lobby
                         .route_stroke(
