@@ -57,6 +57,7 @@ mod caddies;
 mod cards;
 mod club_sets;
 mod economy;
+mod item_buffs;
 mod locker;
 mod magic_box;
 mod mail;
