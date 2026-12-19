@@ -1140,6 +1140,38 @@ impl EncodePacket for RetailPangBalance {
     }
 }
 
+/// Level-up notice, server opcode `0x010F`: the client shows its level-up message.
+///
+/// # Provenance
+///
+/// `u32` status (zero), `u8` levels gained, `u8` new level: SuperSS-Dev `player::addExp`
+/// (`Server Lib/Game Server/SESSION/player.cpp:182-190`). K4T `GPlayer.SendLevelUp`
+/// (`Src/Py_Game/Py_Game/Client/GPlayerPackets.cs:394-410`) writes the same shape but puts the
+/// new level in both bytes; SuperSS's count is used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailLevelUp {
+    /// Levels gained at once, at least one.
+    pub gained: u8,
+    /// The level reached.
+    pub level: u8,
+}
+
+impl EncodePacket for RetailLevelUp {
+    const OPCODE: u16 = 0x010f;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(0);
+        writer.u8(self.gained);
+        writer.u8(self.level);
+        Ok(())
+    }
+}
+
 /// Point ("cookie") balance, server opcode `0x0096`.
 ///
 /// # Provenance

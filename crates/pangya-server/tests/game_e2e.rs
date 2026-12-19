@@ -12970,7 +12970,8 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
         connect_retail_cards(&pool, address, account, "SpecialCards").await;
     assert_eq!(equipped, vec![0, 0], "nothing running yet");
 
-    // Experience card: 0x0160 success with zero dates, then 0x01D9 with the new total.
+    // Experience card: 0x0160 success with zero dates. 7 + 25 passes Rookie F's 30, so 0x010F
+    // announces level 1, then 0x01D9 carries level 1 and the 2 experience within it.
     send_packet(&mut stream, key, 3, 0x00bd, &EXPERIENCE_CARD.to_le_bytes()).await;
     let (opcode, used) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0160);
@@ -12978,12 +12979,18 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
     assert_eq!(&used[0..4], &[0; 4]);
     assert_eq!(&used[8..12], &EXPERIENCE_CARD.to_le_bytes());
     assert_eq!(&used[28..60], &[0; 32], "an instant card has no dates");
-    let (opcode, experience) = receive_packet(&mut stream, key).await;
-    assert_eq!(opcode, 0x01d9);
-    assert_eq!(&experience[4..8], &32_u32.to_le_bytes());
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x010f, vec![0, 0, 0, 0, 1, 1])
+    );
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x01d9, vec![1, 0, 0, 0, 2, 0, 0, 0])
+    );
     // Replaying the frame uses nothing twice.
     send_packet(&mut stream, key, 3, 0x00bd, &EXPERIENCE_CARD.to_le_bytes()).await;
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0160);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x010f);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x01d9);
 
     // Pang card: 0x0160, then the balance in 0x00C8.
@@ -13032,13 +13039,13 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
         (0x0160, 0x0550_0354_u32.to_le_bytes().to_vec())
     );
 
-    let (pang, experience): (i64, i64) =
-        sqlx::query_as("SELECT pang, experience FROM profiles WHERE account_id = $1")
+    let (pang, experience, rank): (i64, i64, i32) =
+        sqlx::query_as("SELECT pang, experience, rank::int4 FROM profiles WHERE account_id = $1")
             .bind(account.get())
             .fetch_one(&pool)
             .await
             .expect("profile");
-    assert_eq!((pang, experience), (2100, 32));
+    assert_eq!((pang, experience, rank), (2100, 32, 1));
     let left: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM inventory_items WHERE account_id = $1 AND inventory_class = 'card'",
     )

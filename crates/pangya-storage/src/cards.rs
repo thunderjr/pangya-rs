@@ -696,12 +696,13 @@ impl PgRepository {
             }
         }
         sqlx::query(
-            "UPDATE profiles SET pang = $2, experience = $3, updated_at = now() \
+            "UPDATE profiles SET pang = $2, experience = $3, rank = $4, updated_at = now() \
              WHERE account_id = $1",
         )
         .bind(request.account_id.get())
         .bind(pang)
         .bind(experience)
+        .bind(persisted_level(experience))
         .execute(&mut *transaction)
         .await
         .map_err(economy_db_error)?;
