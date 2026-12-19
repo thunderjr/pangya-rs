@@ -10147,6 +10147,17 @@ where
         )
         .map_err(|_| GameRuntimeError::InvalidConfig)?
         .with_loading_departure_continuing();
+        // A Match room plays as two teams sharing a ball each (issue #24).
+        let plan = if team_match::is_team_mode(profile.mode) {
+            let teams: Vec<u8> = members.iter().map(MemberSnapshot::team).collect();
+            match plan.with_teams(&teams) {
+                Ok(plan) => plan,
+                // The room refuses the same start; leave both clients in the room.
+                Err(_) => return Ok(()),
+            }
+        } else {
+            plan
+        };
         let begin = match self
             .lobby
             .route_stroke(
