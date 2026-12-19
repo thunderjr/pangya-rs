@@ -297,6 +297,53 @@ class AuthorClientIffTests(unittest.TestCase):
                 extract.entry_bytes(retail_pak, retail_entries[0][1]), destination.read_bytes()
             )
 
+    def test_overlay_carries_item_buff_rows_into_an_empty_base_table(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "base.iff"
+            with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("ClubSet.iff", table([(0x10000001, 5000, 0x20)]))
+                # The U.S. PAK's buff table: a header and no rows.
+                archive.writestr("TimeLimitItem.iff", struct.pack("<HHI", 0, 24, 13))
+            buffs = struct.pack("<HHI", 1, 65, 13) + bytes(100)
+            overlay = root / "loose.iff"
+            with zipfile.ZipFile(overlay, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("TimeLimitItem.iff", buffs)
+            offers = [author.Offer("ClubSet.iff", 0x10000001, 100)]
+            loaded = author.load_overlays(overlay, ["TimeLimitItem.iff"])
+            destination = root / "custom.iff"
+            author.author_archive(source, destination, ["ClubSet.iff"], offers, False, loaded)
+            with zipfile.ZipFile(destination) as archive:
+                self.assertEqual(archive.read("TimeLimitItem.iff"), buffs)
+
+            # A different record width than the base's rows is refused.
+            with zipfile.ZipFile(source, "a") as archive:
+                archive.writestr("Wide.iff", struct.pack("<HHI", 1, 0, 13) + bytes(96))
+            with self.assertRaises(author.AuthorError):
+                author.author_archive(
+                    source,
+                    root / "bad.iff",
+                    ["ClubSet.iff"],
+                    offers,
+                    False,
+                    {"Wide.iff": buffs},
+                )
+
+    def test_an_empty_optional_server_table_is_left_out_of_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            archive_path = root / "authored.iff"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                for name in author.SERVER_TABLE_KINDS:
+                    if name == "TimeLimitItem.iff":
+                        archive.writestr(name, struct.pack("<HHI", 0, 24, 13))
+                    else:
+                        archive.writestr(name, struct.pack("<HHI", 1, 0, 13) + bytes(16))
+            report = author.write_server_iff_directory(archive_path, root / "server")
+            names = [entry["filename"] for entry in report["files"]]
+            self.assertNotIn("TimeLimitItem.iff", names)
+            self.assertEqual(len(names), len(author.SERVER_TABLE_KINDS) - 1)
+
     def test_rebuilds_the_winning_pak_without_touching_other_entries(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
