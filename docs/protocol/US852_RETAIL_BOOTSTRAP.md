@@ -309,6 +309,11 @@ Four details that are easy to get wrong and were pinned by tests:
   SuperSS-Dev `GAME/course.cpp` `shuffleWind` (range `{ 0, 9 }`, `% LIMIT_DEGREE` with
   `LIMIT_DEGREE = 255` in `TYPE/hole_type.hpp`) is the reference; `versus_base.cpp` logs the
   strength as `wind + 1` metres. Natural wind does not change the draw there.
+- The room narrows that range as `Course::init_hole` does (`GAME/course.cpp:364-418`):
+  Orchid Blossom 1–8 m, Penne Abacus odd metres, Titan Windmill even metres; a Grand Prix
+  rule (stored as the room's artifact) gives 1 m only, 10–15 m, 3–5 m or 7–9 m; otherwise a
+  rookie channel caps it at 1–5 m. Ordinary rooms cannot select an artifact yet (#132) and
+  channels carry no rookie flag yet (#133), so only the Grand Prix rules are live today.
 - Shots are relayed, not recomputed. The client owns trajectory; the server owns turn
   order, scoring, and persistence. The relay body is deliberately opaque.
 
