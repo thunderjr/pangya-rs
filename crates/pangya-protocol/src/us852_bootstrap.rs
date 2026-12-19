@@ -479,8 +479,10 @@ pub struct RetailInventoryItem {
     pub class: RetailInventoryClass,
     /// A club set's stats and workshop state; `None` for every other item.
     pub club: Option<RetailClubSetState>,
-    /// A rented part's rental window, Unix seconds `(start, end)`; `None` for an owned item.
-    pub rental: Option<(i64, i64)>,
+    /// A timed item's flag and window, Unix seconds `(flag, start, end)`: [`RETAIL_RENTAL_FLAG`]
+    /// for a rented part, [`RETAIL_TIMED_FLAG`] for an item that runs out; `None` for an owned
+    /// item.
+    pub rental: Option<(u8, i64, i64)>,
 }
 
 /// A club set's progression as the inventory entry carries it: the bought stat levels in
@@ -506,6 +508,9 @@ pub struct RetailClubSetState {
 
 /// SuperSS's inventory flag for a part rented by the day (`GAME/item_manager.cpp:259-266`).
 pub const RETAIL_RENTAL_FLAG: u8 = 0x60;
+/// SuperSS's inventory flag for an item that runs out by the day and is then gone, such as a
+/// Magic Box random-box part (`GAME/item_manager.cpp:266-276`).
+pub const RETAIL_TIMED_FLAG: u8 = 0x20;
 
 /// Hours left in a rental ending at `end` (Unix seconds), counted from now; zero once over.
 fn rental_hours_left(end: i64) -> u32 {
@@ -524,7 +529,7 @@ impl RetailInventoryItem {
         writer.u32_le(self.item_id);
         writer.u32_le(self.item_type_id);
         // `ano`: a rental's hours left (SuperSS `WarehouseItem`, `pangya_game_st.h:1209-1286`).
-        writer.u32_le(self.rental.map_or(0, |(_, end)| rental_hours_left(end)));
+        writer.u32_le(self.rental.map_or(0, |(_, _, end)| rental_hours_left(end)));
         if let Some(club) = self.club {
             for stat in club.stats {
                 writer.u16_le(stat);
@@ -537,8 +542,8 @@ impl RetailInventoryItem {
         // A rented part carries SuperSS's day-rental flag `0x60` and its window as `i64` Unix
         // times (`item_manager.cpp:1812-1921`; K4T `PlayerItemData.cs:604-621`).
         match self.rental {
-            Some((start, end)) => {
-                writer.u8(RETAIL_RENTAL_FLAG);
+            Some((flag, start, end)) => {
+                writer.u8(flag);
                 writer.u64_le(u64::try_from(start).unwrap_or(0));
                 writer.u64_le(u64::try_from(end).unwrap_or(0));
             }

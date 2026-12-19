@@ -15005,6 +15005,7 @@ where
                     continue;
                 }
                 changes.push(RetailStatusChange {
+                    flag_time: 0,
                     type_id: quest.quest_type_id,
                     id: quest_wire_id(quest.id),
                     before: 0,
@@ -15149,6 +15150,7 @@ where
                     .iter()
                     .map(
                         |&(inventory_id, type_id, before, after)| RetailStatusChange {
+                            flag_time: 0,
                             type_id,
                             id: quest_wire_id(inventory_id),
                             before,
@@ -16425,11 +16427,18 @@ where
                     .find(|progress| progress.inventory_id == item.id.get())
                     .map_or_else(RetailClubSetState::default, club_set_state)
             });
-            // A rental's window: it always ran seven days from its last rent or extend
-            // (`RETAIL_RENTAL_DAYS`), so its start is read back from its end.
+            // A timed row's flag and window: its own start when recorded (migration 0086), or
+            // seven days before its end for a rental from before then.
             let rental = item.expires_at.map(|ends| {
                 let end = i64::from(unix_seconds(ends));
-                (end - i64::from(RETAIL_RENTAL_DAYS) * 86_400, end)
+                match item.timed {
+                    Some((flag, from)) => (flag, i64::from(unix_seconds(from)), end),
+                    None => (
+                        pangya_protocol::RETAIL_RENTAL_FLAG,
+                        end - i64::from(RETAIL_RENTAL_DAYS) * 86_400,
+                        end,
+                    ),
+                }
             });
             RetailInventoryItem {
                 rental,
@@ -17670,6 +17679,7 @@ fn quest_wire_id(id: i64) -> u32 {
 fn counter_change(counter: &QuestCounter, before: u32, after: u32) -> RetailStatusChange {
     let delta = i64::from(after) - i64::from(before);
     RetailStatusChange {
+        flag_time: 0,
         type_id: counter.counter_type_id,
         id: quest_wire_id(counter.id),
         before,

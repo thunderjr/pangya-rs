@@ -7,17 +7,25 @@
 
 use super::*;
 use pangya_domain::{
-    CaddieFeeOutcome, InventoryItemId, MagicBoxExchange, MagicBoxIngredient, MagicBoxOutcome,
-    OwnedCaddie,
+    CaddieFeeOutcome, InventoryItemId, MagicBoxExchange, MagicBoxGrant, MagicBoxGranted,
+    MagicBoxIngredient, MagicBoxOutcome, MagicBoxRefusal, OwnedCaddie,
 };
 use pangya_protocol::{
-    RETAIL_MAGIC_BOX_FAILED, RetailCaddieHolidayNotice, RetailCaddieHolidayPaid,
+    RETAIL_MAGIC_BOX_ADD_FAILED, RETAIL_MAGIC_BOX_ALREADY_OWNED, RETAIL_MAGIC_BOX_EMPTY_BOX,
+    RETAIL_MAGIC_BOX_EMPTY_SET, RETAIL_MAGIC_BOX_FAILED, RETAIL_MAGIC_BOX_INACTIVE,
+    RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_LEVEL, RETAIL_MAGIC_BOX_NO_RECIPE,
+    RETAIL_MAGIC_BOX_OUT_OF_DATE, RETAIL_MAGIC_BOX_TOO_MANY, RETAIL_MAGIC_BOX_UNKNOWN_RESULT,
+    RETAIL_MAGIC_BOX_WRONG_INGREDIENT, RetailCaddieHolidayNotice, RetailCaddieHolidayPaid,
     RetailCaddieHolidayPay, RetailMagicBoxExchange, RetailMagicBoxResult,
 };
 
 /// Most times one Magic Box request may run its recipe. The client's spinner stops well below
 /// this; the bound only keeps the quantity arithmetic small.
 const MAX_MAGIC_BOX_EXCHANGES: u32 = 999;
+
+/// Days a costume drawn from SuperSS's Hermes, Jester or Twilight box lasts when its own row
+/// names none (`GAME/channel.cpp:7122-7140`, boxes 2-4 at `TYPE/pangya_game_st.h:79-81`).
+const MAGIC_BOX_COSTUME_DAYS: u16 = 10;
 
 /// Picks one draw by weight; `None` for an empty or weightless table.
 pub(crate) fn weighted_draw(draws: &[(u32, u32, u32)], roll: u64) -> Option<(u32, u32)> {
@@ -167,61 +175,128 @@ where
         }
     }
 
-    /// Validates a `0x0158` request against its recipe: every recipe slot is named in order
-    /// with the recipe's item (`channel.cpp:7010-7014`), the recipe is active and in its date
-    /// window, the player has reached its level (`:7022`), and the grant is drawn or fixed
-    /// (`:7077-7120`).
+    /// Validates a `0x0158` request against its recipe and works out what it grants, or the
+    /// refusal code to send.
+    ///
+    /// The checks run in SuperSS-Dev's order with its codes (`channel.cpp:7004-7028`): the
+    /// recipe exists, is active, is named with its own items, the player has its level, and it
+    /// is in its date window. A random recipe draws once however many times it runs
+    /// (`:7077-7120`); a drawn part that is timed lasts its days, ten for the three costume
+    /// boxes without its own (`:7122-7140`). A set result is granted as its parts
+    /// (`:7154-7171`).
     fn magic_box_exchange(
         &self,
         request: &RetailMagicBoxExchange,
         player_level: u8,
-    ) -> Option<MagicBoxExchange> {
-        if !(1..=MAX_MAGIC_BOX_EXCHANGES).contains(&request.exchanges) {
-            return None;
-        }
-        let recipe = self.catalog.magic_box_recipe(request.recipe)?;
-        let now = i64::from(unix_seconds(self.clock.now()));
-        if !recipe.active || !recipe.available_at(now) || u32::from(player_level) < recipe.level {
-            return None;
+    ) -> Result<MagicBoxExchange, u32> {
+        let recipe = self
+            .catalog
+            .magic_box_recipe(request.recipe)
+            .ok_or(RETAIL_MAGIC_BOX_NO_RECIPE)?;
+        if !recipe.active {
+            return Err(RETAIL_MAGIC_BOX_INACTIVE);
         }
         let wanted: Vec<_> = recipe
             .ingredients
             .iter()
             .filter(|(type_id, _)| *type_id != 0)
             .collect();
-        if wanted.len() != request.ingredients.len() {
-            return None;
+        if wanted.len() != request.ingredients.len()
+            || !(1..=MAX_MAGIC_BOX_EXCHANGES).contains(&request.exchanges)
+        {
+            return Err(RETAIL_MAGIC_BOX_WRONG_INGREDIENT);
         }
         let mut ingredients = Vec::with_capacity(wanted.len());
         for (&(type_id, quantity), named) in wanted.into_iter().zip(&request.ingredients) {
             if named.type_id != type_id || quantity == 0 {
-                return None;
+                return Err(RETAIL_MAGIC_BOX_WRONG_INGREDIENT);
             }
             ingredients.push(MagicBoxIngredient {
-                inventory_id: InventoryItemId::new(i64::from(named.inventory_id)).ok()?,
+                inventory_id: InventoryItemId::new(i64::from(named.inventory_id))
+                    .map_err(|_| RETAIL_MAGIC_BOX_INGREDIENTS)?,
                 type_id,
-                quantity: quantity.checked_mul(request.exchanges)?,
+                quantity: quantity
+                    .checked_mul(request.exchanges)
+                    .ok_or(RETAIL_MAGIC_BOX_WRONG_INGREDIENT)?,
             });
         }
-        let (grant_type, grant_quantity) = if recipe.random_box == 0 {
+        if u32::from(player_level) < recipe.level {
+            return Err(RETAIL_MAGIC_BOX_LEVEL);
+        }
+        let now = i64::from(unix_seconds(self.clock.now()));
+        if !recipe.available_at(now) {
+            return Err(RETAIL_MAGIC_BOX_OUT_OF_DATE);
+        }
+        let (result_type, result_quantity, days) = if recipe.random_box == 0 {
             (
                 recipe.receive.0,
-                recipe.receive.1.checked_mul(request.exchanges)?,
+                recipe
+                    .receive
+                    .1
+                    .checked_mul(request.exchanges)
+                    .ok_or(RETAIL_MAGIC_BOX_FAILED)?,
+                0,
             )
         } else {
-            // A random recipe draws once however many times it runs, as the reference does.
-            weighted_draw(
-                &self.catalog.magic_box_draws(recipe.random_box),
-                OsRng.next_u64(),
-            )?
+            let draws = self.catalog.magic_box_draws(recipe.random_box);
+            if draws.is_empty() {
+                return Err(RETAIL_MAGIC_BOX_EMPTY_BOX);
+            }
+            let (type_id, quantity) =
+                weighted_draw(&draws, OsRng.next_u64()).ok_or(RETAIL_MAGIC_BOX_FAILED)?;
+            let days = self
+                .catalog
+                .shop_time_days(ItemTypeId::new(type_id))
+                .map(u16::from)
+                .unwrap_or(if (2..=4).contains(&recipe.random_box) {
+                    MAGIC_BOX_COSTUME_DAYS
+                } else {
+                    0
+                });
+            (type_id, quantity, days)
         };
-        let grant = *self.catalog.item_definition(ItemTypeId::new(grant_type))?;
-        Some(MagicBoxExchange {
+        let result = *self
+            .catalog
+            .item_definition(ItemTypeId::new(result_type))
+            .ok_or(RETAIL_MAGIC_BOX_UNKNOWN_RESULT)?;
+        let grants = if result.kind == ItemKind::SetItem {
+            let contents = self
+                .catalog
+                .set_item_contents(result.type_id)
+                .unwrap_or_default();
+            let mut grants = Vec::with_capacity(contents.len());
+            for (type_id, quantity) in contents {
+                let Some(definition) = self.catalog.item_definition(ItemTypeId::new(type_id))
+                else {
+                    continue;
+                };
+                grants.push(MagicBoxGrant {
+                    definition: *definition,
+                    quantity: quantity.max(1),
+                    days: 0,
+                });
+            }
+            if grants.is_empty() {
+                return Err(RETAIL_MAGIC_BOX_EMPTY_SET);
+            }
+            grants
+        } else {
+            vec![MagicBoxGrant {
+                definition: result,
+                quantity: result_quantity,
+                days: if result.kind == ItemKind::CharacterPart {
+                    days
+                } else {
+                    0
+                },
+            }]
+        };
+        Ok(MagicBoxExchange {
             recipe: recipe.sequence,
             exchanges: request.exchanges,
             ingredients,
-            grant,
-            grant_quantity,
+            result_type_id: result.type_id.get(),
+            grants,
         })
     }
 
@@ -233,32 +308,49 @@ where
         account_id: AccountId,
         payload: &[u8],
     ) -> Result<(), GameRuntimeError> {
-        let refused = RetailMagicBoxResult::Refused(RETAIL_MAGIC_BOX_FAILED);
-        let Ok(request) = decode_packet_payload::<RetailMagicBoxExchange>(
+        let refuse = |code| RetailMagicBoxResult::Refused(code);
+        let request = match decode_packet_payload::<RetailMagicBoxExchange>(
             payload,
             &CompatibilityProfile::US_852,
             ServiceKind::Game,
-        ) else {
-            return self.send(framed, &refused).await;
+        ) {
+            Ok(request) => request,
+            // The decoder's one bound is the ingredient count (`channel.cpp:6993-6995`).
+            Err(_) => return self.send(framed, &refuse(RETAIL_MAGIC_BOX_TOO_MANY)).await,
         };
         let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
-            return self.send(framed, &refused).await;
+            return self.send(framed, &refuse(RETAIL_MAGIC_BOX_FAILED)).await;
         };
-        let Some(exchange) = self.magic_box_exchange(&request, snapshot.profile.level().level)
-        else {
-            tracing::debug!(recipe = request.recipe, "magic box exchange refused");
-            return self.send(framed, &refused).await;
+        let exchange = match self.magic_box_exchange(&request, snapshot.profile.level().level) {
+            Ok(exchange) => exchange,
+            Err(code) => {
+                tracing::debug!(recipe = request.recipe, code, "magic box exchange refused");
+                return self.send(framed, &refuse(code)).await;
+            }
         };
+        let result_type_id = exchange.result_type_id;
+        let is_set = exchange.grants.len() > 1
+            || exchange
+                .grants
+                .first()
+                .is_some_and(|grant| grant.definition.type_id.get() != result_type_id);
         let (removed, granted) = match self
             .repository
             .exchange_magic_box(account_id, exchange)
             .await
         {
             Ok(MagicBoxOutcome::Exchanged { removed, granted }) => (removed, granted),
-            Ok(MagicBoxOutcome::Refused) => return self.send(framed, &refused).await,
+            Ok(MagicBoxOutcome::Refused(reason)) => {
+                let code = match reason {
+                    MagicBoxRefusal::Ingredients => RETAIL_MAGIC_BOX_INGREDIENTS,
+                    MagicBoxRefusal::AlreadyOwned => RETAIL_MAGIC_BOX_ALREADY_OWNED,
+                    MagicBoxRefusal::DoesNotFit => RETAIL_MAGIC_BOX_ADD_FAILED,
+                };
+                return self.send(framed, &refuse(code)).await;
+            }
             Err(error) => {
                 tracing::warn!(?error, "magic box exchange could not be saved");
-                return self.send(framed, &refused).await;
+                return self.send(framed, &refuse(RETAIL_MAGIC_BOX_FAILED)).await;
             }
         };
         let wire = |id: InventoryItemId| u32::try_from(id.get()).unwrap_or(0);
@@ -268,28 +360,68 @@ where
             before: item.before,
             after: item.after,
             delta: i32::try_from(i64::from(item.after) - i64::from(item.before)).unwrap_or(0),
+            flag_time: 0,
+        };
+        // A timed row shows its end as `after` and its hours as the change, with `flag_time` 2
+        // (`item_manager.cpp:3334-3359`).
+        let now = self.clock.now();
+        let timed = |row: &MagicBoxGranted| {
+            row.expires_at.map(|ends| {
+                let hours = ends
+                    .duration_since(now)
+                    .map_or(0, |left| left.as_secs().div_ceil(3_600));
+                (unix_seconds(ends), u32::try_from(hours).unwrap_or(u32::MAX))
+            })
         };
         let mut changes: Vec<_> = removed.iter().map(change).collect();
-        changes.push(change(&granted));
+        for row in &granted {
+            let mut line = change(&row.change);
+            if let Some((ends, hours)) = timed(row) {
+                line.after = ends;
+                line.delta = i32::try_from(hours).unwrap_or(i32::MAX);
+                line.flag_time = 2;
+            }
+            changes.push(line);
+        }
         self.send(
             framed,
             &RetailStatusUpdate {
-                status_date_unix_time: unix_seconds(self.clock.now()),
+                status_date_unix_time: unix_seconds(now),
                 changes,
             },
         )
         .await?;
-        self.send(
-            framed,
-            &RetailMagicBoxResult::Exchanged {
+        let first = granted
+            .first()
+            .ok_or(GameRuntimeError::EconomyPersistence)?;
+        // A set is shown as the set, with its first part's id (`channel.cpp:7192-7195`).
+        let result = match (is_set, timed(first)) {
+            (true, _) => RetailMagicBoxResult::Exchanged {
                 recipe: request.recipe,
-                type_id: granted.type_id,
-                inventory_id: wire(granted.inventory_id),
-                quantity: granted.after - granted.before,
-                quantity_after: granted.after,
+                type_id: result_type_id,
+                inventory_id: wire(first.change.inventory_id),
+                quantity: 1,
+                quantity_after: 1,
+                flag_time: 0,
             },
-        )
-        .await?;
+            (false, Some((ends, _))) => RetailMagicBoxResult::Exchanged {
+                recipe: request.recipe,
+                type_id: first.change.type_id,
+                inventory_id: wire(first.change.inventory_id),
+                quantity: 1,
+                quantity_after: ends,
+                flag_time: 2,
+            },
+            (false, None) => RetailMagicBoxResult::Exchanged {
+                recipe: request.recipe,
+                type_id: first.change.type_id,
+                inventory_id: wire(first.change.inventory_id),
+                quantity: first.change.after - first.change.before,
+                quantity_after: first.change.after,
+                flag_time: 0,
+            },
+        };
+        self.send(framed, &result).await?;
         // One exchange counts once, however many times the recipe ran (`channel.cpp:7228-7231`).
         self.advance_achievements(
             framed,

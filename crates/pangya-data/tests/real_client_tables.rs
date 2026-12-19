@@ -430,6 +430,15 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // A Magic Box random-box part lasts ten days; a plain part is not timed.
+    assert_eq!(
+        catalog.shop_time_days(pangya_domain::ItemTypeId::new(0x0801_0032)),
+        Some(10)
+    );
+    assert_eq!(
+        catalog.shop_time_days(pangya_domain::ItemTypeId::new(0x0800_081a)),
+        None
+    );
     // Rentals (#26): a part's seven-day rental price, zero for one that cannot be rented.
     assert_eq!(
         catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_0802)),
