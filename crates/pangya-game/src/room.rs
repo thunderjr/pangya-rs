@@ -38,9 +38,9 @@ use crate::{
         ShopMember,
     },
     stroke_state::{
-        BallPosition, StrokeDeadline, StrokeDeadlineOutcome, StrokeHoleOutOutcome,
-        StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeMatchState,
-        StrokeRelayOutcome, StrokeStartPlan,
+        BallPosition, HoleInfo, HoleSnapshot, StrokeDeadline, StrokeDeadlineOutcome,
+        StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase,
+        StrokeMatchState, StrokeRelayOutcome, StrokeStartPlan,
     },
     team_match,
     tourney::{
@@ -1576,7 +1576,7 @@ impl RoomState {
         let phase = card.phase();
         let progress = card
             .start_plan()
-            .map(|plan| plan.begin().config().par())
+            .map(|plan| plan.begin().config().par_through(completed_hole))
             .zip(card.total_strokes());
         if let Some(commit) = commit {
             self.deliver_solo_to(
@@ -1595,7 +1595,7 @@ impl RoomState {
                 connection_id: u32::try_from(caller.get()).unwrap_or(0),
                 hole: completed_hole,
                 strokes: u8::try_from(strokes).unwrap_or(u8::MAX),
-                score: tourney::score_against_par(strokes, completed_hole, par),
+                score: tourney::score_against_par(strokes, par),
                 pang: 0,
                 bonus_pang: 0,
                 hole_finished: true,
@@ -2946,14 +2946,17 @@ enum RoomCommand {
     },
     StrokeHoleInfo {
         caller: PlayerConnectionId,
-        tee: BallPosition,
-        pin: BallPosition,
+        info: HoleInfo,
         reply: oneshot::Sender<Result<(), StrokeMatchError>>,
     },
     StrokeBallMoved {
         caller: PlayerConnectionId,
         position: BallPosition,
+        lie: Option<u8>,
         reply: oneshot::Sender<Result<(), StrokeMatchError>>,
+    },
+    StrokeHoleSnapshot {
+        reply: oneshot::Sender<Option<HoleSnapshot>>,
     },
     StrokeContinueAnswer {
         caller: PlayerConnectionId,
@@ -3662,14 +3665,12 @@ impl RoomHandle {
     pub async fn stroke_hole_info(
         &self,
         caller: PlayerConnectionId,
-        tee: BallPosition,
-        pin: BallPosition,
+        info: HoleInfo,
     ) -> Result<(), StrokeMatchError> {
         let (reply, receive) = oneshot::channel();
         self.send_stroke(RoomCommand::StrokeHoleInfo {
             caller,
-            tee,
-            pin,
+            info,
             reply,
         })?;
         receive.await.map_err(|_| StrokeMatchError::Closed)?
@@ -3684,14 +3685,28 @@ impl RoomHandle {
         &self,
         caller: PlayerConnectionId,
         position: BallPosition,
+        lie: Option<u8>,
     ) -> Result<(), StrokeMatchError> {
         let (reply, receive) = oneshot::channel();
         self.send_stroke(RoomCommand::StrokeBallMoved {
             caller,
             position,
+            lie,
             reply,
         })?;
         receive.await.map_err(|_| StrokeMatchError::Closed)?
+    }
+
+    /// The hole being played and every player's ball, while a stroke match is active: a
+    /// read-only view for turn order now and for an admin or shot-calculator reader later.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrokeMatchError`] when the room's queue is full or the room has closed.
+    pub async fn stroke_hole_snapshot(&self) -> Result<Option<HoleSnapshot>, StrokeMatchError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_stroke(RoomCommand::StrokeHoleSnapshot { reply })?;
+        receive.await.map_err(|_| StrokeMatchError::Closed)
     }
 
     /// Records that a participant holed out, and returns automatic settlement once both have.
@@ -4349,19 +4364,23 @@ async fn handle_normal(
         }
         RoomCommand::StrokeHoleInfo {
             caller,
-            tee,
-            pin,
+            info,
             reply,
         } => {
-            let _ignored = reply.send(state.stroke.hole_info(caller, tee, pin));
+            let _ignored = reply.send(state.stroke.hole_info(caller, info));
             true
         }
         RoomCommand::StrokeBallMoved {
             caller,
             position,
+            lie,
             reply,
         } => {
-            let _ignored = reply.send(state.stroke.ball_moved(caller, position));
+            let _ignored = reply.send(state.stroke.ball_moved(caller, position, lie));
+            true
+        }
+        RoomCommand::StrokeHoleSnapshot { reply } => {
+            let _ignored = reply.send(state.stroke.hole_snapshot());
             true
         }
         RoomCommand::StrokeContinueAnswer {
@@ -5336,6 +5355,21 @@ mod tests {
             handle.team_chat(id(1), b"hi".to_vec()).await,
             Err(RoomError::InvalidTeam)
         );
+    }
+
+    #[tokio::test]
+    async fn the_hole_snapshot_is_empty_outside_a_match() {
+        let (owner_tx, _owner_rx) = mpsc::channel(32);
+        let (handle, _) = spawn_room(
+            RoomId::new(1).unwrap_or_else(|_| unreachable!()),
+            RoomName::parse("idle").unwrap_or_else(|_| unreachable!()),
+            None,
+            RoomSettings::new(2).unwrap_or_else(|_| unreachable!()),
+            identity(1),
+            owner_tx,
+            RoomActorLimits::default(),
+        );
+        assert_eq!(handle.stroke_hole_snapshot().await, Ok(None));
     }
 
     #[tokio::test]

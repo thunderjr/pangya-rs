@@ -44,8 +44,9 @@ pub use room::{
 };
 pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
-    BallPosition, MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome,
-    StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
+    BallPosition, HoleInfo, HoleSnapshot, MAX_STROKE_STROKES, PlayerBall,
+    STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError,
+    StrokeMatchPhase, StrokeStartPlan,
 };
 
 use std::{
@@ -7345,8 +7346,23 @@ where
                     .ok_or(())
             })
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
-        MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
-            .map_err(|_| GameRuntimeError::InvalidConfig)
+        let plan =
+            MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
+                .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        // Each played hole is scored against its own `Course.iff` par (SuperSS-Dev
+        // `Game Server/GAME/hole.cpp:243-247`, `GAME/game.cpp:1708-1715`), taken in the same
+        // order the card is played. A course without a usable par table keeps the single par.
+        let Some(course_pars) = self.catalog.course_hole_pars(profile.course) else {
+            return Ok(plan);
+        };
+        Self::retail_hole_pars(
+            &course_pars,
+            course_id.get(),
+            profile.hole_count,
+            profile.hole_progression,
+        )
+        .and_then(|pars| plan.with_hole_pars(&pars).ok())
+        .ok_or(GameRuntimeError::InvalidConfig)
     }
 
     /// Starts this connection's achievement tally for a card, from the same hole order the
@@ -7700,6 +7716,23 @@ where
             }
             _ => WindRange::RETAIL_DEFAULT,
         }
+    }
+
+    /// Each played hole's par, in the order the card plays them.
+    fn retail_hole_pars(
+        course_pars: &[u8; 18],
+        course_id: u32,
+        hole_count: u8,
+        hole_mode: u8,
+    ) -> Option<Vec<u8>> {
+        Self::retail_hole_order(course_id, hole_count, hole_mode)
+            .iter()
+            .map(|hole| {
+                usize::from(*hole)
+                    .checked_sub(1)
+                    .and_then(|index| course_pars.get(index).copied())
+            })
+            .collect()
     }
 
     /// Builds a deterministic full-course hole order for the retail card.
@@ -9163,10 +9196,12 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::HoleInfo {
+                            LobbyStrokeCommand::HoleInfo(HoleInfo {
+                                course_hole: info.hole,
+                                par: info.par,
                                 tee: point(info.tee),
                                 pin: point(info.pin),
-                            },
+                            }),
                         )
                         .await;
                 }
@@ -9250,7 +9285,10 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                            LobbyStrokeCommand::BallMoved(
+                                BallPosition { x, y, z },
+                                Some(report.state),
+                            ),
                         )
                         .await;
                 }
@@ -9407,7 +9445,7 @@ where
                     .lobby
                     .route_stroke(
                         identity.connection_id,
-                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }, None),
                     )
                     .await;
                 RetailMatchRelay::CometRelief(request.position.map(f32::to_bits))
@@ -17499,6 +17537,31 @@ mod tests {
         assert!(
             matches!(first_events.try_recv(), Ok(SocialEvent::Lounge { action, .. }) if action == vec![7, 1, 2])
         );
+    }
+
+    #[test]
+    fn retail_hole_pars_follow_the_played_hole_order() {
+        let course: [u8; 18] = [4, 3, 4, 4, 5, 4, 3, 4, 5, 4, 5, 4, 3, 4, 4, 3, 5, 4];
+        assert_eq!(
+            GameService::<FakeRepository>::retail_hole_pars(&course, 1, 3, 0),
+            Some(vec![4, 3, 4])
+        );
+        assert_eq!(
+            GameService::<FakeRepository>::retail_hole_pars(&course, 1, 9, 1),
+            Some(course[9..].to_vec())
+        );
+        let order = GameService::<FakeRepository>::retail_hole_order(7, 18, 3);
+        let shuffled = GameService::<FakeRepository>::retail_hole_pars(&course, 7, 18, 3)
+            .expect("shuffled pars");
+        let expected: Vec<u8> = order
+            .iter()
+            .map(|hole| course[usize::from(*hole) - 1])
+            .collect();
+        assert_eq!(shuffled, expected);
+        let plan = MatchPlan::with_holes(CourseId::new(1).expect("course"), 3, 0, 4)
+            .and_then(|plan| plan.with_hole_pars(&[4, 3, 4]))
+            .expect("plan");
+        assert_eq!(plan.total_par(), 11);
     }
 
     #[test]

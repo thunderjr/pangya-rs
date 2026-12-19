@@ -395,6 +395,8 @@ struct PlayerState {
     ball: Option<BallPosition>,
     /// Strokes on the current hole; in a team match, the team's.
     hole_strokes: u16,
+    /// The lie the client last reported for that ball.
+    lie: Option<u8>,
 }
 
 /// A ball or pin position in course coordinates, as the client reports it.
@@ -421,6 +423,10 @@ impl BallPosition {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the retained settlement is a plain value held once per match"
+)]
 #[derive(Clone, Debug, PartialEq)]
 enum ActivePhase {
     Starting,
@@ -446,8 +452,47 @@ struct ActiveMatch {
     game_generation: u64,
     /// The continue-alone offer is due once the survivor's shot in flight lands.
     continue_offer_due: bool,
-    /// The current hole's pin, from the clients' hole information (`0x001A`).
-    pin: Option<BallPosition>,
+    /// The current hole as the clients describe it (`0x001A`).
+    hole_info: Option<HoleInfo>,
+}
+
+/// One hole as the client describes it when it loads (`0x001A`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoleInfo {
+    /// The course's own hole number.
+    pub course_hole: u8,
+    /// Par as the client has it.
+    pub par: u8,
+    /// Tee position (height zero: the frame carries only `x, z`).
+    pub tee: BallPosition,
+    /// Pin position (height zero).
+    pub pin: BallPosition,
+}
+
+/// One player's ball on the current hole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerBall {
+    /// The player.
+    pub connection_id: PlayerConnectionId,
+    /// Where the ball lies, once reported.
+    pub ball: Option<BallPosition>,
+    /// The last reported lie: 2 playable, 3 out of bounds, 4 in the hole, 5 unplayable
+    /// (SuperSS `ShotSyncData::SHOT_STATE`, `Game Server/TYPE/game_type.hpp:233-238`).
+    pub lie: Option<u8>,
+    /// Ground distance from the ball to the pin, when both are known.
+    pub distance_to_pin: Option<f32>,
+}
+
+/// A read-only view of the hole being played: the pin and every player's ball. Kept for turn
+/// order by distance, and shaped so a later admin or shot-calculator reader can expose it as is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleSnapshot {
+    /// One-based position of this hole in the card.
+    pub hole: u8,
+    /// The hole as the clients described it, once one has.
+    pub info: Option<HoleInfo>,
+    /// Every participant's ball, in roster order.
+    pub players: Vec<PlayerBall>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -610,6 +655,7 @@ impl StrokeMatchState {
                 finished_card: false,
                 ball: None,
                 hole_strokes: 0,
+                lie: None,
             })
             .collect();
         self.active = Some(ActiveMatch {
@@ -622,7 +668,7 @@ impl StrokeMatchState {
             turn_generation: 0,
             game_generation: 0,
             continue_offer_due: false,
-            pin: None,
+            hole_info: None,
         });
         Ok(begin)
     }
@@ -943,16 +989,16 @@ impl StrokeMatchState {
     pub fn hole_info(
         &mut self,
         caller: PlayerConnectionId,
-        tee: BallPosition,
-        pin: BallPosition,
+        info: HoleInfo,
     ) -> Result<(), StrokeMatchError> {
         let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
         let index = player_index(active, caller)?;
-        if !tee.is_finite() || !pin.is_finite() {
+        if !info.tee.is_finite() || !info.pin.is_finite() {
             return Err(StrokeMatchError::InvalidProgress);
         }
-        active.pin = Some(pin);
-        active.players[index].ball = Some(tee);
+        active.hole_info = Some(info);
+        active.players[index].ball = Some(info.tee);
+        active.players[index].lie = None;
         Ok(())
     }
 
@@ -969,6 +1015,7 @@ impl StrokeMatchState {
         &mut self,
         caller: PlayerConnectionId,
         position: BallPosition,
+        lie: Option<u8>,
     ) -> Result<(), StrokeMatchError> {
         let active = self.active.as_mut().ok_or(StrokeMatchError::InvalidPhase)?;
         let index = player_index(active, caller)?;
@@ -978,6 +1025,7 @@ impl StrokeMatchState {
         // A team's ball is the team's (`Match` keeps one location per team, `match.cpp:766-773`).
         for member in sharing_ball(active, index) {
             active.players[member].ball = Some(position);
+            active.players[member].lie = lie;
         }
         Ok(())
     }
@@ -985,7 +1033,34 @@ impl StrokeMatchState {
     /// The current hole's pin, once a client has reported it.
     #[must_use]
     pub fn pin(&self) -> Option<BallPosition> {
-        self.active.as_ref().and_then(|active| active.pin)
+        self.active
+            .as_ref()
+            .and_then(|active| active.hole_info)
+            .map(|info| info.pin)
+    }
+
+    /// The hole being played and every player's ball, while a match is active.
+    #[must_use]
+    pub fn hole_snapshot(&self) -> Option<HoleSnapshot> {
+        let active = self.active.as_ref()?;
+        let pin = active.hole_info.map(|info| info.pin);
+        Some(HoleSnapshot {
+            hole: active.current_hole,
+            info: active.hole_info,
+            players: active
+                .players
+                .iter()
+                .map(|player| PlayerBall {
+                    connection_id: player.connection_id,
+                    ball: player.ball,
+                    lie: player.lie,
+                    distance_to_pin: player
+                        .ball
+                        .zip(pin)
+                        .map(|(ball, pin)| ball.ground_distance(pin)),
+                })
+                .collect(),
+        })
     }
 
     /// Where a participant's ball lies on the current hole, once reported.
@@ -1467,9 +1542,10 @@ fn start_next_hole(active: &mut ActiveMatch) -> Result<(), StrokeMatchError> {
         player.hole_strokes = 0;
     }
     // The next hole's tee and pin arrive with its hole information.
-    active.pin = None;
+    active.hole_info = None;
     for player in &mut active.players {
         player.ball = None;
+        player.lie = None;
     }
     active.active = active
         .players
@@ -1536,7 +1612,11 @@ fn team_shooter(active: &ActiveMatch) -> Option<usize> {
             .collect()
     };
     let distance = |seat: usize| -> Option<f32> {
-        Some(active.players[seat].ball?.ground_distance(active.pin?))
+        Some(
+            active.players[seat]
+                .ball?
+                .ground_distance(active.hole_info?.pin),
+        )
     };
     let mut playing: Vec<(u8, Vec<usize>)> = [0_u8, 1]
         .into_iter()
@@ -2035,7 +2115,15 @@ mod tests {
         let at = |z: f32| BallPosition { x: 0.0, y: 0.0, z };
         for seat in 1..=4 {
             assert_eq!(
-                state.hole_info(connection(seat), at(0.0), at(300.0)),
+                state.hole_info(
+                    connection(seat),
+                    HoleInfo {
+                        course_hole: 1,
+                        par: 4,
+                        tee: at(0.0),
+                        pin: at(300.0),
+                    }
+                ),
                 Ok(())
             );
         }
@@ -2046,7 +2134,7 @@ mod tests {
             state.accept_action(connection(1), action(1, 1.0)),
             Ok(RelayDisposition::Accepted)
         );
-        assert_eq!(state.ball_moved(connection(1), at(200.0)), Ok(()));
+        assert_eq!(state.ball_moved(connection(1), at(200.0), Some(2)), Ok(()));
         assert_eq!(finish_shot(&mut state, 1, 1), None);
         // Blue has not teed off yet.
         assert_eq!(active_player(&state), Some(connection(2)));
@@ -2054,7 +2142,7 @@ mod tests {
             state.accept_action(connection(2), action(1, 1.0)),
             Ok(RelayDisposition::Accepted)
         );
-        assert_eq!(state.ball_moved(connection(2), at(250.0)), Ok(()));
+        assert_eq!(state.ball_moved(connection(2), at(250.0), Some(2)), Ok(()));
         assert_eq!(finish_shot(&mut state, 2, 1), None);
         // Red's ball is 100 away against Blue's 50: Red again, its other player.
         assert_eq!(active_player(&state), Some(connection(3)));
@@ -2118,19 +2206,19 @@ mod tests {
         let plan = plan_for(2, 2);
         let mut state = StrokeMatchState::new();
         let at = |x: f32, z: f32| BallPosition { x, y: 0.0, z };
+        let info = |tee: BallPosition| HoleInfo {
+            course_hole: 3,
+            par: 4,
+            tee,
+            pin: at(0.0, 300.0),
+        };
         assert_eq!(
-            state.hole_info(connection(1), at(0.0, 0.0), at(0.0, 300.0)),
+            state.hole_info(connection(1), info(at(0.0, 0.0))),
             Err(StrokeMatchError::InvalidPhase)
         );
         playing_all(&mut state, &plan);
-        assert_eq!(
-            state.hole_info(connection(1), at(0.0, 0.0), at(0.0, 300.0)),
-            Ok(())
-        );
-        assert_eq!(
-            state.hole_info(connection(2), at(1.0, 0.0), at(0.0, 300.0)),
-            Ok(())
-        );
+        assert_eq!(state.hole_info(connection(1), info(at(0.0, 0.0))), Ok(()));
+        assert_eq!(state.hole_info(connection(2), info(at(1.0, 0.0))), Ok(()));
         assert_eq!(state.distance_to_pin(connection(1)), Some(300.0));
         assert_eq!(
             state.ball_moved(
@@ -2139,13 +2227,37 @@ mod tests {
                     x: 30.0,
                     y: 5.0,
                     z: 260.0
-                }
+                },
+                Some(2)
             ),
             Ok(())
         );
         assert_eq!(state.distance_to_pin(connection(1)), Some(50.0));
+        let snapshot = state.hole_snapshot().unwrap_or_else(|| unreachable!());
+        assert_eq!(snapshot.hole, 1);
         assert_eq!(
-            state.ball_moved(connection(9), at(0.0, 0.0)),
+            snapshot.info.map(|info| (info.course_hole, info.par)),
+            Some((3, 4))
+        );
+        assert_eq!(
+            snapshot.players[0],
+            PlayerBall {
+                connection_id: connection(1),
+                ball: Some(BallPosition {
+                    x: 30.0,
+                    y: 5.0,
+                    z: 260.0
+                }),
+                lie: Some(2),
+                distance_to_pin: Some(50.0),
+            }
+        );
+        assert_eq!(
+            snapshot.players[1].distance_to_pin,
+            Some(300.0_f32.hypot(1.0))
+        );
+        assert_eq!(
+            state.ball_moved(connection(9), at(0.0, 0.0), None),
             Err(StrokeMatchError::NotParticipant)
         );
         assert_eq!(
@@ -2155,7 +2267,8 @@ mod tests {
                     x: f32::NAN,
                     y: 0.0,
                     z: 0.0
-                }
+                },
+                None
             ),
             Err(StrokeMatchError::InvalidProgress)
         );
@@ -2164,6 +2277,12 @@ mod tests {
         assert_eq!(shoot(&mut state, 2, 1, true), None);
         assert_eq!(state.pin(), None);
         assert_eq!(state.ball(connection(1)), None);
+        assert_eq!(
+            state
+                .hole_snapshot()
+                .map(|snapshot| (snapshot.hole, snapshot.info)),
+            Some((2, None))
+        );
         assert_eq!(state.distance_to_pin(connection(2)), None);
     }
 
