@@ -273,6 +273,106 @@ impl RainTerms {
     }
 }
 
+/// Devil Wings, one per character (SuperSS-Dev `GAME/game.cpp:75`): +10 rain rate, and rain
+/// persists.
+const DEVIL_WINGS: [u32; 13] = [
+    0x0801_6801,
+    0x0805_8801,
+    0x0809_8801,
+    0x080d_c801,
+    0x0811_8801,
+    0x0816_0801,
+    0x0819_0801,
+    0x081e_2801,
+    0x0821_4801,
+    0x0825_4801,
+    0x082d_480d,
+    0x0831_4801,
+    0x0839_c801,
+];
+/// Obsidian Wings (`GAME/game.cpp:76`): +10, persists.
+const OBSIDIAN_WINGS: [u32; 14] = [
+    0x0801_680c,
+    0x0805_880c,
+    0x0809_880c,
+    0x080d_c80c,
+    0x0811_880c,
+    0x0816_080c,
+    0x0819_080c,
+    0x081e_280c,
+    0x0821_480c,
+    0x0825_480c,
+    0x0829_480c,
+    0x082d_4806,
+    0x0831_480a,
+    0x0839_c80a,
+];
+/// Corrupt Wings (`GAME/game.cpp:77`): +15, persists.
+const CORRUPT_WINGS: [u32; 14] = [
+    0x0801_6810,
+    0x0805_8810,
+    0x0809_8810,
+    0x080d_c810,
+    0x0811_8810,
+    0x0816_0810,
+    0x0819_0810,
+    0x081e_2810,
+    0x0821_4810,
+    0x0825_4810,
+    0x0829_4812,
+    0x082d_4803,
+    0x0831_480d,
+    0x0839_c80d,
+];
+/// Hasegawa Chirain (`GAME/game.cpp:78`): +10, persists.
+const HASEGAWA_CHIRAIN: [u32; 2] = [0x0819_0809, 0x0825_4808];
+/// Hat Spooky Halloween (`GAME/game.cpp:79`): +10, persists. SuperSS notes it was meant for the
+/// Halloween season only but applies it all year, and so does this port.
+const HAT_SPOOKY_HALLOWEEN: [u32; 10] = [
+    0x0801_880b,
+    0x0805_a832,
+    0x0809_a835,
+    0x080d_084c,
+    0x0811_a831,
+    0x0815_a062,
+    0x0818_e05c,
+    0x081d_8837,
+    0x0821_2059,
+    0x0825_2026,
+];
+/// Poltergeist mascot: +10 (`GAME/game.cpp:725-733`; the same Halloween note).
+const MASCOT_POLTERGEIST: u32 = 0x4000_0029;
+/// Big Black Papel caddie: +10 (`GAME/game.cpp:735-743`).
+const CADDIE_BIG_BLACK_PAPEL: u32 = 0x1C00_000E;
+
+impl RainTerms {
+    /// Adds one player's equipment, as `Game::initPlayersItemRainRate` and
+    /// `initPlayersItemRainPersistNextHole` read it (`GAME/game.cpp:650-830`): each listed
+    /// character part, the Poltergeist mascot and the Big Black Papel caddie add to the rate,
+    /// and any of the wings, Hasegawa Chirain or the Spooky Halloween hat makes rain persist.
+    pub fn add_equipment(&mut self, parts: &[u32], caddie: Option<u32>, mascot: Option<u32>) {
+        let worn = |set: &[u32]| parts.iter().any(|part| set.contains(part));
+        for (set, points, persists) in [
+            (&DEVIL_WINGS[..], 10, true),
+            (&OBSIDIAN_WINGS[..], 10, true),
+            (&CORRUPT_WINGS[..], 15, true),
+            (&HASEGAWA_CHIRAIN[..], 10, true),
+            (&HAT_SPOOKY_HALLOWEEN[..], 10, true),
+        ] {
+            if worn(set) {
+                self.rate = self.rate.saturating_add(points);
+                self.persist |= persists;
+            }
+        }
+        if mascot == Some(MASCOT_POLTERGEIST) {
+            self.rate = self.rate.saturating_add(10);
+        }
+        if caddie == Some(CADDIE_BIG_BLACK_PAPEL) {
+            self.rate = self.rate.saturating_add(10);
+        }
+    }
+}
+
 /// `ChaCha` stream used for a card's weather; distinct from stream zero and the wind streams.
 const RETAIL_WEATHER_STREAM: u64 = 0x5745_4154_4845_5200;
 
@@ -1152,6 +1252,33 @@ mod tests {
             carried += rainy_holes(&card) - rainy_holes(&plain);
         }
         assert!(carried > 0);
+    }
+
+    #[test]
+    fn rain_items_add_their_rate_and_wings_persist() {
+        let mut rain = RainTerms::default();
+        // Corrupt Wings and Hasegawa Chirain on one character, Big Black Papel as caddie.
+        rain.add_equipment(
+            &[0x0801_6810, 0x0819_0809, 0x0801_0000],
+            Some(CADDIE_BIG_BLACK_PAPEL),
+            None,
+        );
+        assert_eq!(
+            rain,
+            RainTerms {
+                rate: 135,
+                persist: true
+            }
+        );
+        let mut plain = RainTerms::default();
+        plain.add_equipment(&[0x0801_0000], Some(0x1C00_0001), Some(MASCOT_POLTERGEIST));
+        assert_eq!(
+            plain,
+            RainTerms {
+                rate: 110,
+                persist: false
+            }
+        );
     }
 
     #[test]
