@@ -22,6 +22,7 @@ mod sale_shop;
 mod scratchy;
 mod statistics;
 pub mod stroke_state;
+mod team_match;
 mod tiki;
 pub mod tourney;
 mod tourney_play;
@@ -164,27 +165,27 @@ use pangya_protocol::{
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
     RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
     RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
-    RetailTeamChange, RetailTeamChangeAnnounce, RetailTurnEnd, RetailTurnStart,
-    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
-    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
-    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat, RetailTeamChatMessage,
+    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
+    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
+    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
+    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -3518,6 +3519,28 @@ where
                                 }
                                 self.observer.unknown(GameUnknownObservation::Ignored);
                             } else if self.config.retail_bootstrap
+                                && frame.opcode == <RetailTeamChat as DecodePacket>::OPCODE
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                let Ok(chat) = decode_packet_payload::<RetailTeamChat>(
+                                    &frame.payload,
+                                    &CompatibilityProfile::US_852,
+                                    ServiceKind::Game,
+                                ) else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                // Outside a Match room SuperSS-Dev refuses the message without a
+                                // reply (`room.cpp:1571-1574`); so does the room actor.
+                                let _routed = self
+                                    .lobby
+                                    .route(
+                                        established.connection_id,
+                                        LobbyRoomCommand::TeamChat(chat.message),
+                                    )
+                                    .await;
+                            } else if self.config.retail_bootstrap
                                 && is_retail_explicit_social_refusal(frame.opcode)
                             {
                                 // The reference corpus does not establish a response layout for
@@ -6270,6 +6293,17 @@ where
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::TeamChat { nickname, message } => {
+                    self.send(
+                        framed,
+                        &RetailTeamChatMessage {
+                            nickname: nickname.clone(),
+                            message: message.clone(),
+                        },
+                    )
+                    .await?;
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::Atmosphere { weather, wind } => {
                     if let Some(weather) = weather {
                         let weather = match weather {
@@ -6887,6 +6921,7 @@ where
             // in-game persistence request is consumed by the connection loop.
             RoomEvent::MatchParticipantLeft { .. }
             | RoomEvent::StrokeInGameRequested(_)
+            | RoomEvent::TeamChat { .. }
             | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
@@ -9027,6 +9062,26 @@ where
                         "retail two-player match start refused"
                     );
                     return Ok(Some(GameState::InRoom));
+                }
+                let summary = snapshot.summary();
+                if team_match::is_team_mode(summary.profile().mode) {
+                    let teams: Vec<u8> = snapshot
+                        .members()
+                        .iter()
+                        .map(MemberSnapshot::team)
+                        .collect();
+                    if !team_match::may_start(&teams, summary.max_members()) {
+                        // SuperSS-Dev refuses an unbalanced Match start with `0x0253`
+                        // (`room.cpp:3566-3591`, `:3777-3781`); the room actor refuses it too.
+                        self.send(
+                            framed,
+                            &RetailGrandPrixRoomRefused {
+                                code: team_match::START_REFUSED,
+                            },
+                        )
+                        .await?;
+                        return Ok(Some(GameState::InRoom));
+                    }
                 }
                 *strokes = 0;
                 // The client's own button reads Start for the room master and Ready for
@@ -15724,6 +15779,7 @@ fn stroke_error_outcome(error: StrokeMatchError) -> StrokeCommandOutcome {
         | StrokeMatchError::NotOwner
         | StrokeMatchError::NotExactlyTwo
         | StrokeMatchError::NotReady
+        | StrokeMatchError::UnbalancedTeams
         | StrokeMatchError::RosterMismatch => StrokeCommandOutcome::InvalidPhase,
     }
 }
@@ -16688,7 +16744,10 @@ fn retail_room_has_valid_timers(room_type: u8, shot_timer_ms: u32, game_timer_ms
         return false;
     }
     match RetailRoomType::from_wire(room_type) {
-        Some(RetailRoomType::Versus | RetailRoomType::Chat) => shot_timer_ms != 0,
+        // Match rooms run on the shot timer, as Versus does (SuperSS-Dev `channel.cpp:2007`).
+        Some(RetailRoomType::Versus | RetailRoomType::Match | RetailRoomType::Chat) => {
+            shot_timer_ms != 0
+        }
         Some(RetailRoomType::Tournament | RetailRoomType::Battle | RetailRoomType::Practice) => {
             game_timer_ms != 0
         }
@@ -16699,7 +16758,9 @@ fn retail_room_has_valid_timers(room_type: u8, shot_timer_ms: u32, game_timer_ms
 /// Selects the actor's whole-game deadline without changing the room's announced wire profile.
 fn retail_stroke_game_timeout(profile: RoomProfile, configured_game_timeout: Duration) -> Duration {
     match RetailRoomType::from_wire(profile.mode) {
-        Some(RetailRoomType::Versus | RetailRoomType::Chat) => configured_game_timeout,
+        Some(RetailRoomType::Versus | RetailRoomType::Match | RetailRoomType::Chat) => {
+            configured_game_timeout
+        }
         Some(RetailRoomType::Tournament | RetailRoomType::Battle | RetailRoomType::Practice)
         | None => Duration::from_millis(u64::from(profile.game_timer_ms)),
     }
