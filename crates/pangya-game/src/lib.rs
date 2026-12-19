@@ -3031,8 +3031,21 @@ where
                                     .refresh_social_projection(connection_id, account_id)
                                     .await
                                     .map_err(|_| GameRuntimeError::Snapshot)?;
+                                let fresh_card = member_card(&fresh);
+                                // A census record is not enough for members already seated:
+                                // they redraw a character, cards and the stat bonuses those
+                                // carry, from `0x004B` type 4.
+                                let changed = identity.as_ref().is_some_and(|established| {
+                                    established.card.character_uid != fresh_card.character_uid
+                                        || established.card.character_progress
+                                            != fresh_card.character_progress
+                                });
+                                if changed {
+                                    self.announce_equipped_character(connection_id, account_id)
+                                        .await?;
+                                }
                                 if let Some(established) = identity.as_mut() {
-                                    established.card = member_card(&fresh);
+                                    established.card = fresh_card;
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode
@@ -10262,8 +10275,7 @@ where
                 should_announce = result.was_applied();
                 RetailEquipmentAnnounce::Character {
                     connection_id: u32::try_from(identity.connection_id.get()).unwrap_or(0),
-                    character_type_id: character.item_type_id.get(),
-                    character_uid,
+                    character: Box::new(self.equipped_retail_character(identity.account_id).await?),
                 }
             }
             RetailRoomEquipmentUpdate::UnknownSeven {
@@ -13812,6 +13824,49 @@ where
             }
         }
         Ok(snapshot)
+    }
+
+    /// The account's equipped character as one whole `CharacterInfo` block, read back from
+    /// storage: parts, rings, stats, mastery and card slots.
+    async fn equipped_retail_character(
+        &self,
+        account_id: AccountId,
+    ) -> Result<RetailCharacter, GameRuntimeError> {
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        let state = self
+            .repository
+            .load_retail_equipment(account_id)
+            .await
+            .map_err(|_| GameRuntimeError::Snapshot)?;
+        retail_character_from_snapshot(&snapshot, &state)
+    }
+
+    /// Shows the room the caller's equipped character again after its stats or card slots
+    /// changed, as SuperSS does for an in-room character change: `0x004B` type 4 with the
+    /// whole block (`GAME/channel.cpp:5052-5061`, `PACKET/packet_func_sv.cpp:4838-4842`).
+    /// Outside a room there is nobody to tell.
+    async fn announce_equipped_character(
+        &self,
+        connection_id: PlayerConnectionId,
+        account_id: AccountId,
+    ) -> Result<(), GameRuntimeError> {
+        let character = self.equipped_retail_character(account_id).await?;
+        let announce = RetailEquipmentAnnounce::Character {
+            connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+            character: Box::new(character),
+        };
+        match self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::EquipmentAnnounce(announce))
+            .await
+        {
+            Ok(_) | Err(RoomError::NotMember | RoomError::RoomNotFound) => Ok(()),
+            Err(_) => Err(GameRuntimeError::Protocol),
+        }
     }
 
     /// Reads an account's current balances straight from storage.
