@@ -44,8 +44,9 @@ pub use room::{
 };
 pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
-    BallPosition, MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome,
-    StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
+    BallPosition, HoleInfo, HoleSnapshot, MAX_STROKE_STROKES, PlayerBall,
+    STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError,
+    StrokeMatchPhase, StrokeStartPlan,
 };
 
 use std::{
@@ -9126,10 +9127,12 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::HoleInfo {
+                            LobbyStrokeCommand::HoleInfo(HoleInfo {
+                                course_hole: info.hole,
+                                par: info.par,
                                 tee: point(info.tee),
                                 pin: point(info.pin),
-                            },
+                            }),
                         )
                         .await;
                 }
@@ -9213,7 +9216,10 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                            LobbyStrokeCommand::BallMoved(
+                                BallPosition { x, y, z },
+                                Some(report.state),
+                            ),
                         )
                         .await;
                 }
@@ -9370,7 +9376,7 @@ where
                     .lobby
                     .route_stroke(
                         identity.connection_id,
-                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }, None),
                     )
                     .await;
                 RetailMatchRelay::CometRelief(request.position.map(f32::to_bits))

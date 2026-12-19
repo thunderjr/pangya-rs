@@ -16645,7 +16645,13 @@ async fn game_retail_worn_rings_relay_their_effects(pool: PgPool) {
         (&mut pair.host, pair.host_key, "host"),
         (&mut pair.guest, pair.guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        // Wait for each expected frame rather than draining a fixed window, which a loaded
+        // machine can outrun (issue #150); then nothing more may follow.
+        let mut frames = Vec::with_capacity(expected.len());
+        for _ in 0..expected.len() {
+            frames.push(receive_packet(stream, key).await);
+        }
+        frames.extend(drain_frames(stream, key, Duration::from_millis(400)).await);
         assert_eq!(frames, expected, "{who} sees each worn ring's effect once");
     }
 
@@ -16662,8 +16668,13 @@ async fn game_retail_worn_rings_relay_their_effects(pool: PgPool) {
     spare.extend_from_slice(&0_u32.to_le_bytes());
     spare.push(1);
     send_packet(&mut pair.host, pair.host_key, 10, 0x015d, &spare).await;
+    let mut refusals = vec![
+        receive_packet(&mut pair.host, pair.host_key).await,
+        receive_packet(&mut pair.host, pair.host_key).await,
+    ];
+    refusals.extend(drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(400)).await);
     assert_eq!(
-        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        refusals,
         vec![
             (0x0266, words(&[0x0034_0000])),
             (0x0237, words(&[0x0033_0000])),
