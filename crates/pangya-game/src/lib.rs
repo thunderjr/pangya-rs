@@ -8129,6 +8129,20 @@ where
             {
                 rain.add_cards(running.iter().map(|card| (card.effect, card.amount)));
             }
+            if let Ok(equipment) = self
+                .repository
+                .load_retail_equipment(member.account_id())
+                .await
+            {
+                let parts = equipment
+                    .character_parts
+                    .map_or([0; 24], |(_, parts, _)| parts);
+                rain.add_equipment(
+                    &parts,
+                    equipment.caddie.map(|(_, type_id)| type_id),
+                    equipment.mascot.map(|(_, type_id)| type_id),
+                );
+            }
         }
         let card_weather =
             match_state::retail_card_weather(seed, hole_count, rain).map(retail_weather);
