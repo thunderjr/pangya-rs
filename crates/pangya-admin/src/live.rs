@@ -12,7 +12,7 @@ use axum::{
 use pangya_domain::{AccountId, LiveHole, LivePoint, LiveWeather};
 use serde::Serialize;
 
-use crate::{AdminError, AdminState, Operator};
+use crate::{AdminError, AdminState, Reader};
 
 /// Course units to yards, as the calculator derives `distance_y` (RESEARCH.md section 8.4).
 const YARDS_PER_UNIT: f64 = 0.3125;
@@ -113,11 +113,11 @@ fn derived(hole: &LiveHole) -> DerivedBody {
             f64::from(pin.z) - f64::from(ball.z),
         )
     });
-    let distance_y = line.map(|(dx, dz)| round(dx.hypot(dz) * YARDS_PER_UNIT, 1));
+    let distance_y = line.map(|(dx, dz)| round(dx.hypot(dz) * YARDS_PER_UNIT, 3));
     let wind_angle_deg = line.zip(hole.wind).map(|((dx, dz), wind)| {
         let to_pin = -dx.atan2(dz).to_degrees();
         let wind = f64::from(wind.heading) * 360.0 / 255.0;
-        round((wind - to_pin).rem_euclid(360.0), 1)
+        round((wind - to_pin).rem_euclid(360.0), 3)
     });
     DerivedBody {
         distance_y,
@@ -170,7 +170,7 @@ pub(crate) fn body(hole: Option<LiveHole>) -> LiveBody {
 /// `GET /accounts/{id}/live`
 pub(crate) async fn live(
     State(state): State<AdminState>,
-    _operator: Operator,
+    _reader: Reader,
     Path(id): Path<i64>,
 ) -> Result<Json<LiveBody>, AdminError> {
     let account = AccountId::new(id).map_err(|_| AdminError::BadRequest("invalid_account_id"))?;
@@ -245,12 +245,13 @@ mod tests {
             json["ball"],
             serde_json::json!({ "x": 0.0, "y": null, "z": 0.0, "state": null })
         );
-        // 50 units is 15.6 yards; the pin bears -36.9 degrees, so a north wind is 36.9 off it.
+        // 50 units is 15.625 yards; the pin bears -36.87 degrees, so a north wind is 36.87 off
+        // it. Both go out to three decimals, which the calculator asked for.
         assert_eq!(
             json["derived"],
             serde_json::json!({
-                "distance_y": 15.6,
-                "wind_angle_deg": 36.9,
+                "distance_y": 15.625,
+                "wind_angle_deg": 36.87,
                 "height_m": null,
                 "terrain_pct": null
             })

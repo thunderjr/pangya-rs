@@ -204,6 +204,14 @@ This is the only HTTP surface in the project that can mutate player state.
   beyond that a forgotten browser tab becomes a standing credential. Default `12h`.
 - `logins_per_window` / `rate_window` — sign-in attempts permitted per masked source prefix
   per window. `logins_per_window = 0` is refused, because no operator could then sign in.
+- `reader_token_sha256` — the SHA-256 digest, as 64 hex characters, of a long-lived read-only
+  token for the desktop shot calculator. Unset by default, and then no token is accepted. A
+  request carrying `Authorization: Bearer <token>` reaches `GET /admin/v1/accounts/{id}/live`
+  and `GET /admin/v1/accounts/{id}/loadout` and nothing else: every other route answers only
+  the session cookie, and a wrong bearer is refused rather than falling back to one. Only the
+  digest is configured and it is never printed. Generate a token and its digest with
+  `token=$(openssl rand -hex 32); printf %s "$token" | shasum -a 256`, and set it in the
+  environment as `PANGYA__HTTP__ADMIN_API__READER_TOKEN_SHA256` to keep it out of the file.
 The cookie is issued `HttpOnly; SameSite=Strict; Path=/admin`. `Path=/admin` is tighter than
 `/`: the panel is served at the root by its own service, so the cookie travels only with the
 proxied API calls and never with a request for an asset.
