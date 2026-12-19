@@ -9598,6 +9598,8 @@ async fn game_retail_practice_settles_retail_v1_with_bounded_client_pang(pool: P
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
     send_packet(&mut stream, key, 9, 0x0031, &[]).await;
+    // The Treasure Hunter meter (`0x0132`) precedes the finish.
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0132);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0065);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0066, "settled");
     let _ = drain_available(&mut stream, key, Duration::from_millis(800)).await;
