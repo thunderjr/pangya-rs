@@ -3667,6 +3667,84 @@ async fn stroke_course_records_keep_deterministic_best_and_count_only_holed(pool
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn stroke_scores_use_each_played_holes_own_par(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_account(account("HoleParsA", Some("HoleParsA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("HoleParsB", Some("HoleParsB")))
+        .await
+        .expect("second account");
+    let course = CourseId::new(30).expect("course");
+    let uniform = MatchPlan::with_holes(course, 3, 0, 4).expect("configuration");
+    let config = uniform.with_hole_pars(&[3, 5, 3]).expect("hole pars");
+    let begin = stroke_begin_with_config(first.account.id, second.account.id, config);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    // Replaying the begin with the uniform-par plan is another configuration.
+    let drifted = BeginStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        [begin.participants()[0], begin.participants()[1]],
+        uniform,
+        begin.catalog_fingerprint(),
+        begin.seed(),
+        begin.weather(),
+        begin.wind(),
+    )
+    .expect("drifted begin");
+    assert!(repository.begin_stroke(drifted).await.is_err());
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let commit = stroke_commit(
+        &begin,
+        (10, StrokePlace::First, StrokeCompletion::Holed),
+        (13, StrokePlace::Second, StrokeCompletion::Holed),
+    );
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("commit");
+    // Par 3 + 5 + 3 = 11: ten strokes is one under, where a flat par 4 would say two under.
+    let scores: Vec<_> = result
+        .players()
+        .iter()
+        .map(|player| (player.score(), player.pang_reward()))
+        .collect();
+    assert_eq!(scores, [(Some(-1), 12), (Some(2), 10)]);
+    let replayed = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("replayed commit");
+    assert_eq!(replayed, result);
+    let stored: Option<Vec<i16>> =
+        sqlx::query_scalar("SELECT hole_pars FROM matches WHERE id = $1")
+            .bind(begin.match_id().get())
+            .fetch_one(&pool)
+            .await
+            .expect("hole pars");
+    assert_eq!(stored, Some(vec![3, 5, 3]));
+    let best: i16 = sqlx::query_scalar(
+        "SELECT best_score FROM course_records WHERE account_id = $1 AND course_id = $2 \
+         AND mode = 'stroke_two'",
+    )
+    .bind(first.account.id.get())
+    .bind(i64::from(course.get()))
+    .fetch_one(&pool)
+    .await
+    .expect("course record");
+    assert_eq!(best, -1);
+    let rejected = sqlx::query("UPDATE matches SET hole_pars = '{4,4,4}' WHERE id = $1")
+        .bind(begin.match_id().get())
+        .execute(&pool)
+        .await;
+    assert!(rejected.is_err(), "hole pars are immutable");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn concurrent_stroke_matches_with_shared_accounts_are_deadlock_free(pool: PgPool) {
     let repository = PgRepository::new(pool.clone());
     let shared = repository

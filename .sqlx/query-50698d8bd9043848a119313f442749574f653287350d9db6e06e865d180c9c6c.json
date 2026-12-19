@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id AS \"id!\", result_commit_key AS \"result_commit_key!\", mode AS \"mode!\",\n                  course_id AS \"course_id!\", hole AS \"hole!\", hole_mode AS \"hole_mode!\", par AS \"par!\",\n                  catalog_sha256 AS \"catalog_sha256!\", seed AS \"seed!\", weather AS \"weather!\",\n                  wind_speed_tenths AS \"wind_speed_tenths!\",\n                  wind_angle_degrees AS \"wind_angle_degrees!\",\n                  reward_formula AS \"reward_formula!\", status AS \"status!\"\n           FROM matches WHERE id = $1 FOR UPDATE",
+  "query": "SELECT id AS \"id!\", result_commit_key AS \"result_commit_key!\", mode AS \"mode!\",\n                  course_id AS \"course_id!\", hole AS \"hole!\", hole_mode AS \"hole_mode!\", par AS \"par!\",\n                  hole_pars AS \"hole_pars?\", catalog_sha256 AS \"catalog_sha256!\", seed AS \"seed!\", weather AS \"weather!\",\n                  wind_speed_tenths AS \"wind_speed_tenths!\",\n                  wind_angle_degrees AS \"wind_angle_degrees!\",\n                  reward_formula AS \"reward_formula!\", status AS \"status!\"\n           FROM matches WHERE id = $1 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -40,36 +40,41 @@
       },
       {
         "ordinal": 7,
+        "name": "hole_pars?",
+        "type_info": "Int2Array"
+      },
+      {
+        "ordinal": 8,
         "name": "catalog_sha256!",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "seed!",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "weather!",
         "type_info": "Text"
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "wind_speed_tenths!",
         "type_info": "Int2"
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "wind_angle_degrees!",
         "type_info": "Int2"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "reward_formula!",
         "type_info": "Text"
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "status!",
         "type_info": "Text"
       }
@@ -87,6 +92,7 @@
       false,
       false,
       false,
+      true,
       false,
       false,
       false,
@@ -96,5 +102,5 @@
       false
     ]
   },
-  "hash": "19c5d0c2cf10f9cb088b9f86c0a05c0050bb280c67a541d4a79971277b9333ba"
+  "hash": "50698d8bd9043848a119313f442749574f653287350d9db6e06e865d180c9c6c"
 }
