@@ -4244,7 +4244,7 @@ mod tests {
     use pangya_domain::{
         CatalogFingerprint, CourseId, MatchPlan, MatchSeed, ServerBalances, SoloReward,
         StrokeCount, StrokeParticipant, StrokePlayerResult, StrokeRosterOrder,
-        synthetic_stroke_reward_v1,
+        synthetic_stroke_player_reward_v1,
     };
     use pangya_protocol::Lie;
     use proptest::prelude::*;
@@ -4440,9 +4440,7 @@ mod tests {
     fn persisted_stroke(commit: CommitStrokeMatch) -> StrokeMatchResult {
         let players = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward =
-                synthetic_stroke_reward_v1(commit.config(), input.strokes(), input.completion())
-                    .expect("reward");
+            let reward = synthetic_stroke_player_reward_v1(commit.config(), input).expect("reward");
             StrokePlayerResult::new(input, reward, ServerBalances::from_persisted(100, 100))
         });
         StrokeMatchResult::new(commit.match_id(), commit.result_key(), players)
@@ -5560,9 +5558,8 @@ mod tests {
         );
         let results = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward =
-                synthetic_stroke_reward_v1(commit.config(), input.strokes(), input.completion())
-                    .unwrap_or_else(|_| unreachable!());
+            let reward = synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             StrokePlayerResult::new(input, reward, ServerBalances::from_persisted(100, 100))
         });
         let persisted = StrokeMatchResult::new(commit.match_id(), commit.result_key(), results);

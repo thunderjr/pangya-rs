@@ -18596,12 +18596,8 @@ mod tests {
         );
         let players = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward = pangya_domain::synthetic_stroke_reward_v1(
-                commit.config(),
-                input.strokes(),
-                input.completion(),
-            )
-            .unwrap_or_else(|_| unreachable!());
+            let reward = pangya_domain::synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             pangya_domain::StrokePlayerResult::new(
                 input,
                 reward,
@@ -18716,12 +18712,8 @@ mod tests {
         let commit = commits[0];
         let players = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward = pangya_domain::synthetic_stroke_reward_v1(
-                commit.config(),
-                input.strokes(),
-                input.completion(),
-            )
-            .unwrap_or_else(|_| unreachable!());
+            let reward = pangya_domain::synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             pangya_domain::StrokePlayerResult::new(
                 input,
                 reward,
