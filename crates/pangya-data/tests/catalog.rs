@@ -818,3 +818,106 @@ fn level_up_prizes_are_read_by_level_and_skip_empty_slots() {
     assert!(catalog.level_up_prizes(2).is_empty(), "absent level");
     fs::remove_dir_all(&base).expect("cleanup");
 }
+
+/// Issue #162: both `Card.iff` generations read the same card. The PAK tables the server deploys
+/// use 360-byte records whose fields sit 16 bytes later than in the U.S. base table's 336-byte
+/// ones; reading only the latter made every card lookup fail on a deployed catalog.
+#[test]
+fn cards_read_in_both_card_table_generations() {
+    use pangya_data::{CardKind, CardRarity};
+    let layouts = [
+        (
+            "us",
+            pangya_data::CLIENT_CARD_RECORD_BYTES,
+            pangya_data::CLIENT_CARD_RARITY_OFFSET,
+            pangya_data::CLIENT_CARD_VOLUME_OFFSET,
+            pangya_data::CLIENT_CARD_EFFECT_OFFSET,
+            pangya_data::CLIENT_CARD_MINUTES_OFFSET,
+        ),
+        (
+            "pak",
+            pangya_data::CLIENT_PAK_CARD_RECORD_BYTES,
+            pangya_data::CLIENT_PAK_CARD_RARITY_OFFSET,
+            pangya_data::CLIENT_PAK_CARD_VOLUME_OFFSET,
+            pangya_data::CLIENT_PAK_CARD_EFFECT_OFFSET,
+            pangya_data::CLIENT_PAK_CARD_MINUTES_OFFSET,
+        ),
+    ];
+    for (tag, width, rarity, volume, effect, minutes) in layouts {
+        let base =
+            std::env::temp_dir().join(format!("pangya-catalog-cards-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("temp");
+        let card = |type_id: u32, fields: &[(usize, &[u8])]| {
+            let mut row = client_record(type_id, width);
+            for (at, bytes) in fields {
+                row[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            row
+        };
+        let mut manifest = String::from("manifest_version = 3\n\n");
+        manifest += &client_table(
+            &base,
+            "character.bin",
+            "character",
+            16,
+            &[client_record(0x0400_0000, 16)],
+        );
+        manifest += &client_table(
+            &base,
+            "club_set.bin",
+            "club_set",
+            16,
+            &[client_record(0x1000_0000, 16)],
+        );
+        manifest += &client_table(
+            &base,
+            "ball.bin",
+            "ball",
+            16,
+            &[client_record(0x1400_0000, 16)],
+        );
+        let rows = [
+            // Lolo (SC): a secret-rarity caddie card in book 4, +8 yards on a power shot.
+            card(
+                0x7c40_0013,
+                &[
+                    (rarity, &[3]),
+                    (volume, &4_u16.to_le_bytes()),
+                    (effect, &[5, 0, 8, 0]),
+                ],
+            ),
+            // Cocoa's Sweetness: a special card that runs for 120 minutes.
+            card(
+                0x7c80_0003,
+                &[(effect, &[2, 0, 10, 0]), (minutes, &120_u16.to_le_bytes())],
+            ),
+            // A card pack: never drawable.
+            card(0x7cc0_0000, &[]),
+        ];
+        manifest += &client_table(&base, "card.bin", "card", width, &rows);
+        fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+        let catalog = Catalog::load(&base, Path::new("manifest.toml")).expect("card catalog");
+        let lolo = catalog.card(ItemTypeId::new(0x7c40_0013)).expect(tag);
+        assert_eq!(
+            (
+                lolo.kind,
+                lolo.rarity,
+                lolo.volume,
+                lolo.effect,
+                lolo.effect_amount
+            ),
+            (CardKind::Caddie, CardRarity::Secret, 4, 5, 8),
+            "{tag}"
+        );
+        let cocoa = catalog.card(ItemTypeId::new(0x7c80_0003)).expect(tag);
+        assert_eq!(
+            (cocoa.kind, cocoa.minutes),
+            (CardKind::Special, 120),
+            "{tag}"
+        );
+        let drawable: Vec<_> = catalog.drawable_cards().map(|(id, _)| id.get()).collect();
+        assert_eq!(drawable, [0x7c40_0013, 0x7c80_0003], "{tag}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+}
