@@ -28,6 +28,13 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use unicode_normalization::is_nfc;
 
+mod equipment_stats;
+pub use equipment_stats::{
+    AuxPartStats, CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_RECORD_BYTES,
+    CLIENT_PAK_CHARACTER_RECORD_BYTES, CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, MascotStats,
+    StatArray,
+};
+
 /// Original M3-M6 manifest schema version (kept byte/fingerprint compatible).
 pub const MANIFEST_VERSION: u32 = 1;
 /// Exact typed synthetic M7 manifest schema version.
