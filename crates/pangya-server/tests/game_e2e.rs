@@ -9561,6 +9561,9 @@ struct RetailPair {
     guest_key: u8,
     guest_id: u32,
     guest_account: AccountId,
+    host_account: AccountId,
+    /// The service's live board, as the admin API would read it.
+    live: pangya_domain::LiveBoard,
 }
 
 async fn retail_two_player_match(pool: &PgPool, prefix: &str, loaded: bool) -> RetailPair {
@@ -9583,6 +9586,7 @@ async fn retail_two_player_match_with(
     let guest_name = format!("{prefix}Guest");
     let owner = create_account(pool, &host_name, 1, 0x1000_0000).await;
     let visitor = create_account(pool, &guest_name, 1, 0x1000_0000).await;
+    let live = pangya_domain::LiveBoard::default();
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -9615,7 +9619,8 @@ async fn retail_two_player_match_with(
             },
             Arc::new(M2Metrics::default()),
         )
-        .expect("retail pair service"),
+        .expect("retail pair service")
+        .with_live_board(live.clone()),
     );
     let (address, shutdown, task) = start_service(service).await;
     let (mut host, host_key, host_id) =
@@ -9692,7 +9697,74 @@ async fn retail_two_player_match_with(
         guest_key,
         guest_id,
         guest_account: visitor.account.id,
+        host_account: owner.account.id,
+        live,
     }
+}
+
+/// The live board a read-only admin view reads follows each player's hole: the hole's wind and
+/// course once it opens, the client's hole information (`0x001A`), the player's own ball from its
+/// shot sync (`0x001B`), and nothing once the player is out of the match.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
+    let mut pair = retail_two_player_match(&pool, "LiveBoard", true).await;
+    let opened = pair.live.get(pair.host_account).expect("host on the board");
+    // The room was opened on course ordinal 0, the first hole of its card.
+    assert_eq!((opened.course, opened.hole_index), (Some(0), Some(0)));
+    assert!(opened.wind.is_some() && opened.weather.is_some());
+    // Hole information: number, par, tee, pin.
+    let mut info = vec![3_u8];
+    info.extend_from_slice(&0_u32.to_le_bytes());
+    info.extend_from_slice(&0_u32.to_le_bytes());
+    info.push(4);
+    for value in [10.0_f32, 20.0, 40.0, 60.0] {
+        info.extend_from_slice(&value.to_le_bytes());
+    }
+    send_packet(&mut pair.host, pair.host_key, 6, 0x001a, &info).await;
+    // The host's own shot sync, then one naming another player, which is not the host's ball.
+    let sync = |connection_id: u32, x: f32| {
+        let mut body = connection_id.to_le_bytes().to_vec();
+        for value in [x, 2.5_f32, 50.0] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&[2, 0, 0]);
+        body.extend_from_slice(&[0; 12]);
+        body
+    };
+    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &[0; 8]).await;
+    send_packet(
+        &mut pair.host,
+        pair.host_key,
+        8,
+        0x001b,
+        &sync(pair.host_id, 30.0),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let hole = loop {
+        let hole = pair.live.get(pair.host_account).expect("host on the board");
+        if hole.stroke == 1 || tokio::time::Instant::now() >= deadline {
+            break hole;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!((hole.hole, hole.par), (Some(3), Some(4)));
+    assert_eq!(hole.pin.map(|pin| (pin.x, pin.z)), Some((40.0, 60.0)));
+    assert_eq!(
+        hole.ball.map(|ball| (ball.x, ball.y, ball.z)),
+        Some((30.0, Some(2.5), 50.0))
+    );
+    assert_eq!((hole.lie, hole.stroke), (Some(2), 1));
+    // Leaving the room ends the host's entry.
+    drop(pair.host);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while pair.live.get(pair.host_account).is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pair.live.get(pair.host_account).is_none());
+    drop(pair.guest);
+    pair.shutdown.cancel();
+    let _ = pair.task.await;
 }
 
 /// Issue #24: whichever way a player leaves a two-player match (room leave or dropped
