@@ -5525,6 +5525,7 @@ where
             .stroke_commit(GameCommitObservation::Committed);
         self.observer
             .stroke_commit_identity(committed.match_id(), committed.result_key());
+        let committed = self.with_card_bonuses(committed).await;
         self.lobby
             .apply_stroke_commit_by_room(room_id, committed)
             .await
@@ -5532,6 +5533,105 @@ where
         self.observer
             .stroke_match_event(GameMatchObservation::Finished);
         Ok(())
+    }
+
+    /// Pang % and EXP % the account's cards add at settlement: an NPC card in slots 9–12 of
+    /// the equipped character (effect 1 Pang, 2 EXP) and a running special card (effect 2 Pang,
+    /// 3 EXP), as SuperSS adds them to the player's rates (`GAME/game.cpp:2003-2024`).
+    async fn card_rates(&self, account_id: AccountId) -> pangya_domain::CardRates {
+        let (mut pang, mut experience) = (0_u64, 0_u64);
+        if let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await
+            && let Some(character) = snapshot
+                .characters
+                .iter()
+                .find(|character| character.id == snapshot.equipment.character_id)
+        {
+            for card in character.progress.cards.iter().skip(8) {
+                let Some(info) = self
+                    .catalog
+                    .card(ItemTypeId::new(*card))
+                    .filter(|info| info.kind == pangya_data::CardKind::Npc)
+                else {
+                    continue;
+                };
+                match info.effect {
+                    1 => pang += u64::from(info.effect_amount),
+                    2 => experience += u64::from(info.effect_amount),
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(running) = self.repository.active_special_cards(account_id).await {
+            for card in running {
+                match card.effect {
+                    2 => pang += u64::from(card.amount),
+                    3 => experience += u64::from(card.amount),
+                    _ => {}
+                }
+            }
+        }
+        pangya_domain::CardRates {
+            pang_percent: pang,
+            experience_percent: experience,
+        }
+    }
+
+    /// Pays each player's card bonus on top of a settled stroke match, and returns the result
+    /// with those bonuses and the balances after them. A settlement seen again reports the
+    /// bonus already paid. SuperSS's bonus is the match reward times the rate above 100%
+    /// (`Game::requestCalculePang`, `GAME/game.cpp:1251-1265`; the EXP step in
+    /// `GAME/match.cpp:1156`).
+    async fn with_card_bonuses(&self, result: StrokeMatchResult) -> StrokeMatchResult {
+        let mut players = Vec::with_capacity(result.players().len());
+        for player in result.players() {
+            let account_id = player.participant().account_id();
+            let (pang, experience) = self
+                .card_rates(account_id)
+                .await
+                .bonus(player.pang_reward(), player.experience_reward());
+            let request = pangya_domain::MatchCardBonus {
+                match_id: result.match_id(),
+                account_id,
+                pang,
+                experience,
+            };
+            match self.repository.grant_match_card_bonus(request).await {
+                Ok(Some(granted)) => players.push(player.with_card_bonus(granted)),
+                Ok(None) => players.push(*player),
+                Err(error) => {
+                    tracing::warn!(?error, "match card bonus not paid");
+                    players.push(*player);
+                }
+            }
+        }
+        match pangya_domain::StrokeSeats::from_slice(&players) {
+            Ok(players) => StrokeMatchResult::new(result.match_id(), result.result_key(), players),
+            Err(_) => result,
+        }
+    }
+
+    /// [`Self::with_card_bonuses`] for a single-player card: practice, a tournament card and a
+    /// Grand Prix card all settle through `commit_solo_hole`. SuperSS applies the same rates in
+    /// every mode (`GAME/practice.cpp:297`, `GAME/tourney.cpp:535-555`, `GAME/grand_prix.cpp:1466`).
+    async fn with_solo_card_bonus(&self, result: SoloMatchResult) -> SoloMatchResult {
+        let (pang, experience) = self
+            .card_rates(result.account_id())
+            .await
+            .bonus(result.pang_reward(), result.experience_reward());
+        let request = pangya_domain::MatchCardBonus {
+            match_id: result.match_id(),
+            account_id: result.account_id(),
+            pang,
+            experience,
+        };
+        match self.repository.grant_match_card_bonus(request).await {
+            Ok(Some(granted)) => result.with_card_bonus(granted),
+            Ok(None) => result,
+            Err(error) => {
+                tracing::warn!(?error, "match card bonus not paid");
+                result
+            }
+        }
     }
 
     async fn persist_stroke_abort_by_room(
@@ -5562,6 +5662,7 @@ where
             Ok(AbortStrokeMatchOutcome::AlreadyCommitted(result)) => {
                 self.observer
                     .stroke_commit(GameCommitObservation::Idempotent);
+                let result = self.with_card_bonuses(result).await;
                 self.lobby
                     .apply_stroke_commit_by_room(room_id, result)
                     .await
@@ -5740,6 +5841,7 @@ where
             return Err(GameRuntimeError::MatchPersistence);
         };
         self.observer.commit(GameCommitObservation::Committed);
+        let committed = self.with_solo_card_bonus(committed).await;
         match self
             .lobby
             .route_solo(connection_id, LobbySoloCommand::ApplyCommit(committed))
@@ -6694,7 +6796,8 @@ where
                         self.send_retail_level_up(
                             framed,
                             own.participant().account_id(),
-                            own.experience_reward(),
+                            own.experience_reward()
+                                .saturating_add(own.card_experience_bonus()),
                             own.experience_balance(),
                         )
                         .await?;
@@ -7906,9 +8009,16 @@ where
                     .score()
                     .and_then(|score| i8::try_from(score).ok())
                     .unwrap_or(0),
-                experience: u16::try_from(player.experience_reward()).unwrap_or(u16::MAX),
+                experience: u16::try_from(
+                    player
+                        .experience_reward()
+                        .saturating_add(player.card_experience_bonus()),
+                )
+                .unwrap_or(u16::MAX),
                 pang: player.pang_reward(),
-                bonus_pang: 0,
+                // SuperSS's `bonus_pang` is the rate bonus on top of the match Pang
+                // (`GAME/game.cpp:1264`); cards are the only rate this server applies.
+                bonus_pang: player.card_pang_bonus(),
             })
             .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
@@ -8671,10 +8781,14 @@ where
                                     i8::MAX
                                 },
                             ),
-                            experience: u16::try_from(committed.experience_reward())
-                                .unwrap_or(u16::MAX),
+                            experience: u16::try_from(
+                                committed
+                                    .experience_reward()
+                                    .saturating_add(committed.card_experience_bonus()),
+                            )
+                            .unwrap_or(u16::MAX),
                             pang: committed.pang_reward(),
-                            bonus_pang: 0,
+                            bonus_pang: committed.card_pang_bonus(),
                         }],
                     },
                 )
@@ -8689,7 +8803,9 @@ where
                 self.send_retail_level_up(
                     framed,
                     identity.account_id,
-                    committed.experience_reward(),
+                    committed
+                        .experience_reward()
+                        .saturating_add(committed.card_experience_bonus()),
                     committed.experience_balance(),
                 )
                 .await?;
