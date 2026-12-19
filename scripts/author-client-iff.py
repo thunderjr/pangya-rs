@@ -165,6 +165,10 @@ SERVER_TABLE_KINDS = {
     # activations (client 0x015D, 0x0181) are checked against. A shop table like the eight above:
     # every U.S. row ships priced at the "not sold" sentinel until an operator lists one.
     "AuxPart.iff": "aux_part",
+    # Item abilities: which effects a worn ring or part adds. The admin loadout reads it to tell
+    # a ring's unconditional drive bonus from one the player switches on shot by shot. Rows
+    # begin with the item's type id, not the shared header, so the server keeps it by position.
+    "Ability.iff": "ability",
     # Grand Prix (client 0x0176-0x017A, issue #16): the events, their equipment conditions, rank
     # rewards, special hole cards and the AI golfers who fill the field. Server-only tables, kept
     # by position; shipped verbatim.

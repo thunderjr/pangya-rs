@@ -884,6 +884,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                         session_lifetime: settings.session_lifetime,
                         logins_per_window: settings.logins_per_window,
                         rate_window: settings.rate_window,
+                        reader_token: settings.reader_token,
                     },
                 )
                 .with_live_board(live_board.clone())

@@ -1055,6 +1055,54 @@ async fn drain_available(stream: &mut TcpStream, key: u8, budget: Duration) -> V
         .collect()
 }
 
+/// Waits, up to the e2e receive timeout, until `done` holds for the frames seen so far, then
+/// drains a short tail so a frame that follows (a duplicate, an unexpected extra) still reaches
+/// the assertion. Use it instead of a fixed `drain_frames` window whenever the assertion needs a
+/// frame to be present: `drain_frames` caps every window at 400 ms, which a loaded machine can
+/// outlast (#150, #175).
+async fn receive_frames_until(
+    stream: &mut TcpStream,
+    key: u8,
+    done: impl Fn(&[(u16, Vec<u8>)]) -> bool,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut frames = drain_frames_until_seen(stream, key, E2E_RECEIVE_TIMEOUT, done).await;
+    frames.extend(drain_frames(stream, key, Duration::from_millis(400)).await);
+    frames
+}
+
+/// [`receive_frames_until`] the first `count` frames have arrived.
+async fn receive_frames(stream: &mut TcpStream, key: u8, count: usize) -> Vec<(u16, Vec<u8>)> {
+    receive_frames_until(stream, key, |seen| seen.len() >= count).await
+}
+
+/// [`receive_frames_until`] a frame with each of `wanted` has arrived.
+async fn receive_frames_with(
+    stream: &mut TcpStream,
+    key: u8,
+    wanted: &[u16],
+) -> Vec<(u16, Vec<u8>)> {
+    receive_frames_until(stream, key, |seen| {
+        wanted
+            .iter()
+            .all(|want| seen.iter().any(|(opcode, _)| opcode == want))
+    })
+    .await
+}
+
+/// The opcodes of [`receive_frames`].
+async fn receive_opcodes(stream: &mut TcpStream, key: u8, count: usize) -> Vec<u16> {
+    opcodes_of(&receive_frames(stream, key, count).await)
+}
+
+/// The opcodes of [`receive_frames_with`].
+async fn receive_opcodes_with(stream: &mut TcpStream, key: u8, wanted: &[u16]) -> Vec<u16> {
+    opcodes_of(&receive_frames_with(stream, key, wanted).await)
+}
+
+fn opcodes_of(frames: &[(u16, Vec<u8>)]) -> Vec<u16> {
+    frames.iter().map(|(opcode, _)| *opcode).collect()
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn encrypted_tcp_gm_kick_and_disconnect_use_persisted_capability_and_room_side_effects(
     pool: PgPool,
@@ -7298,7 +7346,7 @@ async fn game_retail_mailbox_delivers_gifts_letters_and_claims(pool: PgPool) {
     }
     // Social events, this push included, are delivered once the client has picked a channel.
     send_packet(&mut again, again_key, 2, 4, &[1]).await;
-    let login = drain_frames(&mut again, again_key, Duration::from_millis(1500)).await;
+    let login = receive_frames_with(&mut again, again_key, &[0x0210]).await;
     assert!(
         login
             .iter()
@@ -8400,7 +8448,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
     // Joining broadcasts the new roster to the existing member. Drain that delivery before the
     // next mutation so the team-change assertion cannot mistake a stale join census for a second
     // team census.
-    let host_join_frames = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let host_join_frames = receive_frames_with(&mut host, host_key, &[0x0048]).await;
     assert_eq!(
         host_join_frames
             .iter()
@@ -8417,7 +8465,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
         (&mut host, host_key, "host"),
         (&mut visitor, visitor_key, "visitor"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(1200)).await;
+        let frames = receive_frames_with(stream, key, &[0x007d, 0x0048]).await;
         let announces: Vec<_> = frames
             .iter()
             .filter(|(opcode, _)| *opcode == 0x007d)
@@ -8443,7 +8491,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
     // 0x001c is a room resync while in the room, not the in-match shot-end opcode. It answers
     // with exactly one census and keeps the connection usable.
     send_packet(&mut host, host_key, 5, 0x001c, &[0, 0]).await;
-    let resync = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let resync = receive_frames_with(&mut host, host_key, &[0x0048]).await;
     assert_eq!(
         resync
             .iter()
@@ -8491,7 +8539,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
     // the retail 0x004c leave acknowledgement only to the removed connection.
     send_packet(&mut visitor, visitor_key, 9, 0x00b4, &[]).await;
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0049);
-    let rejoin_frames = drain_frames(&mut visitor, visitor_key, Duration::from_millis(700)).await;
+    let rejoin_frames = receive_frames_with(&mut visitor, visitor_key, &[0x0048]).await;
     assert_eq!(
         rejoin_frames
             .iter()
@@ -8509,7 +8557,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
         &visitor_connection.to_le_bytes(),
     )
     .await;
-    let kicked_host = drain_available(&mut host, host_key, Duration::from_millis(900)).await;
+    let kicked_host = receive_opcodes_with(&mut host, host_key, &[0x0048]).await;
     assert_eq!(
         kicked_host
             .iter()
@@ -8541,7 +8589,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
         "ignored AFK state has no invented acknowledgement"
     );
     send_packet(&mut host, host_key, 13, 0x001c, &[0, 0]).await;
-    let after_afk = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let after_afk = receive_frames_with(&mut host, host_key, &[0x0048]).await;
     assert_eq!(
         after_afk
             .iter()
@@ -9094,7 +9142,7 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
     // Hole two loads: weather, wind, the opening player and the rate tables, as on hole one.
     send_packet(&mut stream, key, 10, 0x001a, &[0; 4]).await;
     send_packet(&mut stream, key, 11, 0x0011, &[]).await;
-    let intro: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+    let intro: Vec<u16> = receive_frames(&mut stream, key, 6)
         .await
         .into_iter()
         .map(|(opcode, _)| opcode)
@@ -9119,7 +9167,7 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
         if hole == 3 {
             send_packet(&mut stream, key, salt, 0x0011, &[]).await;
             salt += 1;
-            let intro: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+            let intro: Vec<u16> = receive_frames(&mut stream, key, 6)
                 .await
                 .into_iter()
                 .map(|(opcode, _)| opcode)
@@ -9354,7 +9402,7 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
     practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
     practice_start.u32_le(0);
     send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
-    let start: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+    let start: Vec<u16> = receive_frames_with(&mut stream, key, &[0x0052])
         .await
         .into_iter()
         .map(|(opcode, _)| opcode)
@@ -9553,7 +9601,7 @@ async fn game_retail_practice_settles_retail_v1_with_bounded_client_pang(pool: P
     practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
     practice_start.u32_le(0);
     send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
-    let start: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(1500))
+    let start: Vec<u16> = receive_frames_with(&mut stream, key, &[0x0052])
         .await
         .into_iter()
         .map(|(opcode, _)| opcode)
@@ -9729,7 +9777,7 @@ async fn game_retail_room_artifact_needs_mana(pool: PgPool) {
     send_packet(&mut stream, key, 5, 0x000a, &edit).await;
     // `0x004A` has no artifact field (PacketDoc `server/004a.ksy`, SuperSS `pacote04A`); the
     // room list does. The accepted edit is announced like any other.
-    let frames = drain_frames(&mut stream, key, Duration::from_millis(800)).await;
+    let frames = receive_frames_with(&mut stream, key, &[0x004a]).await;
     assert!(
         frames.iter().any(|(opcode, _)| *opcode == 0x004a),
         "accepted edit is announced: {:04x?}",
@@ -9932,9 +9980,25 @@ async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
         }
         body.extend_from_slice(&[2, 0, 0]);
         body.extend_from_slice(&[0; 12]);
+        // Shot flags: one power shot (SuperSS `ShotSyncData::state_shot.shot`).
+        body.extend_from_slice(&(1_u32 << 12).to_le_bytes());
+        body.extend_from_slice(&[0; 3]);
         body
     };
-    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &[0; 8]).await;
+    // The committed shot: subtype 0, then SuperSS `ShotData` for a 1W Tomahawk with the power
+    // bar at 490 (a 13/14 gauge), spin click 0.3 and curve click -0.1.
+    let mut commit = 0_u16.to_le_bytes().to_vec();
+    for value in [490.0_f32, 140.0, -0.1, 0.3] {
+        commit.extend_from_slice(&value.to_le_bytes());
+    }
+    commit.push(1);
+    commit.extend_from_slice(&(1_u32 << 4).to_le_bytes());
+    commit.extend_from_slice(&[0; 4]);
+    commit.extend_from_slice(&0.05_f32.to_le_bytes());
+    commit.extend_from_slice(&[0; 8]);
+    commit.push(0);
+    commit.extend_from_slice(&[0; 24]);
+    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &commit).await;
     send_packet(
         &mut pair.host,
         pair.host_key,
@@ -9958,6 +10022,37 @@ async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
         Some((30.0, Some(2.5), 50.0))
     );
     assert_eq!((hole.lie, hole.stroke), (Some(2), 1));
+    // The last shot as the client reported it: club, gauge, click, special shot and the power
+    // shot from the sync.
+    let shot = hole.last_shot.expect("last shot");
+    assert_eq!(
+        (shot.club_index, shot.special_shot, shot.power_shots),
+        (Some(0), Some(1 << 4), Some(1))
+    );
+    assert!((shot.gauge_fraction.expect("gauge") - 130.0 / 140.0).abs() < 1e-6);
+    assert_eq!(
+        (shot.spin, shot.curve, shot.aim),
+        (Some(0.3), Some(-0.1), Some(0.05))
+    );
+    // The client's end data, where it sends it, adds its own range and launch power.
+    let mut end = vec![0_u8; 87];
+    end[0..4].copy_from_slice(&0.94_f32.to_le_bytes());
+    end[63..67].copy_from_slice(&325.27_f32.to_le_bytes());
+    end[67..71].copy_from_slice(&288.0_f32.to_le_bytes());
+    send_packet(&mut pair.host, pair.host_key, 9, 0x012f, &end).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        let ended = pair
+            .live
+            .get(pair.host_account)
+            .and_then(|hole| hole.last_shot)
+            .and_then(|shot| shot.end);
+        if ended.is_some() || tokio::time::Instant::now() >= deadline {
+            break ended.expect("end data on the board");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!((ended.power_club, ended.power_factor), (288.0, 325.27));
     // Leaving the room ends the host's entry.
     drop(pair.host);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -10004,8 +10099,7 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
         }
         if leave {
             send_packet(&mut pair.guest, pair.guest_key, 9, 0x000f, &[]).await;
-            let quitter =
-                drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(1500)).await;
+            let quitter = receive_frames(&mut pair.guest, pair.guest_key, 2).await;
             let opcodes: Vec<u16> = quitter.iter().map(|(opcode, _)| *opcode).collect();
             assert_eq!(
                 opcodes,
@@ -10021,8 +10115,12 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
         } else {
             drop(pair.guest);
         }
-        let mut host =
-            drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(1500)).await;
+        // Still loading, the host hears only who left; otherwise the match settles at once.
+        let mut host = if matches!(when, When::LoadingBeforeHost) {
+            receive_frames(&mut pair.host, pair.host_key, 2).await
+        } else {
+            receive_frames_with(&mut pair.host, pair.host_key, &[0x0066]).await
+        };
         assert_eq!(
             host[0],
             (0x0061, pair.guest_id.to_le_bytes().to_vec()),
@@ -10033,9 +10131,7 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
         if matches!(when, When::LoadingBeforeHost) {
             assert_eq!(host.len(), 2, "{label}: nothing else while still loading");
             send_packet(&mut pair.host, pair.host_key, 15, 0x0011, &[]).await;
-            host.extend(
-                drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(2500)).await,
-            );
+            host.extend(receive_frames_with(&mut pair.host, pair.host_key, &[0x0066]).await);
         }
         // The treasure draw (`0x0133`) sits between the hole marker and the standings.
         let opcodes: Vec<u16> = host
@@ -10070,7 +10166,7 @@ async fn game_retail_quit_paths_never_strand_the_remaining_player(pool: PgPool) 
         send_packet(&mut pair.host, pair.host_key, 20, 0x0037, &[]).await;
         send_packet(&mut pair.host, pair.host_key, 21, 0x005c, &[]).await;
         assert_eq!(
-            drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(800))
+            receive_frames(&mut pair.host, pair.host_key, 1)
                 .await
                 .iter()
                 .map(|(opcode, _)| *opcode)
@@ -10158,7 +10254,7 @@ async fn game_retail_match_statistics_record_once_and_answer_0045(pool: PgPool) 
 
     // The client claims two putts on a one-stroke card: the settlement caps it at one.
     send_packet(&mut pair.host, pair.host_key, 9, 0x0006, &report(2, 230.5)).await;
-    let frames = drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(1500)).await;
+    let frames = receive_frames_with(&mut pair.host, pair.host_key, &[0x0045]).await;
     let (_, record) = frames
         .iter()
         .find(|(opcode, _)| *opcode == 0x0045)
@@ -10339,7 +10435,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
         send_packet(stream, *key, 5, 0x0011, &[]).await;
     }
     for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
-        let frames = drain_frames(stream, *key, Duration::from_millis(1500)).await;
+        let frames = receive_frames_with(stream, *key, &[0x0053]).await;
         assert!(
             frames.contains(&(0x0053, ids[0].to_le_bytes().to_vec())),
             "seat {index} is told the host opens the hole: {frames:04x?}"
@@ -10361,7 +10457,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
         send_packet(stream, *key, salt.wrapping_add(1), 0x001c, &[]).await;
         let next_id = seats[next].2;
         for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
-            let frames = drain_frames(stream, *key, Duration::from_millis(1200)).await;
+            let frames = receive_frames_with(stream, *key, &[0x0063]).await;
             assert!(
                 frames.contains(&(0x0063, next_id.to_le_bytes().to_vec())),
                 "seat {index} sees the turn pass from seat {shooter} to seat {next}: {frames:04x?}"
@@ -10373,7 +10469,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
     // Seat two quits on its own turn: the session returns to the lobby and stays alive.
     let (mut quitter, quitter_key, quitter_id) = seats.remove(1);
     send_packet(&mut quitter, quitter_key, 9, 0x000f, &[]).await;
-    let left: Vec<u16> = drain_frames(&mut quitter, quitter_key, Duration::from_millis(1500))
+    let left: Vec<u16> = receive_frames(&mut quitter, quitter_key, 2)
         .await
         .iter()
         .map(|(opcode, _)| *opcode)
@@ -10384,7 +10480,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
         "the quitter is returned to the lobby"
     );
     for (index, (stream, key, _)) in seats.iter_mut().enumerate() {
-        let frames = drain_frames(stream, *key, Duration::from_millis(1500)).await;
+        let frames = receive_frames_with(stream, *key, &[0x0061, 0x0040, 0x0063]).await;
         assert_eq!(
             frames.first(),
             Some(&(0x0061, quitter_id.to_le_bytes().to_vec())),
@@ -10624,7 +10720,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         (&mut host, host_key, "host"),
         (&mut guest_stream, guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, expected.len()).await;
         assert_eq!(
             frames, expected,
             "{who} sees every host action once, in order"
@@ -10635,7 +10731,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         (&mut host, host_key, "host"),
         (&mut guest_stream, guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!(
             frames,
             vec![(0x0059, announce(guest_id, &[0x03]))],
@@ -10654,8 +10750,8 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         &0x1a00_0001_u32.to_le_bytes(),
     )
     .await;
-    let mut host_item = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
-    let guest_item = drain_frames(&mut guest_stream, guest_key, Duration::from_millis(900)).await;
+    let mut host_item = receive_frames(&mut host, host_key, 2).await;
+    let guest_item = receive_frames(&mut guest_stream, guest_key, 1).await;
     let (opcode, update) = host_item.remove(0);
     assert_eq!(opcode, 0x0216, "the user's stack update comes first");
     assert_eq!(
@@ -10718,7 +10814,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         (&mut host, host_key, "host"),
         (&mut guest_stream, guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!(
             frames,
             vec![(0x008b, announce(host_id, &[1]))],
@@ -10730,7 +10826,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         (&mut host, host_key, "host"),
         (&mut guest_stream, guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!(
             frames,
             vec![(0x008b, announce(guest_id, &[0]))],
@@ -10753,7 +10849,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         (&mut host, host_key, "host"),
         (&mut guest_stream, guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!(
             frames,
             vec![(0x0056, announce(guest_id, &1.0_f32.to_le_bytes()))],
@@ -10776,7 +10872,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
         (&mut host, host_key, "host"),
         (&mut guest_stream, guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, 1).await;
         assert_eq!(
             frames,
             vec![(0x0060, relief.clone())],
@@ -11037,7 +11133,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     );
     // The host is sitting in the room, so it learns the visitor arrived only from a census of
     // its own. Without one the roster never fills on screen and Start is never offered.
-    let host_frames = drain_available(&mut host, host_key, Duration::from_millis(900)).await;
+    let host_frames = receive_opcodes_with(&mut host, host_key, &[0x0048]).await;
     assert!(
         host_frames.contains(&0x0048),
         "the host is told the room filled: {host_frames:04x?}"
@@ -11056,7 +11152,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         &[0xff, 0xff, 1, 14, 1, 0, 0, 0],
     )
     .await;
-    let described = drain_frames(&mut host, host_key, Duration::from_millis(900)).await;
+    let described = receive_frames_with(&mut host, host_key, &[0x004a]).await;
     let status = described
         .iter()
         .find(|(opcode, _)| *opcode == 0x004a)
@@ -11080,7 +11176,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     // unrecognized it used to take the connection down with it, which looked exactly like a
     // client that had crashed.
     send_packet(&mut host, host_key, 4, 0x000a, &[0xff, 0xff, 0]).await;
-    let edited = drain_available(&mut host, host_key, Duration::from_millis(900)).await;
+    let edited = receive_opcodes_with(&mut host, host_key, &[0x004a, 0x0048]).await;
     assert!(
         edited.contains(&0x004a) && edited.contains(&0x0048),
         "a room edit is answered with the room and its roster: {edited:04x?}"
@@ -11200,7 +11296,11 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         (&mut host, host_key, "host"),
         (&mut visitor, visitor_key, "visitor"),
     ] {
-        let loaded_frames = drain_frames(stream, key, Duration::from_millis(1200)).await;
+        let loaded_frames = receive_frames_until(stream, key, |seen| {
+            seen.iter().any(|(opcode, _)| *opcode == 0x0053)
+                && seen.iter().filter(|(opcode, _)| *opcode == 0x0115).count() == 3
+        })
+        .await;
         assert_retail_hole_intro_order(&loaded_frames, who);
         let frames: Vec<u16> = loaded_frames.iter().map(|(opcode, _)| *opcode).collect();
         assert!(
@@ -11236,7 +11336,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             } else {
                 (&mut host, host_key)
             };
-            let relayed = drain_available(other, other_key, Duration::from_millis(900)).await;
+            let relayed = receive_opcodes_with(other, other_key, &[0x0055]).await;
             assert!(
                 relayed.contains(&0x0055),
                 "the other client sees the committed shot: {relayed:04x?}"
@@ -11275,7 +11375,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             };
             let _ = drain_available(from, from_key, Duration::from_millis(400)).await;
             send_packet(from, from_key, salt, 0x001c, &[]).await;
-            let handover = drain_available(from, from_key, Duration::from_millis(900)).await;
+            let handover = receive_opcodes_with(from, from_key, &[0x0063]).await;
             assert!(
                 handover.contains(&0x0063),
                 "the accepted result advances to the next turn: {handover:04x?}"
@@ -11296,7 +11396,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     // shipped policy is `disconnect`, so an unlisted opcode here would end the session.
     salt = salt.wrapping_add(1);
     send_packet(&mut host, host_key, salt, 0x0034, &[]).await;
-    let ready = drain_available(&mut host, host_key, Duration::from_millis(900)).await;
+    let ready = receive_opcodes_with(&mut host, host_key, &[0x0090]).await;
     assert!(
         ready.contains(&0x0090),
         "the client is told it may take its first shot: {ready:04x?}"
@@ -11316,13 +11416,13 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
     // them, so its own progress is republished to the whole match rather than swallowed.
     salt = salt.wrapping_add(1);
     send_packet(&mut host, host_key, salt, 0x0048, &[7]).await;
-    let echoed = drain_frames(&mut host, host_key, Duration::from_millis(400)).await;
+    let echoed = receive_frames_with(&mut host, host_key, &[0x00a3]).await;
     let (_, body) = echoed
         .iter()
         .find(|(opcode, _)| *opcode == 0x00a3)
         .expect("progress reaches the room");
     assert_eq!(body[4], 7, "the progress the client reported");
-    let seen = drain_frames(&mut visitor, visitor_key, Duration::from_millis(400)).await;
+    let seen = receive_frames_with(&mut visitor, visitor_key, &[0x00a3]).await;
     assert!(
         seen.iter().any(|(opcode, _)| *opcode == 0x00a3),
         "the other player's bar moves too: {:04x?}",
@@ -11339,8 +11439,8 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         "replayed early 0031 has no second completion"
     );
     send_packet(&mut visitor, visitor_key, salt, 0x0031, &[]).await;
-    let first_next = drain_frames(&mut host, host_key, Duration::from_millis(1200)).await;
-    let second_next = drain_frames(&mut visitor, visitor_key, Duration::from_millis(1200)).await;
+    let first_next = receive_frames_with(&mut host, host_key, &[0x0053]).await;
+    let second_next = receive_frames_with(&mut visitor, visitor_key, &[0x0053]).await;
     assert_retail_hole_intro_order(&first_next, "hole 2 host");
     assert_retail_hole_intro_order(&second_next, "hole 2 visitor");
     assert!(
@@ -11361,7 +11461,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
                 (&mut host, host_key, "host"),
                 (&mut visitor, visitor_key, "visitor"),
             ] {
-                let frames = drain_frames(stream, key, Duration::from_millis(1200)).await;
+                let frames = receive_frames_with(stream, key, &[0x0053]).await;
                 assert_retail_hole_intro_order(&frames, &format!("hole {hole} {who}"));
                 assert!(
                     !frames.iter().any(|(opcode, _)| *opcode == 0x0063),
@@ -11385,7 +11485,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
                 (&mut host, host_key)
             };
             assert!(
-                drain_available(other, other_key, Duration::from_millis(900))
+                receive_opcodes_with(other, other_key, &[0x0055])
                     .await
                     .contains(&0x0055),
                 "hole {hole} shot relay"
@@ -11397,7 +11497,11 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
                 (&mut visitor, visitor_key)
             };
             send_packet(from, from_key, hole_salt, 0x001c, &[]).await;
-            let handover = drain_frames(from, from_key, Duration::from_millis(1200)).await;
+            let handover = receive_frames_until(from, from_key, |seen| {
+                seen.iter()
+                    .any(|(opcode, _)| matches!(opcode, 0x00cc | 0x0053))
+            })
+            .await;
             assert!(
                 handover.iter().any(|(opcode, _)| *opcode == 0x00cc)
                     || handover.iter().any(|(opcode, _)| *opcode == 0x0053),
@@ -11415,9 +11519,13 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             hole_salt = hole_salt.wrapping_add(1);
         }
         send_packet(&mut host, host_key, hole_salt, 0x0031, &[]).await;
-        let host_waiting = drain_frames(&mut host, host_key, Duration::from_millis(1200)).await;
-        let visitor_waiting =
-            drain_frames(&mut visitor, visitor_key, Duration::from_millis(1200)).await;
+        // Before the last hole each player waits for its handover; on the last one, the
+        // terminal wait below collects whatever arrives.
+        let handed_over = |seen: &[(u16, Vec<u8>)]| {
+            hole == 18 || seen.iter().any(|(opcode, _)| *opcode == 0x0063)
+        };
+        let host_waiting = receive_frames_until(&mut host, host_key, handed_over).await;
+        let visitor_waiting = receive_frames_until(&mut visitor, visitor_key, handed_over).await;
         if hole < 18 {
             for (who, frames) in [("host", &host_waiting), ("visitor", &visitor_waiting)] {
                 assert_eq!(
@@ -12591,7 +12699,7 @@ async fn game_retail_parts_rent_for_a_week_and_extend(pool: PgPool) {
     let mut rent = shop_line(STAT_PART, STAT_PART_RENTAL);
     rent[0] = 1;
     send_packet(&mut stream, key, 3, 0x001d, &rent).await;
-    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let frames = receive_frames(&mut stream, key, 4).await;
     let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
     assert_eq!(opcodes, [0x00c8, 0x0096, 0x00aa, 0x0068]);
     let spent = &frames[0].1;
@@ -13470,17 +13578,55 @@ const CARD_GOLD_TICKET: u32 = 0x7cc0_0001;
 const CARDS_BOOK_ONE: [u32; 4] = [0x7c00_0000, 0x7c00_0001, 0x7c00_0002, 0x7c00_0003];
 const CARD_BOOK_TWO: u32 = 0x7c40_0000;
 
-/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
-/// (one of each rarity) and one book-two caddie card, laid out as the U.S. `Card.iff` is: 336-byte
-/// records, rarity at 0x98, volume at 330.
-fn card_catalog(tag: &str) -> Catalog {
-    card_catalog_with(tag, &[])
+/// Which `Card.iff` generation a card catalog is laid out as (issue #162).
+#[derive(Clone, Copy, Debug)]
+enum CardTable {
+    /// The U.S. base table: 336-byte records, rarity at 0x98, volume at 330.
+    Us,
+    /// The PAK table the server deploys: 360-byte records, every field 16 bytes later.
+    Pak,
 }
 
-/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`, written
-/// where the U.S. `Card.iff` keeps them.
-fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
-    let base = std::env::temp_dir().join(format!("pangya-e2e-cards-{tag}-{}", std::process::id()));
+impl CardTable {
+    const fn width(self) -> usize {
+        match self {
+            Self::Us => pangya_data::CLIENT_CARD_RECORD_BYTES,
+            Self::Pak => pangya_data::CLIENT_PAK_CARD_RECORD_BYTES,
+        }
+    }
+
+    /// `(rarity, volume, effect, minutes)` offsets.
+    const fn offsets(self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::Us => (
+                pangya_data::CLIENT_CARD_RARITY_OFFSET,
+                pangya_data::CLIENT_CARD_VOLUME_OFFSET,
+                pangya_data::CLIENT_CARD_EFFECT_OFFSET,
+                pangya_data::CLIENT_CARD_MINUTES_OFFSET,
+            ),
+            Self::Pak => (
+                pangya_data::CLIENT_PAK_CARD_RARITY_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_VOLUME_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_EFFECT_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_MINUTES_OFFSET,
+            ),
+        }
+    }
+}
+
+/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
+/// (one of each rarity) and one book-two caddie card, laid out as `table`.
+fn card_catalog(tag: &str, table: CardTable) -> Catalog {
+    card_catalog_with(tag, table, &[])
+}
+
+/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`.
+fn card_catalog_with(tag: &str, table: CardTable, specials: &[(u32, u16, u16, u16)]) -> Catalog {
+    let (rarity_at, volume_at, effect_at, minutes_at) = table.offsets();
+    let base = std::env::temp_dir().join(format!(
+        "pangya-e2e-cards-{tag}-{table:?}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("temp");
     let record = |type_id: u32, size: usize| {
@@ -13490,10 +13636,9 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
         record
     };
     let card = |type_id: u32, rarity: u8, volume: u16| {
-        let mut row = record(type_id, pangya_data::CLIENT_CARD_RECORD_BYTES);
-        row[pangya_data::CLIENT_CARD_RARITY_OFFSET] = rarity;
-        row[pangya_data::CLIENT_CARD_VOLUME_OFFSET..pangya_data::CLIENT_CARD_VOLUME_OFFSET + 2]
-            .copy_from_slice(&volume.to_le_bytes());
+        let mut row = record(type_id, table.width());
+        row[rarity_at] = rarity;
+        row[volume_at..volume_at + 2].copy_from_slice(&volume.to_le_bytes());
         row
     };
     let mut manifest = String::from("manifest_version = 3\n\n");
@@ -13535,20 +13680,12 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
     }
     for &(type_id, effect, amount, minutes) in specials {
         let mut row = card(type_id, 0, 0);
-        let at = pangya_data::CLIENT_CARD_EFFECT_OFFSET;
-        row[at..at + 2].copy_from_slice(&effect.to_le_bytes());
-        row[at + 2..at + 4].copy_from_slice(&amount.to_le_bytes());
-        let at = pangya_data::CLIENT_CARD_MINUTES_OFFSET;
-        row[at..at + 2].copy_from_slice(&minutes.to_le_bytes());
+        row[effect_at..effect_at + 2].copy_from_slice(&effect.to_le_bytes());
+        row[effect_at + 2..effect_at + 4].copy_from_slice(&amount.to_le_bytes());
+        row[minutes_at..minutes_at + 2].copy_from_slice(&minutes.to_le_bytes());
         cards.push(row);
     }
-    manifest += &stat_client_table(
-        &base,
-        "card.bin",
-        "card",
-        pangya_data::CLIENT_CARD_RECORD_BYTES,
-        &cards,
-    );
+    manifest += &stat_client_table(&base, "card.bin", "card", table.width(), &cards);
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("card catalog");
@@ -13562,6 +13699,19 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
 /// with SuperSS's single code.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
+    game_retail_card_packs_open_once_and_list_in_card_holic_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_packs_open_once_and_list_in_card_holic_pak(pool: PgPool) {
+    game_retail_card_packs_open_once_and_list_in_card_holic_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_packs_open_once_and_list_in_card_holic_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardOwner", 0, 0x1000_0000).await;
     let mut pack_ids = Vec::new();
     for (key, type_id) in [
@@ -13583,7 +13733,7 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("packs"),
+            card_catalog("packs", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13811,6 +13961,16 @@ async fn connect_retail_cards(
 /// character block.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
+    game_retail_card_slots_equip_patch_remove_and_persist_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slots_equip_patch_remove_and_persist_pak(pool: PgPool) {
+    game_retail_card_slots_equip_patch_remove_and_persist_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_slots_equip_patch_remove_and_persist_on(pool: PgPool, table: CardTable) {
     let owner = create_account(&pool, "CardSlots", 0, 0x1000_0000).await;
     let account = owner.account.id;
     let (character_id, character_type): (i64, i64) = sqlx::query_as(
@@ -13845,7 +14005,7 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("slots"),
+            card_catalog("slots", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -14021,6 +14181,19 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
 /// SuperSS sends for an in-room character change (`GAME/channel.cpp:5052-5061`).
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
+    game_retail_card_slot_in_a_room_is_announced_to_members_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slot_in_a_room_is_announced_to_members_pak(pool: PgPool) {
+    game_retail_card_slot_in_a_room_is_announced_to_members_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_slot_in_a_room_is_announced_to_members_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardRoomHost", 0, 0x1000_0000).await;
     let guest = create_account(&pool, "CardRoomGuest", 0, 0x1000_0000).await;
     let account = owner.account.id;
@@ -14043,7 +14216,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("room"),
+            card_catalog("room", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -14110,7 +14283,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
 
     let cards_at = 9 + 465;
     for (stream, key) in [(&mut host, host_key), (&mut visitor, visitor_key)] {
-        let frames = drain_frames(stream, key, Duration::from_millis(400)).await;
+        let frames = receive_frames_with(stream, key, &[0x004b]).await;
         let announces: Vec<&Vec<u8>> = frames
             .iter()
             .filter(|(opcode, _)| *opcode == 0x004b)
@@ -14138,6 +14311,19 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
 /// is listed in the next login's `0x0137`.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool) {
+    game_retail_special_cards_pay_out_or_run_for_their_minutes_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_pak(pool: PgPool) {
+    game_retail_special_cards_pay_out_or_run_for_their_minutes_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     const EXPERIENCE_CARD: u32 = 0x7c80_0000;
     const PANG_CARD: u32 = 0x7c80_0009;
     const PANG_RATE_CARD: u32 = 0x7c80_0003;
@@ -14170,6 +14356,7 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
             Arc::new(PgRepository::new(pool.clone())),
             card_catalog_with(
                 "special",
+                table,
                 &[
                     (EXPERIENCE_CARD, 1, 25, 0),
                     (PANG_CARD, 4, 2000, 0),
@@ -14307,6 +14494,19 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
 /// wrong fee, a Secret card or a card not owned is refused with `0x022A` and changes nothing.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool) {
+    game_retail_card_exchange_charges_once_and_grants_one_card_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_exchange_charges_once_and_grants_one_card_pak(pool: PgPool) {
+    game_retail_card_exchange_charges_once_and_grants_one_card_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_exchange_charges_once_and_grants_one_card_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardSwap", 0, 0x1000_0000).await;
     let account = owner.account.id;
     for (index, type_id) in [
@@ -14337,7 +14537,7 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("swap"),
+            card_catalog("swap", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -16278,7 +16478,7 @@ async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
         (&mut pair.host, pair.host_key, "host"),
         (&mut pair.guest, pair.guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, expected.len()).await;
         assert_eq!(frames, expected, "{who} sees each worn effect once");
     }
 
@@ -16309,7 +16509,7 @@ async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
     send_packet(&mut pair.host, pair.host_key, 13, 0x0196, &[0; 4]).await;
     send_packet(&mut pair.host, pair.host_key, 14, 0x015c, &[]).await;
     assert_eq!(
-        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        receive_frames(&mut pair.host, pair.host_key, 4).await,
         vec![
             (0x0265, words(&[0x0037_0000])),
             (0x0237, words(&[0x0033_0000])),
@@ -16318,7 +16518,7 @@ async fn game_retail_equipment_effects_relay_what_is_worn(pool: PgPool) {
         ]
     );
     assert_eq!(
-        drain_frames(&mut pair.guest, pair.guest_key, Duration::from_millis(900)).await,
+        receive_frames(&mut pair.guest, pair.guest_key, 1).await,
         vec![(0x0236, words(&[uid]))],
         "the guest sees only the paws"
     );
@@ -16499,7 +16699,7 @@ async fn game_retail_cut_ins_play_what_is_owned_or_worn(pool: PgPool) {
         (&mut pair.host, pair.host_key, "host"),
         (&mut pair.guest, pair.guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, expected.len()).await;
         assert_eq!(frames, expected, "{who} sees both cut-ins");
     }
     send_packet(
@@ -16511,7 +16711,7 @@ async fn game_retail_cut_ins_play_what_is_owned_or_worn(pool: PgPool) {
     )
     .await;
     assert_eq!(
-        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        receive_frames(&mut pair.host, pair.host_key, 1).await,
         vec![(0x018d, vec![0, 1, 0])]
     );
     assert!(
@@ -17299,7 +17499,7 @@ async fn game_retail_worn_rings_relay_their_effects(pool: PgPool) {
         (&mut pair.host, pair.host_key, "host"),
         (&mut pair.guest, pair.guest_key, "guest"),
     ] {
-        let frames = drain_frames(stream, key, Duration::from_millis(900)).await;
+        let frames = receive_frames(stream, key, expected.len()).await;
         assert_eq!(frames, expected, "{who} sees each worn ring's effect once");
     }
 
@@ -17317,7 +17517,7 @@ async fn game_retail_worn_rings_relay_their_effects(pool: PgPool) {
     spare.push(1);
     send_packet(&mut pair.host, pair.host_key, 10, 0x015d, &spare).await;
     assert_eq!(
-        drain_frames(&mut pair.host, pair.host_key, Duration::from_millis(900)).await,
+        receive_frames(&mut pair.host, pair.host_key, 2).await,
         vec![
             (0x0266, words(&[0x0034_0000])),
             (0x0237, words(&[0x0033_0000])),
@@ -17613,8 +17813,7 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x00cc);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0063);
     send_packet(&mut stream, key, 11, 0x0031, &[]).await;
-    let finished: Vec<(u16, Vec<u8>)> =
-        drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
+    let finished: Vec<(u16, Vec<u8>)> = receive_frames_with(&mut stream, key, &[0x025a]).await;
     let opcodes: Vec<u16> = finished.iter().map(|(opcode, _)| *opcode).collect();
     assert_eq!(
         opcodes[..3],
@@ -17652,7 +17851,7 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
     leave.extend_from_slice(&(-1_i16).to_le_bytes());
     leave.extend_from_slice(&[0; 16]);
     send_packet(&mut stream, key, 12, 0x017a, &leave).await;
-    let left: Vec<u16> = drain_frames(&mut stream, key, Duration::from_millis(900))
+    let left: Vec<u16> = receive_frames_with(&mut stream, key, &[0x0254])
         .await
         .into_iter()
         .map(|(opcode, _)| opcode)
