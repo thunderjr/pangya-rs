@@ -44,6 +44,7 @@ fn tourney_service(pool: &PgPool) -> Arc<GameService<PgRepository>> {
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
+                retail_rewards: None,
             },
             Arc::new(M2Metrics::default()),
         )

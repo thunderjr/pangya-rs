@@ -3380,6 +3380,7 @@ fn retail_context(mode: RetailRewardMode) -> RetailRewardContext {
         course: RetailCourseReward::new(1, 1.0, 20),
         shuffle: false,
         rates: RetailRewardRates::default(),
+        card_field: 1,
     }
 }
 

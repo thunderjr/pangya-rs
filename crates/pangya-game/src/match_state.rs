@@ -10,6 +10,8 @@ use pangya_domain::{
     MatchResultKey, MatchSeed, SoloMatchResult, StrokeCount, Weather, WindConditions,
 };
 use pangya_protocol::{ShotAction, ShotResult};
+
+use crate::reward_tally::{PangTally, RetailRewardConfig, ShotPangSample};
 use rand::{RngCore as _, SeedableRng as _};
 use rand_chacha::ChaCha12Rng;
 use thiserror::Error;
@@ -235,6 +237,7 @@ pub struct SoloStartPlan {
     begin: BeginSoloMatch,
     loading_timeout: Duration,
     max_strokes: u8,
+    retail: Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)>,
 }
 
 impl SoloStartPlan {
@@ -266,7 +269,29 @@ impl SoloStartPlan {
             begin,
             loading_timeout,
             max_strokes,
+            retail: None,
         })
+    }
+
+    /// The same plan settled under `retail-v1`: the begin request records the formula, and the
+    /// card's shot-sync Pang is bounded by `config`.
+    #[must_use]
+    pub fn with_retail(
+        mut self,
+        context: pangya_domain::RetailRewardContext,
+        config: RetailRewardConfig,
+    ) -> Self {
+        self.begin = self
+            .begin
+            .with_reward_formula(pangya_domain::RewardFormula::RetailV1);
+        self.retail = Some((context, config));
+        self
+    }
+
+    /// The `retail-v1` terms, when the card settles under them.
+    #[must_use]
+    pub const fn retail(&self) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
+        self.retail
     }
 
     /// Immutable repository begin request.
@@ -397,6 +422,8 @@ struct ActiveMatch {
     current_hole: u8,
     last_action: Option<ShotAction>,
     last_result: Option<ShotResult>,
+    /// The card's bounded shot-sync Pang.
+    pang: PangTally,
 }
 
 /// Pure solo match aggregate owned exclusively by one room actor.
@@ -479,6 +506,7 @@ impl SoloMatchState {
             current_hole: 1,
             last_action: None,
             last_result: None,
+            pang: PangTally::default(),
         });
         Ok(begin)
     }
@@ -654,9 +682,26 @@ impl SoloMatchState {
                 begin.config(),
                 strokes,
             );
+            let commit = match active.plan.retail() {
+                Some((context, _)) => {
+                    commit.with_retail(context, active.pang.evidence(active.current_hole))
+                }
+                None => commit,
+            };
             active.phase = ActivePhase::ResultsPendingCommit;
             Ok(Some(commit))
         }
+    }
+
+    /// Takes one shot sync's Pang into the card's bounded tally, returning what the bounds
+    /// removed. A card not settled under `retail-v1` keeps no tally.
+    pub fn report_pang(&mut self, sample: ShotPangSample) -> Result<u32, SoloMatchError> {
+        let active = self.active.as_mut().ok_or(SoloMatchError::InvalidPhase)?;
+        let Some((_, config)) = active.plan.retail() else {
+            return Ok(0);
+        };
+        let hole_count = active.plan.begin().config().hole_count();
+        Ok(active.pang.report(sample, config, hole_count))
     }
 
     /// Builds the whole-card commit request for callers that only invoke this at card end.
@@ -1057,6 +1102,55 @@ mod tests {
             }
         }
         assert_eq!(state.finish_hole(), Err(SoloMatchError::InvalidPhase));
+    }
+
+    /// A `retail-v1` card begins under that formula and settles with its bounded shot-sync
+    /// Pang; a legacy card keeps no tally.
+    #[test]
+    fn retail_card_commits_its_bounded_pang_evidence() {
+        let context = pangya_domain::RetailRewardContext {
+            mode: pangya_domain::RetailRewardMode::Practice { hole_repeat: false },
+            course: pangya_domain::RetailCourseReward::plain(0),
+            shuffle: false,
+            rates: pangya_domain::RetailRewardRates::default(),
+            card_field: 1,
+        };
+        let plan = plan(5).with_retail(context, RetailRewardConfig::default());
+        assert_eq!(
+            plan.begin().reward_formula(),
+            pangya_domain::RewardFormula::RetailV1
+        );
+        let mut state = SoloMatchState::new();
+        begin_playing(&mut state, &plan);
+        let sample = |pang, bonus_pang| ShotPangSample {
+            pang,
+            bonus_pang,
+            display_state: pangya_protocol::SHOT_DISPLAY_HOLED,
+        };
+        assert_eq!(state.report_pang(sample(300, 20)), Ok(0));
+        // One hole caps the card at 1 500.
+        assert_eq!(state.report_pang(sample(1400, 200)), Ok(100));
+        assert!(state.accept_action(action(1, 10.0)).is_ok());
+        assert!(state.accept_result(result(1, 0.0, true)).is_ok());
+        let commit = state
+            .finish_hole()
+            .unwrap_or_else(|_| unreachable!())
+            .unwrap_or_else(|| unreachable!());
+        let (terms, evidence) = commit.retail().unwrap_or_else(|| unreachable!());
+        assert_eq!(terms, context);
+        assert_eq!(
+            (
+                evidence.holes_reached,
+                evidence.client_pang,
+                evidence.client_bonus_pang,
+                evidence.pang_clamped,
+            ),
+            (1, 1400, 100, 100)
+        );
+
+        let mut legacy = SoloMatchState::new();
+        begin_playing(&mut legacy, &self::plan(5));
+        assert_eq!(legacy.report_pang(sample(9000, 0)), Ok(0));
     }
 
     #[test]

@@ -2123,6 +2123,9 @@ impl RoomState {
         ) {
             return Err(StrokeMatchError::InvalidPhase);
         }
+        if let RetailMatchRelay::Sync(body) = &relay {
+            self.report_stroke_pang(caller, body);
+        }
         if let RetailMatchRelay::Pause(pause) = relay {
             let now = Instant::now();
             let accepted = if pause {
@@ -2139,6 +2142,42 @@ impl RoomState {
             relay,
         });
         Ok(())
+    }
+
+    /// Takes a participant's own shot sync into their bounded `retail-v1` Pang tally.
+    ///
+    /// Only the shooter's own sync counts, as SuperSS updates a player's Pang only from their
+    /// own sync (`GAME/versus_base.cpp:3296-3313`). A body that does not decode is still
+    /// relayed; it just pays nothing.
+    fn report_stroke_pang(&mut self, caller: PlayerConnectionId, body: &[u8]) {
+        let Ok(sync) = pangya_protocol::decode_packet_payload::<
+            pangya_protocol::RetailPracticeShotSyncRequest,
+        >(
+            body,
+            &pangya_protocol::CompatibilityProfile::US_852,
+            pangya_protocol::ServiceKind::Game,
+        ) else {
+            return;
+        };
+        if u64::from(sync.connection_id) != caller.get() {
+            return;
+        }
+        let sample = crate::reward_tally::ShotPangSample {
+            pang: sync.pang,
+            bonus_pang: sync.bonus_pang,
+            display_state: sync.display_state,
+        };
+        if let Ok(removed) = self.stroke.report_pang(caller, sample)
+            && removed > 0
+        {
+            tracing::warn!(
+                connection = caller.get(),
+                reported_pang = sync.pang,
+                reported_bonus = sync.bonus_pang,
+                removed,
+                "client shot-sync Pang clamped"
+            );
+        }
     }
 
     /// Publishes one participant's loading progress to the whole match.
@@ -2882,6 +2921,11 @@ enum RoomCommand {
         caller: PlayerConnectionId,
         reply: oneshot::Sender<Result<RelayDisposition, SoloMatchError>>,
     },
+    ReportSoloPang {
+        caller: PlayerConnectionId,
+        sample: crate::reward_tally::ShotPangSample,
+        reply: oneshot::Sender<Result<u32, SoloMatchError>>,
+    },
     PrepareSoloFinish {
         caller: PlayerConnectionId,
         reply: oneshot::Sender<Result<Option<CommitSoloHole>, SoloMatchError>>,
@@ -3463,6 +3507,22 @@ impl RoomHandle {
     ) -> Result<RelayDisposition, SoloMatchError> {
         let (reply, receive) = oneshot::channel();
         self.send_solo(RoomCommand::SoloHoleOut { caller, reply })?;
+        receive.await.map_err(|_| SoloMatchError::Closed)?
+    }
+
+    /// Takes one shot sync's client Pang into the card's bounded tally; returns what the
+    /// bounds removed.
+    pub async fn report_solo_pang(
+        &self,
+        caller: PlayerConnectionId,
+        sample: crate::reward_tally::ShotPangSample,
+    ) -> Result<u32, SoloMatchError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_solo(RoomCommand::ReportSoloPang {
+            caller,
+            sample,
+            reply,
+        })?;
         receive.await.map_err(|_| SoloMatchError::Closed)?
     }
 
@@ -4257,6 +4317,18 @@ async fn handle_normal(
         }
         RoomCommand::SoloHoleOut { caller, reply } => {
             let _ignored = reply.send(state.solo_hole_out(caller));
+            true
+        }
+        RoomCommand::ReportSoloPang {
+            caller,
+            sample,
+            reply,
+        } => {
+            let _ignored = reply.send(
+                state
+                    .solo_card(caller)
+                    .and_then(|card| card.report_pang(sample)),
+            );
             true
         }
         RoomCommand::PrepareSoloFinish { caller, reply } => {

@@ -86,6 +86,26 @@ where
         );
         let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        // A tournament's experience scales with its field (`GAME/tourney.cpp:530`).
+        let field = match self
+            .lobby
+            .route(identity.connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            Ok(LobbyRouteResult::Snapshot(snapshot)) => {
+                u8::try_from(snapshot.members().len()).unwrap_or(u8::MAX)
+            }
+            _ => 1,
+        };
+        let plan = match self.retail_reward_terms(
+            pangya_domain::RetailRewardMode::Tourney,
+            setup.course,
+            setup.course.hole_mode() == 3,
+            field,
+        ) {
+            Some((context, config)) => plan.with_retail(context, config),
+            None => plan,
+        };
         let begin = match self
             .lobby
             .route_solo(identity.connection_id, LobbySoloCommand::PrepareStart(plan))
