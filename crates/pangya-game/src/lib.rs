@@ -17,6 +17,7 @@ mod locker;
 mod mail;
 pub mod match_state;
 mod papel;
+mod reward_tally;
 pub mod room;
 mod sale_shop;
 mod scratchy;
@@ -39,6 +40,7 @@ pub use match_state::{
     LOADING_TIMEOUT_HARD_CAP, MAX_SOLO_STROKES, RelayDisposition, SoloMatchError, SoloMatchPhase,
     SoloMatchState, SoloStartPlan, WindRange, deterministic_conditions, retail_hole_wind,
 };
+pub use reward_tally::RetailRewardConfig;
 pub use room::{
     MAX_RETAIL_RELAY_BYTES, RetailEquipmentEffect, RetailMatchRelay, RoomActorLimits,
     RoomDisconnect, RoomEvent, RoomHandle, RoomIdentity, spawn_room,
@@ -820,6 +822,9 @@ pub struct GameRuntimeConfig {
     /// Required by a real U.S. client, which never sends or understands the synthetic
     /// family. Reference-derived and unverified against a client, so it stays opt-in.
     pub retail_bootstrap: bool,
+    /// Settles retail matches under the `retail-v1` reward (Pang and experience as SuperSS
+    /// pays them) instead of the synthetic contracts. `None` keeps the synthetic contracts.
+    pub retail_rewards: Option<RetailRewardConfig>,
 }
 
 impl Default for GameRuntimeConfig {
@@ -834,6 +839,7 @@ impl Default for GameRuntimeConfig {
             economy: None,
             login_bonus: None,
             retail_bootstrap: false,
+            retail_rewards: None,
         }
     }
 }
@@ -7530,6 +7536,31 @@ where
     }
 
     /// Derives the authoritative match plan from the room's complete profile.
+    /// The `retail-v1` terms a retail match on `plan` settles under, when rewards are enabled.
+    ///
+    /// The course's stars and Pang rate come from its `Course.iff` row; a shuffle-course room
+    /// pays the reference's extra ten points of Pang rate (`GAME/game.cpp:1262`).
+    fn retail_reward_terms(
+        &self,
+        mode: pangya_domain::RetailRewardMode,
+        plan: MatchPlan,
+        shuffle: bool,
+        card_field: u8,
+    ) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
+        let config = self.config.retail_rewards?;
+        let ordinal = u8::try_from(plan.course_id().get().saturating_sub(1)).unwrap_or(0);
+        Some((
+            pangya_domain::RetailRewardContext {
+                mode,
+                course: self.catalog.course_reward(ordinal),
+                shuffle,
+                rates: config.rates,
+                card_field,
+            },
+            config,
+        ))
+    }
+
     fn retail_match_plan(&self, profile: RoomProfile) -> Result<MatchPlan, GameRuntimeError> {
         // Retail course ordinals are zero-based on the wire; the durable domain ID is
         // positive and therefore starts one above the wire value.
@@ -9257,6 +9288,26 @@ where
                 );
                 let plan = SoloStartPlan::new(begin, solo.loading_timeout, solo.max_strokes)
                     .map_err(|_| GameRuntimeError::InvalidConfig)?;
+                // Practice keeps a third of its Pang; a Rookie-tab Grand Prix pays less of
+                // both (`GAME/practice.cpp:94-115`, `GAME/grand_prix.cpp:672-676, 1448`).
+                let reward_mode = match profile
+                    .grand_prix
+                    .and_then(|event| self.catalog.grand_prix_event(event.event_type_id))
+                {
+                    Some(event) => pangya_domain::RetailRewardMode::GrandPrix {
+                        rookie: event.is_rookie_instance(),
+                    },
+                    None => pangya_domain::RetailRewardMode::Practice { hole_repeat: false },
+                };
+                let plan = match self.retail_reward_terms(
+                    reward_mode,
+                    course,
+                    profile.hole_progression == 3,
+                    1,
+                ) {
+                    Some((context, config)) => plan.with_retail(context, config),
+                    None => plan,
+                };
                 let prepared = self
                     .lobby
                     .route_solo(identity.connection_id, LobbySoloCommand::PrepareStart(plan))
@@ -9368,6 +9419,7 @@ where
                 }
                 self.record_retail_stroke(identity.connection_id, strokes, false)
                     .await?;
+                self.report_retail_solo_pang(identity, &sync).await;
                 let announce = RetailPracticeShotSync {
                     connection_id: sync.connection_id,
                     hole: match_context.solo_hole,
@@ -10734,6 +10786,15 @@ where
         } else {
             plan
         };
+        let plan = match self.retail_reward_terms(
+            pangya_domain::RetailRewardMode::Versus,
+            course,
+            profile.hole_progression == 3,
+            1,
+        ) {
+            Some((context, config)) => plan.with_retail(context, config),
+            None => plan,
+        };
         let begin = match self
             .lobby
             .route_stroke(
@@ -10762,6 +10823,34 @@ where
     ///
     /// The client owns trajectory, so the coordinates are not meaningful here; what the
     /// match actor needs is the stroke sequence and whether the ball was holed.
+    /// Hands a Practice, tournament or Grand Prix shot sync's client Pang to the card's bounded
+    /// `retail-v1` tally, logging whatever the bounds remove.
+    async fn report_retail_solo_pang(
+        &self,
+        identity: &RoomIdentity,
+        sync: &RetailPracticeShotSyncRequest,
+    ) {
+        let sample = reward_tally::ShotPangSample {
+            pang: sync.pang,
+            bonus_pang: sync.bonus_pang,
+            display_state: sync.display_state,
+        };
+        if let Ok(LobbySoloRouteResult::Clamped(removed)) = self
+            .lobby
+            .route_solo(identity.connection_id, LobbySoloCommand::ReportPang(sample))
+            .await
+            && removed > 0
+        {
+            tracing::warn!(
+                account = identity.account_id.get(),
+                reported_pang = sync.pang,
+                reported_bonus = sync.bonus_pang,
+                removed,
+                "client shot-sync Pang clamped"
+            );
+        }
+    }
+
     async fn record_retail_stroke(
         &self,
         connection_id: PlayerConnectionId,

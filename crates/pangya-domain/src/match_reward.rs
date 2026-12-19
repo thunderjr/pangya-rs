@@ -220,6 +220,10 @@ pub struct RetailRewardContext {
     pub shuffle: bool,
     /// Server rates.
     pub rates: RetailRewardRates,
+    /// Players in the tournament a solo card belongs to, which its experience scales with
+    /// (`GAME/tourney.cpp:530`); one for Practice and the Grand Prix. A stroke match counts its
+    /// own roster instead.
+    pub card_field: u8,
 }
 
 /// One player's play as the match ends: how far they got and the client's bounded Pang.

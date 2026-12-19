@@ -3565,7 +3565,13 @@ pub fn retail_solo_reward_v1(
     level: u8,
 ) -> Result<(SoloReward, RetailSettlement), MatchValueError> {
     let score = synthetic_solo_reward_v1(config, strokes)?.score();
-    let input = context.input(config.hole_count(), 1, 0, level, evidence);
+    let input = context.input(
+        config.hole_count(),
+        context.card_field.max(1),
+        0,
+        level,
+        evidence,
+    );
     let reward = retail_reward_v1(input);
     Ok((
         SoloReward::from_persisted(score, reward.total_pang(), reward.experience),
