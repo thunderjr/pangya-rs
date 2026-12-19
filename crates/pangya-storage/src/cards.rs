@@ -2,8 +2,8 @@
 
 use pangya_domain::{
     ActiveSpecialCard, CardExchange, CardExchanged, CardPackOpen, CardPackOpened, CardSlotChange,
-    CardSlotChangeKind, CardSlotChanged, CardStack, EconomyCommit, EconomyError, SpecialCardEffect,
-    SpecialCardUse, SpecialCardUsed,
+    CardSlotChangeKind, CardSlotChanged, CardStack, EconomyCommit, EconomyError, MatchCardBonus,
+    MatchCardBonusGranted, SpecialCardEffect, SpecialCardUse, SpecialCardUsed,
 };
 
 use super::*;
@@ -766,6 +766,94 @@ impl PgRepository {
                 )
             })
             .collect()
+    }
+}
+
+impl PgRepository {
+    /// Pays one match card bonus on top of a settled match, or returns the one already paid for
+    /// that match and player. The profile row is locked first, so two settlements of one match
+    /// pay once.
+    pub(crate) async fn grant_match_card_bonus_economy(
+        &self,
+        request: MatchCardBonus,
+    ) -> Result<Option<MatchCardBonusGranted>, EconomyError> {
+        let mut transaction = self.pool.begin().await.map_err(economy_db_error)?;
+        let profile =
+            sqlx::query("SELECT pang, experience FROM profiles WHERE account_id = $1 FOR UPDATE")
+                .bind(request.account_id.get())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(economy_db_error)?
+                .ok_or(EconomyError::NotOwned)?;
+        if let Some(row) = sqlx::query(
+            "SELECT pang_bonus, experience_bonus, pang_after, experience_after \
+             FROM match_card_bonuses WHERE match_id = $1 AND account_id = $2",
+        )
+        .bind(request.match_id.get())
+        .bind(request.account_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?
+        {
+            let get = |name: &str| {
+                row.try_get::<i64, _>(name)
+                    .map_err(economy_db_error)
+                    .and_then(balance)
+            };
+            let granted = MatchCardBonusGranted {
+                pang: get("pang_bonus")?,
+                experience: get("experience_bonus")?,
+                pang_balance: get("pang_after")?,
+                experience_balance: get("experience_after")?,
+            };
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(Some(granted));
+        }
+        if request.pang == 0 && request.experience == 0 {
+            transaction.commit().await.map_err(economy_db_error)?;
+            return Ok(None);
+        }
+        let pang_bonus = i64::try_from(request.pang).map_err(|_| EconomyError::Invalid)?;
+        let experience_bonus =
+            i64::try_from(request.experience).map_err(|_| EconomyError::Invalid)?;
+        let pang: i64 = profile.try_get("pang").map_err(economy_db_error)?;
+        let experience: i64 = profile.try_get("experience").map_err(economy_db_error)?;
+        let pang = pang.checked_add(pang_bonus).ok_or(EconomyError::Invalid)?;
+        let experience = experience
+            .checked_add(experience_bonus)
+            .ok_or(EconomyError::Invalid)?;
+        sqlx::query(
+            "UPDATE profiles SET pang = $2, experience = $3, rank = $4, updated_at = now() \
+             WHERE account_id = $1",
+        )
+        .bind(request.account_id.get())
+        .bind(pang)
+        .bind(experience)
+        .bind(persisted_level(experience))
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        sqlx::query(
+            "INSERT INTO match_card_bonuses \
+             (match_id, account_id, pang_bonus, experience_bonus, pang_after, experience_after) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(request.match_id.get())
+        .bind(request.account_id.get())
+        .bind(pang_bonus)
+        .bind(experience_bonus)
+        .bind(pang)
+        .bind(experience)
+        .execute(&mut *transaction)
+        .await
+        .map_err(economy_db_error)?;
+        transaction.commit().await.map_err(economy_db_error)?;
+        Ok(Some(MatchCardBonusGranted {
+            pang: request.pang,
+            experience: request.experience,
+            pang_balance: balance(pang)?,
+            experience_balance: balance(experience)?,
+        }))
     }
 }
 
