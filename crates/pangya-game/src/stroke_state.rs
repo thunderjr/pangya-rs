@@ -360,6 +360,8 @@ struct PlayerState {
     last_result: Option<StrokeShotResult>,
     /// Left the match before the hole was entered; forfeits when it is.
     departed: bool,
+    /// Forfeited after finishing the last hole: still a quit, but the card's score stands.
+    finished_card: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -546,6 +548,7 @@ impl StrokeMatchState {
                 last_action: None,
                 last_result: None,
                 departed: false,
+                finished_card: false,
             })
             .collect();
         self.active = Some(ActiveMatch {
@@ -1186,6 +1189,11 @@ impl StrokeMatchState {
         if is_forfeited(&active.players[loser]) {
             return Err(StrokeMatchError::InvalidPhase);
         }
+        // Leaving while the others still play the last hole is a quit, as SuperSS-Dev counts it
+        // (`Game Server/GAME/versus.cpp:98-160`), but the finished card's score is kept
+        // (`GAME/game.cpp:1310-1330`).
+        active.players[loser].finished_card = active.players[loser].completion.is_some()
+            && active.current_hole == active.plan.begin().config().hole_count();
         active.players[loser].completion = Some(StrokeCompletion::Forfeit(reason));
         let contenders: Vec<usize> = (0..active.players.len())
             .filter(|index| !is_forfeited(&active.players[*index]))
@@ -1408,13 +1416,20 @@ fn build_commit(active: &ActiveMatch) -> Result<CommitStrokeMatch, StrokeMatchEr
                 .iter()
                 .position(|ranked| *ranked == index)
                 .ok_or(StrokeMatchError::Invariant)?;
-            StrokePlayerCommit::new(
+            let player = StrokePlayerCommit::new(
                 participants[index],
                 active.players[index].strokes,
                 StrokePlace::from_rank(rank).ok_or(StrokeMatchError::Invariant)?,
                 domain_completion(completion),
             )
-            .map_err(|_| StrokeMatchError::Invariant)
+            .map_err(|_| StrokeMatchError::Invariant)?;
+            if active.players[index].finished_card {
+                player
+                    .with_finished_card()
+                    .map_err(|_| StrokeMatchError::Invariant)
+            } else {
+                Ok(player)
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     let players = StrokeSeats::from_slice(&players).map_err(|_| StrokeMatchError::Invariant)?;
@@ -1451,7 +1466,7 @@ mod tests {
     use pangya_domain::{
         AccountId, CatalogFingerprint, CourseId, MatchPlan, MatchSeed, ServerBalances,
         StrokeParticipant, StrokePlayerResult, StrokeRosterOrder, StrokeSeats,
-        synthetic_stroke_reward_v1,
+        synthetic_stroke_player_reward_v1, synthetic_stroke_reward_v1,
     };
     use pangya_protocol::Lie;
     use proptest::prelude::*;
@@ -1522,9 +1537,8 @@ mod tests {
     fn persisted(commit: CommitStrokeMatch) -> StrokeMatchResult {
         let players = [0_usize, 1_usize].map(|index| {
             let input = commit.players()[index];
-            let reward =
-                synthetic_stroke_reward_v1(commit.config(), input.strokes(), input.completion())
-                    .unwrap_or_else(|_| unreachable!());
+            let reward = synthetic_stroke_player_reward_v1(commit.config(), input)
+                .unwrap_or_else(|_| unreachable!());
             StrokePlayerResult::new(input, reward, ServerBalances::from_persisted(100, 100))
         });
         StrokeMatchResult::new(commit.match_id(), commit.result_key(), players)
@@ -1863,6 +1877,55 @@ mod tests {
             ]
         );
         assert_eq!(commit.players()[2].place(), StrokePlace::Third);
+    }
+
+    #[test]
+    fn leaving_after_finishing_the_last_hole_is_a_quit_that_keeps_the_score() {
+        let plan = plan_for(3, 2);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        for caller in 1..=3 {
+            assert_eq!(shoot(&mut state, caller, 1, true), None);
+        }
+        // Hole 2: player 1 holes out, then leaves while the others still play it.
+        assert_eq!(shoot(&mut state, 1, 1, true), None);
+        assert_eq!(
+            state.disconnect(connection(1)),
+            Ok(StrokeDeadlineOutcome::Forfeited)
+        );
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        let commit = shoot(&mut state, 3, 1, true).unwrap_or_else(|| unreachable!());
+        let quitter = commit.players()[0];
+        assert_eq!(quitter.completion(), DomainCompletion::Disconnect);
+        assert!(quitter.finished_card());
+        assert_eq!(quitter.place(), StrokePlace::Third);
+        let reward = synthetic_stroke_player_reward_v1(commit.config(), quitter)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            (reward.score(), reward.pang(), reward.experience()),
+            (Some(2 - 8), 0, 0)
+        );
+        assert!(!commit.players()[1].finished_card());
+    }
+
+    #[test]
+    fn leaving_after_finishing_an_earlier_hole_loses_the_score() {
+        let plan = plan_for(3, 2);
+        let mut state = StrokeMatchState::new();
+        playing_all(&mut state, &plan);
+        assert_eq!(shoot(&mut state, 1, 1, true), None);
+        assert_eq!(
+            state.disconnect(connection(1)),
+            Ok(StrokeDeadlineOutcome::Forfeited)
+        );
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        assert_eq!(shoot(&mut state, 3, 1, true), None);
+        assert_eq!(shoot(&mut state, 2, 1, true), None);
+        let commit = shoot(&mut state, 3, 1, true).unwrap_or_else(|| unreachable!());
+        assert!(!commit.players()[0].finished_card());
+        let reward = synthetic_stroke_player_reward_v1(commit.config(), commit.players()[0])
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(reward.score(), None);
     }
 
     #[test]
