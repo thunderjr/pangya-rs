@@ -362,6 +362,8 @@ struct PlayerState {
     departed: bool,
     /// Forfeited after finishing the last hole: still a quit, but the card's score stands.
     finished_card: bool,
+    /// Strokes before the current hole, so the hole's own count is `strokes - hole_start`.
+    hole_start: u16,
 }
 
 #[expect(
@@ -393,6 +395,17 @@ struct ActiveMatch {
     game_generation: u64,
     /// The continue-alone offer is due once the survivor's shot in flight lands.
     continue_offer_due: bool,
+    /// The hole every player just finished, until the room takes it.
+    finished_hole: Option<FinishedHole>,
+}
+
+/// A hole every contending player finished: who played it and in how many strokes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinishedHole {
+    /// One-based hole of the card.
+    pub hole: u8,
+    /// Each player who holed out or reached the stroke cap on it, with that hole's strokes.
+    pub strokes: Vec<(PlayerConnectionId, u16)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -553,6 +566,7 @@ impl StrokeMatchState {
                 last_result: None,
                 departed: false,
                 finished_card: false,
+                hole_start: 0,
             })
             .collect();
         self.active = Some(ActiveMatch {
@@ -565,6 +579,7 @@ impl StrokeMatchState {
             turn_generation: 0,
             game_generation: 0,
             continue_offer_due: false,
+            finished_hole: None,
         });
         Ok(begin)
     }
@@ -790,6 +805,7 @@ impl StrokeMatchState {
                     settlement: None,
                 });
             }
+            record_finished_hole(active);
             let commit = build_commit(active)?;
             active.phase = ActivePhase::ResultsPending(commit);
             return Ok(StrokeRelayOutcome {
@@ -845,6 +861,7 @@ impl StrokeMatchState {
             if active.current_hole < active.plan.begin().config().hole_count() {
                 start_next_hole(active)?;
             } else {
+                record_finished_hole(active);
                 let commit = build_commit(active)?;
                 active.phase = ActivePhase::ResultsPending(commit);
                 return Ok(Some(commit));
@@ -858,6 +875,19 @@ impl StrokeMatchState {
         active.turn_generation = next_generation;
         active.phase = ActivePhase::AwaitAction;
         Ok(None)
+    }
+
+    /// Takes the hole every contending player has just finished, once.
+    pub fn take_finished_hole(&mut self) -> Option<FinishedHole> {
+        self.active.as_mut()?.finished_hole.take()
+    }
+
+    /// The match plan, while a match is held.
+    #[must_use]
+    pub fn match_plan(&self) -> Option<pangya_domain::MatchPlan> {
+        self.active
+            .as_ref()
+            .map(|active| active.plan.begin().config())
     }
 
     /// Records that a participant's ball is in the hole, without charging a stroke.
@@ -900,6 +930,7 @@ impl StrokeMatchState {
                     .ok_or(StrokeMatchError::Invariant)?;
                 return Ok(StrokeHoleOutOutcome::Waiting);
             }
+            record_finished_hole(active);
             let commit = build_commit(active)?;
             active.phase = ActivePhase::ResultsPending(commit);
             return Ok(StrokeHoleOutOutcome::Settlement(commit));
@@ -1232,6 +1263,7 @@ impl StrokeMatchState {
                 active.phase = ActivePhase::AwaitAction;
                 return Ok(None);
             }
+            record_finished_hole(active);
             let commit = build_commit(active)?;
             active.phase = ActivePhase::ResultsPending(commit);
             return Ok(Some(commit));
@@ -1305,8 +1337,37 @@ fn settle_for_survivor(
     Ok(commit)
 }
 
+/// Keeps the hole every contending player just finished for the room, and starts the next
+/// hole's stroke count from here.
+fn record_finished_hole(active: &mut ActiveMatch) {
+    let strokes = active
+        .players
+        .iter()
+        .filter(|player| {
+            matches!(
+                player.completion,
+                Some(StrokeCompletion::Holed | StrokeCompletion::StrokeCap)
+            )
+        })
+        .map(|player| {
+            (
+                player.connection_id,
+                player.strokes.saturating_sub(player.hole_start),
+            )
+        })
+        .collect();
+    active.finished_hole = Some(FinishedHole {
+        hole: active.current_hole,
+        strokes,
+    });
+    for player in &mut active.players {
+        player.hole_start = player.strokes;
+    }
+}
+
 /// Opens the next hole for everyone still contending; a forfeit lasts the whole match.
 fn start_next_hole(active: &mut ActiveMatch) -> Result<(), StrokeMatchError> {
+    record_finished_hole(active);
     active.current_hole = active
         .current_hole
         .checked_add(1)
@@ -2121,7 +2182,15 @@ mod tests {
                 commit.players()[index].completion(),
                 DomainCompletion::Holed
             );
-        }
+        } // The finished hole is kept once for the room's Treasure Hunter meter.
+        assert_eq!(
+            state.take_finished_hole(),
+            Some(FinishedHole {
+                hole: 1,
+                strokes: vec![(roster[0], 1), (roster[1], 1)],
+            })
+        );
+        assert_eq!(state.take_finished_hole(), None);
     }
 
     /// The hole cannot be over before it has been played, and it cannot be over while the

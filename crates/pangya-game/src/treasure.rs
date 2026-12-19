@@ -67,6 +67,18 @@ impl TreasureBonus {
         bonus
     }
 
+    /// Two players' bonuses summed field by field into SuperSS's `u8`s, as the versus meter
+    /// carries every player's (`GAME/versus_base.cpp:4695-4703`).
+    #[must_use]
+    pub const fn combined(self, other: Self) -> Self {
+        Self {
+            all_score: self.all_score.wrapping_add(other.all_score),
+            par_score: self.par_score.wrapping_add(other.par_score),
+            birdie_score: self.birdie_score.wrapping_add(other.birdie_score),
+            eagle_score: self.eagle_score.wrapping_add(other.eagle_score),
+        }
+    }
+
     /// The bonus one hole earns: the all-score bonus, plus the par, birdie or eagle bonus for
     /// that score. A hole in one takes the all-score bonus alone. SuperSS sums into a `u8`.
     #[must_use]
@@ -132,9 +144,61 @@ impl TreasureMeter {
     }
 }
 
+/// The one Treasure Hunter meter a versus room shares (`GAME/versus_base.cpp:4716-4746`): every
+/// player's finished hole adds its points plus the summed bonus of everyone in the match.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SharedTreasure {
+    /// Points so far.
+    pub points: u32,
+    /// Every contributing player's bonus, summed.
+    pub bonus: TreasureBonus,
+    /// Players whose bonus is already in.
+    contributed: Vec<pangya_domain::PlayerConnectionId>,
+}
+
+impl SharedTreasure {
+    /// Adds one player's bonus, once.
+    pub fn contribute(&mut self, caller: pangya_domain::PlayerConnectionId, bonus: TreasureBonus) {
+        if !self.contributed.contains(&caller) {
+            self.contributed.push(caller);
+            self.bonus = self.bonus.combined(bonus);
+        }
+    }
+
+    /// Adds one player's finished hole and returns the new total.
+    pub fn add_hole(&mut self, strokes: u32, par: u32) -> u32 {
+        if strokes > 0 && par > 0 {
+            self.points = self
+                .points
+                .saturating_add(hole_points(strokes, par))
+                .saturating_add(self.bonus.for_hole(strokes, par));
+        }
+        self.points
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{TreasureBonus, TreasureMeter, hole_points};
+    use pangya_domain::PlayerConnectionId;
+
+    use super::{SharedTreasure, TreasureBonus, TreasureMeter, hole_points};
+
+    #[test]
+    fn the_shared_meter_sums_every_players_holes_and_bonuses_once() {
+        let first = PlayerConnectionId::new(1).expect("connection");
+        let second = PlayerConnectionId::new(2).expect("connection");
+        let mut shared = SharedTreasure::default();
+        let bonus = TreasureBonus {
+            all_score: 3,
+            ..TreasureBonus::default()
+        };
+        shared.contribute(first, bonus);
+        shared.contribute(first, bonus);
+        shared.contribute(second, bonus);
+        assert_eq!(shared.bonus.all_score, 6, "each player's bonus once");
+        assert_eq!(shared.add_hole(4, 4), 21, "par 15 + 6");
+        assert_eq!(shared.add_hole(3, 4), 57, "birdie 30 + 6");
+    }
 
     #[test]
     fn hole_points_follow_superss_including_its_bogey_fall_through() {

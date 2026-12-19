@@ -283,6 +283,8 @@ pub enum RoomEvent {
     SoloCommitted(SoloMatchResult),
     /// Persisted checked stroke plan confirmed for both captured participants.
     StrokeStarted(StrokeStartPlan),
+    /// The versus room's shared Treasure Hunter meter after a finished hole (`0x0132`).
+    TreasurePoints(u32),
     /// Authoritative stroke phase changed.
     StrokePhase {
         /// Durable match identity.
@@ -921,6 +923,8 @@ struct RoomState {
     /// actor applies the result; replaying that idempotent commit must not duplicate the terminal
     /// wire event for members that already received it.
     stroke_terminal: Option<StrokeTerminal>,
+    /// The versus match's shared Treasure Hunter meter.
+    stroke_treasure: crate::treasure::SharedTreasure,
     deadlines: DeadlineScheduler,
     /// Player sale shops (issue #14), kept in memory as SuperSS does.
     sale_shops: SaleShops,
@@ -971,6 +975,7 @@ impl RoomState {
             stroke_persistence_event_delivered: false,
             stroke_persistence_control_delivered: false,
             stroke_terminal: None,
+            stroke_treasure: crate::treasure::SharedTreasure::default(),
             deadlines: DeadlineScheduler::default(),
             sale_shops: SaleShops::default(),
             tourney: None,
@@ -1832,6 +1837,7 @@ impl RoomState {
             return Err(StrokeMatchError::RosterMismatch);
         }
         let begin = self.stroke.prepare_start(plan)?;
+        self.stroke_treasure = crate::treasure::SharedTreasure::default();
         self.pending_stroke_persistence = None;
         self.stroke_persistence_recipient = None;
         self.stroke_persistence_event_delivered = false;
@@ -2124,11 +2130,42 @@ impl RoomState {
 
     /// Restarts the turn deadline and announces the turn after a transition that left the match
     /// running, when either the turn or the hole changed.
+    /// Adds the hole every player just finished to the shared Treasure Hunter meter and shows
+    /// it to the match (`0x0132`), as SuperSS's versus `changeHole` does once all have finished
+    /// (`GAME/versus.cpp:240`, `GAME/versus_base.cpp:4716-4746`).
+    fn publish_stroke_treasure(&mut self) {
+        let Some(finished) = self.stroke.take_finished_hole() else {
+            return;
+        };
+        let Some(plan) = self.stroke.match_plan() else {
+            return;
+        };
+        let par = plan
+            .par_through(finished.hole)
+            .saturating_sub(plan.par_through(finished.hole.saturating_sub(1)));
+        for (_, strokes) in &finished.strokes {
+            self.stroke_treasure.add_hole(u32::from(*strokes), par);
+        }
+        self.broadcast_match(RoomEvent::TreasurePoints(self.stroke_treasure.points));
+    }
+
+    /// One player's Treasure Hunter bonus joins the versus meter, once per match.
+    fn add_treasure_bonus(
+        &mut self,
+        caller: PlayerConnectionId,
+        bonus: crate::treasure::TreasureBonus,
+    ) -> Result<(), RoomError> {
+        self.member_index(caller).ok_or(RoomError::NotMember)?;
+        self.stroke_treasure.contribute(caller, bonus);
+        Ok(())
+    }
+
     fn announce_stroke_continuation(
         &mut self,
         active_before: Option<PlayerConnectionId>,
         hole_before: Option<u8>,
     ) -> Result<(), StrokeMatchError> {
+        self.publish_stroke_treasure();
         if self.offer_continue_alone() {
             return Ok(());
         }
@@ -2288,6 +2325,7 @@ impl RoomState {
         commit: CommitStrokeMatch,
         excluded: Option<PlayerConnectionId>,
     ) -> bool {
+        self.publish_stroke_treasure();
         self.request_stroke_persistence(PendingStrokePersistence::Settlement(commit), excluded)
     }
 
@@ -2746,6 +2784,11 @@ enum RoomCommand {
         wind: Option<(u8, u8)>,
         reply: oneshot::Sender<Result<(), RoomError>>,
     },
+    TreasureBonus {
+        caller: PlayerConnectionId,
+        bonus: crate::treasure::TreasureBonus,
+        reply: oneshot::Sender<Result<(), RoomError>>,
+    },
     UpdateMemberProjection {
         caller: PlayerConnectionId,
         card: MemberCard,
@@ -3133,6 +3176,21 @@ impl RoomHandle {
         self.send_normal(RoomCommand::Ready {
             caller,
             ready,
+            reply,
+        })?;
+        receive.await.map_err(|_| RoomError::Closed)?
+    }
+
+    /// Adds the caller's Treasure Hunter bonus to the room's versus meter.
+    pub async fn treasure_bonus(
+        &self,
+        caller: PlayerConnectionId,
+        bonus: crate::treasure::TreasureBonus,
+    ) -> Result<(), RoomError> {
+        let (reply, receive) = oneshot::channel();
+        self.send_normal(RoomCommand::TreasureBonus {
+            caller,
+            bonus,
             reply,
         })?;
         receive.await.map_err(|_| RoomError::Closed)?
@@ -4002,6 +4060,14 @@ async fn handle_normal(
         RoomCommand::EquipmentAnnounce { announce, reply } => {
             state.announce_equipment(announce);
             let _ignored = reply.send(Ok(()));
+            true
+        }
+        RoomCommand::TreasureBonus {
+            caller,
+            bonus,
+            reply,
+        } => {
+            let _ignored = reply.send(state.add_treasure_bonus(caller, bonus));
             true
         }
         RoomCommand::Atmosphere {

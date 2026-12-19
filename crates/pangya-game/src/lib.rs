@@ -6343,6 +6343,14 @@ where
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
+                // The versus room's shared Treasure Hunter meter after a finished hole.
+                RoomEvent::TreasurePoints(points) => {
+                    if state == GameState::InStrokeMatch {
+                        self.send(framed, &RetailTreasurePoints { points: *points })
+                            .await?;
+                    }
+                    return Ok(RoomEventEffect::Remain);
+                }
                 RoomEvent::Atmosphere { weather, wind } => {
                     if let Some(weather) = weather {
                         let weather = match weather {
@@ -6563,6 +6571,14 @@ where
                         hole: 1,
                         active: None,
                     });
+                    // Every player's cards join the room's one versus meter
+                    // (`GAME/versus_base.cpp:4695-4703`), read once the intro is out so the
+                    // client's loading screen is not held up.
+                    let bonus = self.retail_treasure_bonus(connection_id).await;
+                    let _ = self
+                        .lobby
+                        .route(connection_id, LobbyRoomCommand::TreasureBonus(bonus))
+                        .await;
                     return Ok(RoomEventEffect::EnterStrokeLoading);
                 }
                 // Phase is carried by the turn frames a retail client actually reads.
@@ -6963,6 +6979,7 @@ where
             // Retail-only notices; the synthetic stroke protocol has no frame for them, and the
             // in-game persistence request is consumed by the connection loop.
             RoomEvent::MatchParticipantLeft { .. }
+            | RoomEvent::TreasurePoints(_)
             | RoomEvent::StrokeInGameRequested(_)
             | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {

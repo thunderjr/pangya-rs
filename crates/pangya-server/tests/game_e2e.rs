@@ -11087,6 +11087,19 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
             match_finish_count, 1,
             "{who} receives exactly one terminal 0066 for the final hole: {history:04x?}"
         );
+        // The room's one Treasure Hunter meter is shown to both once the last hole is done,
+        // before the results (issues #5/#90; SuperSS `GAME/versus_base.cpp:4716-4746`).
+        let treasure = history
+            .iter()
+            .position(|(opcode, _)| *opcode == 0x0132)
+            .unwrap_or_else(|| panic!("{who} sees the treasure meter: {history:04x?}"));
+        let finish = history
+            .iter()
+            .position(|(opcode, _)| *opcode == 0x0066)
+            .expect("results");
+        assert!(treasure < finish, "{who}: the meter precedes the results");
+        let points = u32::from_le_bytes(history[treasure].1[..4].try_into().expect("points"));
+        assert!(points > 0, "{who}: both finished holes earn points");
     }
 
     // Both accounts are participants of the same match, and both were paid exactly once.
