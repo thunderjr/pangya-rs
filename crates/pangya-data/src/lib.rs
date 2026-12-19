@@ -577,6 +577,22 @@ pub struct CutInDefinition {
     pub duration: u32,
 }
 
+/// Record width of `LevelUpPrizeItem.iff`: `active:u8, name[33], level:u16, typeid[2]:u32,
+/// qntd[2]:u32, time[2]:u32, description[132]` (SuperSS-Dev `IFF::LevelUpPrizeItem`,
+/// `Projeto IOCP/TYPE/data_iff.h:1455-1470`).
+pub const CLIENT_LEVEL_UP_PRIZE_RECORD_BYTES: usize = 192;
+
+/// One item mailed for reaching a level.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LevelUpPrize {
+    /// Catalog type id.
+    pub type_id: u32,
+    /// Quantity.
+    pub quantity: u32,
+    /// The table's duration field for a timed item; zero when it is permanent.
+    pub time: u32,
+}
+
 /// Record width of `ClubSetWorkShopLevelUpLimit.iff`: `tipo, rank, c[5]:u16, option:u16`.
 pub const CLIENT_CLUB_WORKSHOP_LIMIT_RECORD_BYTES: usize = 20;
 /// Record width of `ClubSetWorkShopLevelUpProb.iff`: `tipo, c[5]:u32`.
@@ -725,6 +741,9 @@ pub enum CatalogKind {
     GrandPrixSpecialHole,
     /// The AI golfers who fill a Grand Prix field (`GrandPrixAIOptionalData.sff`).
     GrandPrixAiOptionalData,
+    /// The items mailed for reaching each level (`LevelUpPrizeItem.iff`, issue #125). Keyed by
+    /// level, not by type id, so kept by position.
+    LevelUpPrize,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -1567,6 +1586,35 @@ impl Catalog {
         .collect()
     }
 
+    /// The items mailed for reaching `level` (`LevelUpPrizeItem.iff`): the non-zero entries of
+    /// the level's active row, in table order. SuperSS-Dev mails them from `player::addExp`
+    /// (`SESSION/player.cpp:128-176`). Empty when the level has no row or no prize.
+    #[must_use]
+    pub fn level_up_prizes(&self, level: u16) -> Vec<LevelUpPrize> {
+        let Some(row) = self
+            .positional_rows(
+                CatalogKind::LevelUpPrize,
+                CLIENT_LEVEL_UP_PRIZE_RECORD_BYTES,
+            )
+            .find(|row| {
+                row.first().is_some_and(|active| *active != 0)
+                    && row.get(34..36) == Some(level.to_le_bytes().as_slice())
+            })
+        else {
+            return Vec::new();
+        };
+        (0..2)
+            .filter_map(|slot| {
+                Some(LevelUpPrize {
+                    type_id: le_u32(row, 36 + 4 * slot).ok()?,
+                    quantity: le_u32(row, 44 + 4 * slot).ok()?,
+                    time: le_u32(row, 52 + 4 * slot).ok()?,
+                })
+            })
+            .filter(|prize| prize.type_id != 0 && prize.quantity != 0)
+            .collect()
+    }
+
     /// Every active AI golfer as `(id, class)`, in table order
     /// (`GrandPrixAIOptionalData.sff`; SuperSS `IFF::GrandPrixAIOptionalData`,
     /// `data_iff.h:1029-1051`).
@@ -2327,7 +2375,8 @@ fn client_definition(
         | CatalogKind::GrandPrixConditionEquip
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
-        | CatalogKind::GrandPrixAiOptionalData => return Ok(None),
+        | CatalogKind::GrandPrixAiOptionalData
+        | CatalogKind::LevelUpPrize => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -2464,6 +2513,7 @@ impl CatalogKind {
                 | Self::GrandPrixRankReward
                 | Self::GrandPrixSpecialHole
                 | Self::GrandPrixAiOptionalData
+                | Self::LevelUpPrize
         )
     }
 
@@ -2499,7 +2549,8 @@ impl CatalogKind {
             | Self::GrandPrixConditionEquip
             | Self::GrandPrixRankReward
             | Self::GrandPrixSpecialHole
-            | Self::GrandPrixAiOptionalData => None,
+            | Self::GrandPrixAiOptionalData
+            | Self::LevelUpPrize => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -2564,7 +2615,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::GrandPrixConditionEquip
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
-        | CatalogKind::GrandPrixAiOptionalData => &[],
+        | CatalogKind::GrandPrixAiOptionalData
+        | CatalogKind::LevelUpPrize => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2728,7 +2780,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::GrandPrixConditionEquip
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
-        | CatalogKind::GrandPrixAiOptionalData => return Err(CatalogError::Manifest),
+        | CatalogKind::GrandPrixAiOptionalData
+        | CatalogKind::LevelUpPrize => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2809,7 +2862,8 @@ fn parse_v2_definition(
         | CatalogKind::GrandPrixConditionEquip
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
-        | CatalogKind::GrandPrixAiOptionalData => return Err(CatalogError::Manifest),
+        | CatalogKind::GrandPrixAiOptionalData
+        | CatalogKind::LevelUpPrize => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -3039,6 +3093,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::GrandPrixRankReward => 30,
         CatalogKind::GrandPrixSpecialHole => 31,
         CatalogKind::GrandPrixAiOptionalData => 32,
+        CatalogKind::LevelUpPrize => 33,
     }
 }
 

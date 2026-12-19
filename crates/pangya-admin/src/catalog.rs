@@ -208,6 +208,7 @@ fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
         "grand_prix_rank_reward" => Ok(CatalogKind::GrandPrixRankReward),
         "grand_prix_special_hole" => Ok(CatalogKind::GrandPrixSpecialHole),
         "grand_prix_ai_optional_data" => Ok(CatalogKind::GrandPrixAiOptionalData),
+        "level_up_prize" => Ok(CatalogKind::LevelUpPrize),
         _ => Err(AdminError::BadRequest("invalid_kind")),
     }
 }
@@ -246,6 +247,7 @@ pub(crate) const fn kind_text(value: CatalogKind) -> &'static str {
         CatalogKind::GrandPrixRankReward => "grand_prix_rank_reward",
         CatalogKind::GrandPrixSpecialHole => "grand_prix_special_hole",
         CatalogKind::GrandPrixAiOptionalData => "grand_prix_ai_optional_data",
+        CatalogKind::LevelUpPrize => "level_up_prize",
     }
 }
 
@@ -305,6 +307,8 @@ mod tests {
             "grand_prix_rank_reward",
             "grand_prix_special_hole",
             "grand_prix_ai_optional_data",
+            // Level-up prizes (#125).
+            "level_up_prize",
         ] {
             let kind = parse_kind(name).expect("known kind");
             assert_eq!(kind_text(kind), name);

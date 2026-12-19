@@ -6844,6 +6844,7 @@ where
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
+                            own.participant().account_id(),
                             own.experience_reward()
                                 .saturating_add(own.card_experience_bonus()),
                             own.experience_balance(),
@@ -7344,8 +7345,23 @@ where
                     .ok_or(())
             })
             .map_err(|_| GameRuntimeError::InvalidConfig)?;
-        MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
-            .map_err(|_| GameRuntimeError::InvalidConfig)
+        let plan =
+            MatchPlan::with_holes(course_id, profile.hole_count, profile.hole_progression, par)
+                .map_err(|_| GameRuntimeError::InvalidConfig)?;
+        // Each played hole is scored against its own `Course.iff` par (SuperSS-Dev
+        // `Game Server/GAME/hole.cpp:243-247`, `GAME/game.cpp:1708-1715`), taken in the same
+        // order the card is played. A course without a usable par table keeps the single par.
+        let Some(course_pars) = self.catalog.course_hole_pars(profile.course) else {
+            return Ok(plan);
+        };
+        Self::retail_hole_pars(
+            &course_pars,
+            course_id.get(),
+            profile.hole_count,
+            profile.hole_progression,
+        )
+        .and_then(|pars| plan.with_hole_pars(&pars).ok())
+        .ok_or(GameRuntimeError::InvalidConfig)
     }
 
     /// Starts this connection's achievement tally for a card, from the same hole order the
@@ -7699,6 +7715,23 @@ where
             }
             _ => WindRange::RETAIL_DEFAULT,
         }
+    }
+
+    /// Each played hole's par, in the order the card plays them.
+    fn retail_hole_pars(
+        course_pars: &[u8; 18],
+        course_id: u32,
+        hole_count: u8,
+        hole_mode: u8,
+    ) -> Option<Vec<u8>> {
+        Self::retail_hole_order(course_id, hole_count, hole_mode)
+            .iter()
+            .map(|hole| {
+                usize::from(*hole)
+                    .checked_sub(1)
+                    .and_then(|index| course_pars.get(index).copied())
+            })
+            .collect()
     }
 
     /// Builds a deterministic full-course hole order for the retail card.
@@ -8095,6 +8128,7 @@ where
     async fn send_retail_level_up(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
+        account_id: AccountId,
         experience_reward: u64,
         experience_balance: u64,
     ) -> Result<(), GameRuntimeError> {
@@ -8106,6 +8140,8 @@ where
         if gained == 0 {
             return Ok(());
         }
+        self.mail_level_up_prizes(account_id, before.level, after.level)
+            .await;
         tracing::info!(
             from = before.level,
             to = after.level,
@@ -8120,6 +8156,38 @@ where
             },
         )
         .await
+    }
+
+    /// Mails the `LevelUpPrizeItem.iff` prizes of every level above `before` up to `after`, one
+    /// mail per level, as SuperSS-Dev's `player::addExp` does (`SESSION/player.cpp:128-176`),
+    /// from `@GM` as K4T sends them (`Functions/EXP/EXPCoreSystem.cs:45-50`).
+    ///
+    /// Each mail's operation id is derived from the account and the level, so a settlement
+    /// replay, or a level reached again after any correction, never mails a prize twice. A
+    /// failure is logged and leaves the level-up itself untouched: the experience is already
+    /// durable.
+    pub(crate) async fn mail_level_up_prizes(&self, account_id: AccountId, before: u8, after: u8) {
+        let mut delivered = false;
+        for level in before.saturating_add(1)..=after {
+            let attachments = mail::level_up_prize_attachments(&self.catalog, u16::from(level));
+            if attachments.is_empty() {
+                continue;
+            }
+            let mail = pangya_domain::SystemMail {
+                operation_id: mail::level_up_prize_operation_id(account_id, level),
+                sender_name: mail::LEVEL_UP_PRIZE_SENDER.to_owned(),
+                recipient: account_id,
+                message: mail::LEVEL_UP_PRIZE_MESSAGE.to_vec(),
+                attachments,
+            };
+            match self.repository.send_system_mail(mail).await {
+                Ok(commit) => delivered |= !commit.replayed,
+                Err(error) => tracing::warn!(%error, level, "level-up prize not mailed"),
+            }
+        }
+        if delivered {
+            self.social.notify_mail(account_id);
+        }
     }
 
     async fn send_retail_stroke_committed(
@@ -8944,6 +9012,7 @@ where
                 .await?;
                 self.send_retail_level_up(
                     framed,
+                    identity.account_id,
                     committed
                         .experience_reward()
                         .saturating_add(committed.card_experience_bonus()),
@@ -12271,6 +12340,8 @@ where
                         },
                     )
                     .await?;
+                    self.mail_level_up_prizes(account_id, before.level, after.level)
+                        .await;
                 }
                 self.send(
                     framed,
@@ -17449,6 +17520,31 @@ mod tests {
         assert!(
             matches!(first_events.try_recv(), Ok(SocialEvent::Lounge { action, .. }) if action == vec![7, 1, 2])
         );
+    }
+
+    #[test]
+    fn retail_hole_pars_follow_the_played_hole_order() {
+        let course: [u8; 18] = [4, 3, 4, 4, 5, 4, 3, 4, 5, 4, 5, 4, 3, 4, 4, 3, 5, 4];
+        assert_eq!(
+            GameService::<FakeRepository>::retail_hole_pars(&course, 1, 3, 0),
+            Some(vec![4, 3, 4])
+        );
+        assert_eq!(
+            GameService::<FakeRepository>::retail_hole_pars(&course, 1, 9, 1),
+            Some(course[9..].to_vec())
+        );
+        let order = GameService::<FakeRepository>::retail_hole_order(7, 18, 3);
+        let shuffled = GameService::<FakeRepository>::retail_hole_pars(&course, 7, 18, 3)
+            .expect("shuffled pars");
+        let expected: Vec<u8> = order
+            .iter()
+            .map(|hole| course[usize::from(*hole) - 1])
+            .collect();
+        assert_eq!(shuffled, expected);
+        let plan = MatchPlan::with_holes(CourseId::new(1).expect("course"), 3, 0, 4)
+            .and_then(|plan| plan.with_hole_pars(&[4, 3, 4]))
+            .expect("plan");
+        assert_eq!(plan.total_par(), 11);
     }
 
     #[test]

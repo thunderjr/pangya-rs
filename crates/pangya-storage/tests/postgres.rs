@@ -3667,6 +3667,84 @@ async fn stroke_course_records_keep_deterministic_best_and_count_only_holed(pool
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn stroke_scores_use_each_played_holes_own_par(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_account(account("HoleParsA", Some("HoleParsA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("HoleParsB", Some("HoleParsB")))
+        .await
+        .expect("second account");
+    let course = CourseId::new(30).expect("course");
+    let uniform = MatchPlan::with_holes(course, 3, 0, 4).expect("configuration");
+    let config = uniform.with_hole_pars(&[3, 5, 3]).expect("hole pars");
+    let begin = stroke_begin_with_config(first.account.id, second.account.id, config);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    // Replaying the begin with the uniform-par plan is another configuration.
+    let drifted = BeginStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        [begin.participants()[0], begin.participants()[1]],
+        uniform,
+        begin.catalog_fingerprint(),
+        begin.seed(),
+        begin.weather(),
+        begin.wind(),
+    )
+    .expect("drifted begin");
+    assert!(repository.begin_stroke(drifted).await.is_err());
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let commit = stroke_commit(
+        &begin,
+        (10, StrokePlace::First, StrokeCompletion::Holed),
+        (13, StrokePlace::Second, StrokeCompletion::Holed),
+    );
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("commit");
+    // Par 3 + 5 + 3 = 11: ten strokes is one under, where a flat par 4 would say two under.
+    let scores: Vec<_> = result
+        .players()
+        .iter()
+        .map(|player| (player.score(), player.pang_reward()))
+        .collect();
+    assert_eq!(scores, [(Some(-1), 12), (Some(2), 10)]);
+    let replayed = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("replayed commit");
+    assert_eq!(replayed, result);
+    let stored: Option<Vec<i16>> =
+        sqlx::query_scalar("SELECT hole_pars FROM matches WHERE id = $1")
+            .bind(begin.match_id().get())
+            .fetch_one(&pool)
+            .await
+            .expect("hole pars");
+    assert_eq!(stored, Some(vec![3, 5, 3]));
+    let best: i16 = sqlx::query_scalar(
+        "SELECT best_score FROM course_records WHERE account_id = $1 AND course_id = $2 \
+         AND mode = 'stroke_two'",
+    )
+    .bind(first.account.id.get())
+    .bind(i64::from(course.get()))
+    .fetch_one(&pool)
+    .await
+    .expect("course record");
+    assert_eq!(best, -1);
+    let rejected = sqlx::query("UPDATE matches SET hole_pars = '{4,4,4}' WHERE id = $1")
+        .bind(begin.match_id().get())
+        .execute(&pool)
+        .await;
+    assert!(rejected.is_err(), "hole pars are immutable");
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn concurrent_stroke_matches_with_shared_accounts_are_deadlock_free(pool: PgPool) {
     let repository = PgRepository::new(pool.clone());
     let shared = repository
@@ -8183,4 +8261,84 @@ async fn cookie_rows_are_paid_in_cookies(pool: PgPool) {
         }
     ));
     assert_eq!(balances(pool).await, (500, 30));
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn system_mail_is_sent_once_and_a_pang_pouch_claims_as_pang(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_account(account("LevelPrize", Some("LevelPrize")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let operation_id = EconomyOperationId::new(Uuid::new_v4());
+    let consumable = consumable_definition();
+    let mail = pangya_domain::SystemMail {
+        operation_id,
+        sender_name: "@GM".to_owned(),
+        recipient: account_id,
+        message: b"Level UP! Prize.".to_vec(),
+        attachments: vec![
+            pangya_domain::MailAttachment {
+                item_type_id: pangya_domain::PANG_POUCH,
+                quantity: 10_000,
+            },
+            pangya_domain::MailAttachment {
+                item_type_id: consumable.type_id,
+                quantity: 2,
+            },
+        ],
+    };
+    let sent = repository
+        .send_system_mail(mail.clone())
+        .await
+        .expect("system mail");
+    assert!(!sent.replayed);
+    let replayed = repository
+        .send_system_mail(mail.clone())
+        .await
+        .expect("replay");
+    assert_eq!((replayed.mail_id, replayed.replayed), (sent.mail_id, true));
+    let row: (Option<i64>, String, i64) = sqlx::query_as(
+        "SELECT sender_account_id, kind, pang_cost FROM mails WHERE recipient_account_id = $1",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("one mail");
+    assert_eq!(row, (None, "system".to_owned(), 0));
+    let pang_before: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("pang");
+    let claim = repository
+        .claim_mail(account_id, sent.mail_id, vec![consumable])
+        .await
+        .expect("claim");
+    assert_eq!(
+        claim.pang_balance,
+        Some(u64::try_from(pang_before + 10_000).expect("balance"))
+    );
+    assert_eq!(claim.items.len(), 1);
+    assert_eq!(claim.items[0].item_type_id, consumable.type_id);
+    assert_eq!(claim.items[0].quantity_after, 2);
+    assert_eq!(
+        repository
+            .claim_mail(account_id, sent.mail_id, vec![consumable])
+            .await,
+        Err(RepositoryError::NotFound),
+        "nothing left to claim"
+    );
+    // A system mail cannot name a sender or a cost.
+    let forged = sqlx::query(
+        "INSERT INTO mails (operation_id, recipient_account_id, sender_account_id, sender_name, \
+             kind, message, pang_cost, sender_pang_after) \
+         VALUES ($1, $2, $2, 'x', 'system', '', 0, 0)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(account_id.get())
+    .execute(&pool)
+    .await;
+    assert!(forged.is_err());
 }

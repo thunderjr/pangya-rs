@@ -133,6 +133,10 @@ still what makes the declared value meaningful: a par declared for a course the 
 not have is rejected. A declared par also overrides a generated catalog's own, so the two
 schemas share one code path.
 
+Retail rooms score each played hole against its own par when the PAK series' `Course.iff`
+(the 440-byte table, `par_hole[18]` at offset 384) has a row for the course. The declared
+`course_par` is then only the fallback for a course whose row is absent or a placeholder.
+
 ## Client patch web service
 
 `[client_web]` serves the static HTTP contract a retail client needs *before* it will open
