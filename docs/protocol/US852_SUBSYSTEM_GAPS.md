@@ -343,6 +343,17 @@ Catalog side: the client ships `TimeLimitItem`, `SubscriptionItemTable`, and
 none of which `pangya-data` parses. Expiry is explicitly deferred by SPEC §22.2.
 **Layouts unknown; single GPL source only.**
 
+**Update (issue #26):** part rentals are implemented after SuperSS-Dev (MIT), so K4T is no
+longer the only source:
+- **Renting:** shop `0x001d` with option `1` rents a part for seven days at its `Part.iff`
+  `valor_rental` price. The price is the second-to-last `u32` of each record.
+- **Extending:** `0x00e6` charges that price again for seven days from now and answers
+  `0x00c8` then `0x018f`.
+- **Inventory rows:** `0x0073` rows carry flag `0x60`, the hours left, and the rental window.
+
+The expiry sweep still runs only at login. SuperSS also unequips expired parts on a 10 s
+in-session tick and sends no packet for it.
+
 ### 2.15 Events / Grand Prix
 
 | Opcode | Meaning | Evidence | S→C |

@@ -11901,6 +11901,7 @@ fn stat_client_table(
 }
 
 const STAT_PART: u32 = 0x0800_0001;
+const STAT_PART_RENTAL: u32 = 1_500;
 
 /// A client-schema catalog whose one part opens a power and an accuracy slot, and whose
 /// `Enchant.iff` prices power level 0 (2,100) and control level 0 (1,700) only.
@@ -11941,6 +11942,8 @@ fn character_stat_catalog(tag: &str) -> Catalog {
         let offset = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET + 2 * index;
         part[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
+    // `valor_rental`, the second-to-last word: the part rents for 1,500 a week.
+    part[516..520].copy_from_slice(&STAT_PART_RENTAL.to_le_bytes());
     manifest += &stat_client_table(&base, "part.bin", "character_part", 524, &[part]);
     let enchant = |type_id: u32, pang: u64| {
         let mut row = record(type_id, 16);
@@ -12343,6 +12346,149 @@ async fn game_retail_inventory_lifecycle_answers_every_button_without_disconnect
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x0181);
 
     drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Issue #26: a part rented from the shop (`0x001d` option 1) is charged its `Part.iff` rental
+/// price for seven days and filed by `0x00aa` with SuperSS's rental flag, end date and days
+/// (`GAME/item_manager.cpp:259-266`); renting it again while it runs is refused; extending it
+/// (`0x00e6`) charges the price again for seven days from now and answers `0x00c8` then
+/// `0x018f` (`GAME/channel.cpp:6747-6760`); a relog lists it with flag `0x60` and its window.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_parts_rent_for_a_week_and_extend(pool: PgPool) {
+    let account = create_account(&pool, "RetailRent", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    sqlx::query("UPDATE profiles SET pang = 5000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let (address, shutdown, task) =
+        start_service(character_stat_service(pool.clone(), "rent")).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailRent").await;
+
+    let mut rent = shop_line(STAT_PART, STAT_PART_RENTAL);
+    rent[0] = 1;
+    send_packet(&mut stream, key, 3, 0x001d, &rent).await;
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+    assert_eq!(opcodes, [0x00c8, 0x0096, 0x00aa, 0x0068]);
+    let spent = &frames[0].1;
+    assert_eq!(
+        u64::from_le_bytes(spent[0..8].try_into().expect("left")),
+        3_500
+    );
+    assert_eq!(
+        u64::from_le_bytes(spent[8..16].try_into().expect("spent")),
+        1_500
+    );
+    let (row_id, hours_left, end_year): (i64, f64, i32) = sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM expires_at - now())::float8 / 3600, \
+                EXTRACT(YEAR FROM expires_at AT TIME ZONE 'UTC')::int \
+         FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
+    )
+    .bind(account_id.get())
+    .bind(i64::from(STAT_PART))
+    .fetch_one(&pool)
+    .await
+    .expect("rented row");
+    assert!(
+        (167.0..=168.0).contains(&hours_left),
+        "seven days: {hours_left} hours"
+    );
+    let assign = &frames[2].1;
+    assert_eq!(&assign[2..6], &STAT_PART.to_le_bytes());
+    assert_eq!(
+        &assign[6..10],
+        &u32::try_from(row_id).expect("id").to_le_bytes()
+    );
+    assert_eq!(&assign[10..13], &[7, 0, 6], "seven days, time flag 6");
+    let year = u16::try_from(end_year).expect("year");
+    assert_eq!(&assign[15..17], &year.to_le_bytes(), "the end date's year");
+
+    // Renting it again while it runs is refused and charges nothing.
+    send_packet(&mut stream, key, 4, 0x001d, &rent).await;
+    let refused = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    assert!(!refused.iter().any(|(opcode, _)| *opcode == 0x00aa));
+
+    // Extend: the price again, seven days from now.
+    sqlx::query("UPDATE inventory_items SET expires_at = now() + interval '1 day' WHERE id = $1")
+        .bind(row_id)
+        .execute(&pool)
+        .await
+        .expect("age the rental");
+    let id = u32::try_from(row_id).expect("id");
+    send_packet(&mut stream, key, 5, 0x00e6, &id.to_le_bytes()).await;
+    let (opcode, spent) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c8);
+    assert_eq!(
+        u64::from_le_bytes(spent[0..8].try_into().expect("left")),
+        2_000
+    );
+    let mut extended = vec![0_u8];
+    extended.extend_from_slice(&STAT_PART.to_le_bytes());
+    extended.extend_from_slice(&id.to_le_bytes());
+    assert_eq!(receive_packet(&mut stream, key).await, (0x018f, extended));
+    let hours: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM expires_at - now())::float8 / 3600 FROM inventory_items WHERE id = $1",
+    )
+    .bind(row_id)
+    .fetch_one(&pool)
+    .await
+    .expect("extended");
+    assert!(
+        (167.0..=168.0).contains(&hours),
+        "extended to a week: {hours}"
+    );
+    // Short of Pang: refused, nothing moves.
+    sqlx::query("UPDATE profiles SET pang = 10 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("drain");
+    send_packet(&mut stream, key, 6, 0x00e6, &id.to_le_bytes()).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x018f, vec![1]));
+    drop(stream);
+
+    // A relog lists the rental with flag 0x60, its hours left and its window.
+    let token = issue_token(&pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RetailRent".to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut inventory = Vec::new();
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0073 {
+            inventory.extend_from_slice(&body);
+        }
+    }
+    let mut needle = id.to_le_bytes().to_vec();
+    needle.extend_from_slice(&STAT_PART.to_le_bytes());
+    let at = inventory
+        .windows(8)
+        .position(|window| window == needle.as_slice())
+        .expect("rental row listed");
+    let row = &inventory[at..];
+    assert_eq!(row[23], 0x60, "rental flag");
+    let start = i64::from_le_bytes(row[24..32].try_into().expect("start"));
+    let end = i64::from_le_bytes(row[32..40].try_into().expect("end"));
+    assert_eq!(end - start, 7 * 86_400);
+    assert!(u32::from_le_bytes(row[8..12].try_into().expect("hours")) >= 167);
+    drop(stream);
+
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
