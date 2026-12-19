@@ -8262,3 +8262,83 @@ async fn cookie_rows_are_paid_in_cookies(pool: PgPool) {
     ));
     assert_eq!(balances(pool).await, (500, 30));
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn system_mail_is_sent_once_and_a_pang_pouch_claims_as_pang(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let player = repository
+        .create_account(account("LevelPrize", Some("LevelPrize")))
+        .await
+        .expect("account");
+    let account_id = player.account.id;
+    let operation_id = EconomyOperationId::new(Uuid::new_v4());
+    let consumable = consumable_definition();
+    let mail = pangya_domain::SystemMail {
+        operation_id,
+        sender_name: "@GM".to_owned(),
+        recipient: account_id,
+        message: b"Level UP! Prize.".to_vec(),
+        attachments: vec![
+            pangya_domain::MailAttachment {
+                item_type_id: pangya_domain::PANG_POUCH,
+                quantity: 10_000,
+            },
+            pangya_domain::MailAttachment {
+                item_type_id: consumable.type_id,
+                quantity: 2,
+            },
+        ],
+    };
+    let sent = repository
+        .send_system_mail(mail.clone())
+        .await
+        .expect("system mail");
+    assert!(!sent.replayed);
+    let replayed = repository
+        .send_system_mail(mail.clone())
+        .await
+        .expect("replay");
+    assert_eq!((replayed.mail_id, replayed.replayed), (sent.mail_id, true));
+    let row: (Option<i64>, String, i64) = sqlx::query_as(
+        "SELECT sender_account_id, kind, pang_cost FROM mails WHERE recipient_account_id = $1",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("one mail");
+    assert_eq!(row, (None, "system".to_owned(), 0));
+    let pang_before: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("pang");
+    let claim = repository
+        .claim_mail(account_id, sent.mail_id, vec![consumable])
+        .await
+        .expect("claim");
+    assert_eq!(
+        claim.pang_balance,
+        Some(u64::try_from(pang_before + 10_000).expect("balance"))
+    );
+    assert_eq!(claim.items.len(), 1);
+    assert_eq!(claim.items[0].item_type_id, consumable.type_id);
+    assert_eq!(claim.items[0].quantity_after, 2);
+    assert_eq!(
+        repository
+            .claim_mail(account_id, sent.mail_id, vec![consumable])
+            .await,
+        Err(RepositoryError::NotFound),
+        "nothing left to claim"
+    );
+    // A system mail cannot name a sender or a cost.
+    let forged = sqlx::query(
+        "INSERT INTO mails (operation_id, recipient_account_id, sender_account_id, sender_name, \
+             kind, message, pang_cost, sender_pang_after) \
+         VALUES ($1, $2, $2, 'x', 'system', '', 0, 0)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(account_id.get())
+    .execute(&pool)
+    .await;
+    assert!(forged.is_err());
+}

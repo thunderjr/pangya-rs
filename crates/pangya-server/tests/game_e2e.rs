@@ -1007,6 +1007,41 @@ async fn drain_frames_until(
     seen
 }
 
+/// Reads one frame, or `None` once the stream closes or a frame does not decrypt.
+async fn receive_frame(stream: &mut TcpStream, key: u8) -> Option<(u16, Vec<u8>)> {
+    let mut header = [0_u8; 3];
+    stream.read_exact(&mut header).await.ok()?;
+    let total = usize::from(u16::from_le_bytes([header[1], header[2]])) + 3;
+    let mut frame = vec![0_u8; total];
+    frame[..3].copy_from_slice(&header);
+    stream.read_exact(&mut frame[3..]).await.ok()?;
+    let plain = pangya_crypto::server_decrypt(&frame, key, 8 * 1024 * 1024, 128).ok()?;
+    Some((
+        u16::from_le_bytes([plain[0], plain[1]]),
+        plain.get(2..).unwrap_or_default().to_vec(),
+    ))
+}
+
+/// Collects frames until `done` holds for everything seen so far, or `budget` elapses. Unlike
+/// [`drain_frames_until`] it keeps no tail, so the next frame stays for the caller.
+async fn drain_frames_until_seen(
+    stream: &mut TcpStream,
+    key: u8,
+    budget: Duration,
+    done: impl Fn(&[(u16, Vec<u8>)]) -> bool,
+) -> Vec<(u16, Vec<u8>)> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + budget;
+    while !done(&seen) && tokio::time::Instant::now() < deadline {
+        let remaining = deadline - tokio::time::Instant::now();
+        match tokio::time::timeout(remaining, receive_frame(stream, key)).await {
+            Ok(Some(frame)) => seen.push(frame),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    seen
+}
+
 async fn drain_available(stream: &mut TcpStream, key: u8, budget: Duration) -> Vec<u16> {
     drain_frames(stream, key, budget)
         .await
@@ -9589,13 +9624,35 @@ async fn retail_two_player_match_with(
     let _ = drain_available(&mut guest, guest_key, Duration::from_millis(600)).await;
     let _ = drain_available(&mut host, host_key, Duration::from_millis(600)).await;
     send_packet(&mut host, host_key, 4, 0x000e, &0_u32.to_le_bytes()).await;
-    let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
-    let _ = drain_available(&mut guest, guest_key, Duration::from_millis(1200)).await;
+    // Each start sequence ends with the census modification addressed to that player
+    // (`0x0048` kind 3). Waiting for it, rather than for a fixed window, keeps a late start
+    // frame from landing in a caller's first assertion on a loaded runner (#140).
+    let started = |frames: &[(u16, Vec<u8>)]| {
+        frames
+            .iter()
+            .any(|(opcode, body)| *opcode == 0x0048 && body.first() == Some(&3))
+    };
+    for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
+        let frames = drain_frames_until_seen(stream, key, Duration::from_secs(15), started).await;
+        assert!(started(&frames), "start sequence: {frames:04x?}");
+    }
     if loaded {
         send_packet(&mut host, host_key, 5, 0x0011, &[]).await;
         send_packet(&mut guest, guest_key, 5, 0x0011, &[]).await;
-        let _ = drain_available(&mut host, host_key, Duration::from_millis(1200)).await;
-        let _ = drain_available(&mut guest, guest_key, Duration::from_millis(1200)).await;
+        // The hole opens with weather, wind, `0x0053` and three `0x0115` rate tables, the
+        // last frame before play.
+        let opened = |frames: &[(u16, Vec<u8>)]| {
+            frames
+                .iter()
+                .filter(|(opcode, _)| *opcode == 0x0115)
+                .count()
+                == 3
+        };
+        for (stream, key) in [(&mut host, host_key), (&mut guest, guest_key)] {
+            let frames =
+                drain_frames_until_seen(stream, key, Duration::from_secs(15), opened).await;
+            assert!(opened(&frames), "hole opening: {frames:04x?}");
+        }
     }
     RetailPair {
         shutdown,

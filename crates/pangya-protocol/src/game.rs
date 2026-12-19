@@ -713,7 +713,6 @@ pub const RETAIL_ACCEPTED_SESSION_OPCODES: &[u16] = &[
     0x0038, // nickname change (safe refusal until economy is wired)
     0x003a, // report player chat (safe refusal)
     0x004f, // chat block state
-    0x0054, // team chat
     0x0055, // whisper accept state (decoded by GameService)
     0x0066, // ticker notice
     0x0067, // ticker cookie check
@@ -802,7 +801,6 @@ pub const RETAIL_EXPLICIT_SOCIAL_REFUSALS: &[u16] = &[
     0x0032, // AFK/idle state
     0x0038, // nickname change
     0x003a, // player report
-    0x0054, // team chat
     0x0066, // ticker notice
     0x0067, // ticker cookie
     0x00a1, // enter web-link request; no safe response layout

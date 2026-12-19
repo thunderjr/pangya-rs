@@ -245,6 +245,7 @@ class AuthorClientIffTests(unittest.TestCase):
                 "GrandPrixRankReward.iff": 76,
                 "GrandPrixSpecialHole.iff": 20,
                 "GrandPrixAIOptionalData.sff": 604,
+                "LevelUpPrizeItem.iff": 192,
             }
             for required in author.SERVER_TABLE_KINDS:
                 if required == "ClubSet.iff":
