@@ -44,8 +44,8 @@ pub use room::{
 };
 pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
-    MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome,
-    StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
+    BallPosition, MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome,
+    StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
 };
 
 use std::{
@@ -126,14 +126,14 @@ use pangya_protocol::{
     RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
     RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
     RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
-    RetailHole, RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
-    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
-    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
-    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
-    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
-    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailHole, RetailHoleInfo, RetailHoleProgression, RetailHoleWeather, RetailHoleWind,
+    RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce,
+    RetailItemUseRequest, RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate,
+    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerDeposit,
+    RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
+    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
+    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -163,29 +163,30 @@ use pangya_protocol::{
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
     RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSync, RetailSlotAssignItem, RetailSpecialCardUse,
-    RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect, RetailSubServerEntry,
-    RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat, RetailTeamChatMessage,
-    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
-    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
-    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
-    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
-    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
-    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
-    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
-    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
-    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
-    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
-    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
-    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
-    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
-    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
-    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
-    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
-    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
-    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
-    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport, RetailSlotAssignItem,
+    RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect,
+    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat,
+    RetailTeamChatMessage, RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal,
+    RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand, RoomCommandResult,
+    RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection, RoomJoinRequest,
+    RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest, RoomListResponse,
+    RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
+    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
+    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
+    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
+    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
+    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
+    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
+    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
+    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
+    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
+    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
+    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
+    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
+    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
+    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
+    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -9086,6 +9087,8 @@ where
         }
         if is_retail_accepted_match_opcode(opcode)
             && !(state == GameState::InRoom && opcode == RetailPracticeStart::OPCODE)
+            && !(matches!(state, GameState::InStrokeLoading | GameState::InStrokeMatch)
+                && opcode == <RetailHoleInfo as DecodePacket>::OPCODE)
         {
             self.observer.unknown(GameUnknownObservation::Ignored);
             return Ok(Some(state));
@@ -9176,6 +9179,31 @@ where
                 .await?;
                 Ok(Some(GameState::InRoom))
             }
+            (
+                GameState::InStrokeLoading | GameState::InStrokeMatch,
+                <RetailHoleInfo as DecodePacket>::OPCODE,
+            ) => {
+                // The client's own hole information: the tee and the pin. Kept for turn order
+                // by distance; a body that does not decode is dropped like any cosmetic frame.
+                if let Ok(info) = decode_packet_payload::<RetailHoleInfo>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                ) {
+                    let point = |[x, z]: [f32; 2]| BallPosition { x, y: 0.0, z };
+                    let _tracked = self
+                        .lobby
+                        .route_stroke(
+                            identity.connection_id,
+                            LobbyStrokeCommand::HoleInfo {
+                                tee: point(info.tee),
+                                pin: point(info.pin),
+                            },
+                        )
+                        .await;
+                }
+                Ok(Some(state))
+            }
             (GameState::InStrokeLoading, RETAIL_C2S_HOLE_LOAD_FINISHED) => {
                 let loading =
                     StrokeLoadingComplete::new(100).map_err(|_| GameRuntimeError::InvalidConfig)?;
@@ -9240,6 +9268,23 @@ where
             (GameState::InStrokeMatch, RETAIL_C2S_SHOT_SYNC) => {
                 if !self.admit_retail_stroke_shot(shots) {
                     return Ok(Some(state));
+                }
+                // Track where the shooter's own ball stopped. A sync about another player, or a
+                // body this server cannot read, is still relayed: it is the client's frame.
+                if let Ok(report) = decode_packet_payload::<RetailShotSyncReport>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                ) && u64::from(report.connection_id) == identity.connection_id.get()
+                {
+                    let [x, y, z] = report.position;
+                    let _tracked = self
+                        .lobby
+                        .route_stroke(
+                            identity.connection_id,
+                            LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                        )
+                        .await;
                 }
                 self.relay_retail_match_frame(
                     identity.connection_id,
@@ -9388,6 +9433,15 @@ where
                 let Some(request) = decode::<RetailCometReliefRequest>(payload) else {
                     return Ok(true);
                 };
+                // The drop moves the ball, as SuperSS records it (`versus_base.cpp:2007-2035`).
+                let [x, y, z] = request.position;
+                let _tracked = self
+                    .lobby
+                    .route_stroke(
+                        identity.connection_id,
+                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                    )
+                    .await;
                 RetailMatchRelay::CometRelief(request.position.map(f32::to_bits))
             }
             RetailShotArrowSequence::OPCODE => {
@@ -10125,6 +10179,17 @@ where
         )
         .map_err(|_| GameRuntimeError::InvalidConfig)?
         .with_loading_departure_continuing();
+        // A Match room plays as two teams sharing a ball each (issue #24).
+        let plan = if team_match::is_team_mode(profile.mode) {
+            let teams: Vec<u8> = members.iter().map(MemberSnapshot::team).collect();
+            match plan.with_teams(&teams) {
+                Ok(plan) => plan,
+                // The room refuses the same start; leave both clients in the room.
+                Err(_) => return Ok(()),
+            }
+        } else {
+            plan
+        };
         let begin = match self
             .lobby
             .route_stroke(

@@ -546,6 +546,83 @@ impl EncodePacket for RetailPlayerLeftNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hole_info_reads_tee_and_pin() {
+        let mut body = vec![12_u8];
+        body.extend_from_slice(&7_u32.to_le_bytes());
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.push(4);
+        for value in [1.5_f32, -2.0, 100.25, 300.5] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        let info = decode_packet_payload::<RetailHoleInfo>(
+            &body,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .expect("hole info");
+        assert_eq!(
+            info,
+            RetailHoleInfo {
+                hole: 12,
+                par: 4,
+                tee: [1.5, -2.0],
+                pin: [100.25, 300.5],
+            }
+        );
+        body.pop();
+        assert!(
+            decode_packet_payload::<RetailHoleInfo>(
+                &body,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn shot_sync_reads_the_shared_prefix_and_ignores_the_tail() {
+        let mut body = 9_u32.to_le_bytes().to_vec();
+        for value in [10.0_f32, 1.0, 20.0] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&[4, 0, 0]);
+        body.extend_from_slice(&120_u32.to_le_bytes());
+        body.extend_from_slice(&30_u32.to_le_bytes());
+        body.extend_from_slice(&(1_u32 << 8).to_le_bytes());
+        body.extend_from_slice(&[0xaa; 23]);
+        let sync = decode_packet_payload::<RetailShotSyncReport>(
+            &body,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        )
+        .expect("sync");
+        assert_eq!(sync.connection_id, 9);
+        assert_eq!(sync.position, [10.0, 1.0, 20.0]);
+        assert_eq!(
+            (sync.state, sync.pang, sync.bonus_pang, sync.holed),
+            (4, 120, 30, true)
+        );
+        body[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(
+            decode_packet_payload::<RetailShotSyncReport>(
+                &body,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game
+            )
+            .is_err()
+        );
+        assert!(
+            decode_packet_payload::<RetailShotSyncReport>(
+                &body[..20],
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game
+            )
+            .is_err()
+        );
+    }
     use crate::{ServiceKind, decode_packet_payload, encode_packet_payload};
 
     const PROFILE: CompatibilityProfile = CompatibilityProfile::US_852;
@@ -623,5 +700,120 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+/// Client hole information, opcode `0x001a`: the hole the client loaded, its par, and where its
+/// tee and pin are, as `x, z` pairs.
+///
+/// # Provenance
+///
+/// SuperSS `stInitHole` (`Game Server/GAME/match.cpp:271-279`, read by
+/// `requestInitHole`): `u8 numero, u32 option, u32 unknown, u8 par, tee{f4 x, f4 z},
+/// pin{f4 x, f4 z}`; pangbox's `ClientHoleInfo` has the same 26 bytes
+/// (`game/packet/client.go:259-267`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailHoleInfo {
+    /// Course hole number the client loaded.
+    pub hole: u8,
+    /// The hole's par as the client has it.
+    pub par: u8,
+    /// Tee position, `x, z`.
+    pub tee: [f32; 2],
+    /// Pin position, `x, z`.
+    pub pin: [f32; 2],
+}
+
+impl DecodePacket for RetailHoleInfo {
+    const OPCODE: u16 = 0x001a;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let hole = reader.u8()?;
+        let _option = reader.u32_le()?;
+        let _unknown = reader.u32_le()?;
+        let par = reader.u8()?;
+        let tee = [reader.f32_le()?, reader.f32_le()?];
+        let pin = [reader.f32_le()?, reader.f32_le()?];
+        require_end(reader)?;
+        if !tee.iter().chain(&pin).all(|axis| axis.is_finite()) {
+            return Err(reader.invalid("hole info position is not finite"));
+        }
+        Ok(Self {
+            hole,
+            par,
+            tee,
+            pin,
+        })
+    }
+}
+
+/// The shot sync's "ball is in the hole" display bit (`acerto_hole`, the ninth bit).
+const SHOT_SYNC_HOLED_BIT: u32 = 1 << 8;
+
+/// Where a shot came to rest, ball state, client opcode `0x001b`.
+///
+/// Only the leading fields both references agree on are read: the shooter's connection id,
+/// the ball's `x, y, z`, the lie state, two flag bytes, the shot's Pang and bonus Pang, and the
+/// display bits whose ninth bit says the ball was holed. The tail differs between references and
+/// is ignored here; the frame is still relayed whole.
+///
+/// SuperSS XORs the body with the room's 16-byte key before reading it (`Game Server/GAME/
+/// game.cpp:2644-2650`). This server announces an all-zero key in the room record
+/// (`us852_room.rs`, `RetailRoom::encode_body`), so the body arrives in the clear.
+///
+/// # Provenance
+///
+/// SuperSS `ShotSyncData` (`Game Server/TYPE/game_type.hpp:222-262`, `:264-296`): `u32 oid,
+/// f4 x, y, z, u8 state, u8 bunker_flag, u8 unknown, u32 pang, u32 bonus_pang, u32 display`.
+/// pangbox `ShotSyncData` (`game/model/room.go:165-172`) has the same prefix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailShotSyncReport {
+    /// The shooter's connection id, as the client names it.
+    pub connection_id: u32,
+    /// Where the ball rests.
+    pub position: [f32; 3],
+    /// Lie state: 2 playable, 3 out of bounds, 4 in the hole, 5 unplayable
+    /// (SuperSS `ShotSyncData::SHOT_STATE`, `game_type.hpp:233-238`).
+    pub state: u8,
+    /// Pang the shot earned.
+    pub pang: u32,
+    /// Bonus Pang the shot earned.
+    pub bonus_pang: u32,
+    /// Whether the ball went into the hole.
+    pub holed: bool,
+}
+
+impl DecodePacket for RetailShotSyncReport {
+    const OPCODE: u16 = 0x001b;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let connection_id = reader.u32_le()?;
+        let position = [reader.f32_le()?, reader.f32_le()?, reader.f32_le()?];
+        let state = reader.u8()?;
+        let _bunker = reader.u8()?;
+        let _unknown = reader.u8()?;
+        let pang = reader.u32_le()?;
+        let bonus_pang = reader.u32_le()?;
+        let display = reader.u32_le()?;
+        let _tail = reader.unknown_tail();
+        if !position.iter().all(|axis| axis.is_finite()) {
+            return Err(reader.invalid("shot sync position is not finite"));
+        }
+        Ok(Self {
+            connection_id,
+            position,
+            state,
+            pang,
+            bonus_pang,
+            holed: display & SHOT_SYNC_HOLED_BIT != 0,
+        })
     }
 }
