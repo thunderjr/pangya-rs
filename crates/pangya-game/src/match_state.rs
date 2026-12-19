@@ -712,6 +712,9 @@ impl SoloMatchState {
             .checked_add(1)
             .ok_or(SoloMatchError::InvalidStrokes)?;
         active.last_result = Some(result);
+        if result.holed() {
+            active.pang.mark_holed();
+        }
         if result.holed() || next_strokes == active.plan.max_strokes() {
             active.phase = ActivePhase::HoleComplete;
         } else {
@@ -737,6 +740,7 @@ impl SoloMatchState {
         if active.phase != ActivePhase::AwaitAction || active.strokes == 0 {
             return Err(SoloMatchError::InvalidPhase);
         }
+        active.pang.mark_holed();
         active.phase = ActivePhase::HoleComplete;
         Ok(RelayDisposition::Accepted)
     }

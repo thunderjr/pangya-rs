@@ -96,6 +96,12 @@ impl PangTally {
         removed
     }
 
+    /// Records that the server saw this player hole a hole, whatever the client's display
+    /// flags said.
+    pub const fn mark_holed(&mut self) {
+        self.holed_any = true;
+    }
+
     /// The settlement evidence for a player who reached hole `current_hole` of the card.
     ///
     /// SuperSS pays the sequence of the hole reached, except a first hole never holed counts

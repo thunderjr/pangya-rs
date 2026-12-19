@@ -13,6 +13,14 @@ struct Player {
 
 /// A tournament service whose only course is course 7's first hole.
 fn tourney_service(pool: &PgPool) -> Arc<GameService<PgRepository>> {
+    tourney_service_with(pool, false, None)
+}
+
+fn tourney_service_with(
+    pool: &PgPool,
+    allow_solo_tourney: bool,
+    retail_rewards: Option<pangya_game::RetailRewardConfig>,
+) -> Arc<GameService<PgRepository>> {
     let catalog = economy_catalog();
     let course = catalog
         .course_plan(CourseId::new(7).expect("course ID"), 1, 0)
@@ -44,7 +52,8 @@ fn tourney_service(pool: &PgPool) -> Arc<GameService<PgRepository>> {
                 economy: None,
                 login_bonus: None,
                 retail_bootstrap: true,
-                retail_rewards: None,
+                retail_rewards,
+                allow_solo_tourney,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -325,6 +334,135 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
     .await
     .expect("aborted card");
     assert_eq!(aborted, 1, "the leaver's card is aborted, not paid");
+
+    drop(players);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Creates a one-hole tournament room for its master alone.
+async fn create_solo_room(player: &mut Player) {
+    let mut create = pangya_protocol::PacketWriter::default();
+    create.u8(0);
+    create.u32_le(30_000);
+    create.u32_le(600_000);
+    create.u8(1);
+    create.u8(0x04);
+    create.u8(1);
+    create.u8(6);
+    create.bytes(&[0; 5]);
+    create.pstring(b"Solo Cup", 64).expect("room name");
+    create.pstring(b"", 64).expect("room password");
+    send_packet(
+        &mut player.stream,
+        player.key,
+        3,
+        0x0008,
+        &create.into_inner(),
+    )
+    .await;
+    assert_eq!(
+        receive_packet(&mut player.stream, player.key).await.0,
+        0x0049,
+        "room created"
+    );
+    let _ = drain_available(&mut player.stream, player.key, Duration::from_millis(600)).await;
+}
+
+/// Room chat `0x0003`: four zero bytes, the sender's nickname, then the message.
+async fn send_room_chat(player: &mut Player, nickname: &[u8], message: &[u8]) {
+    let mut chat = pangya_protocol::PacketWriter::default();
+    chat.bytes(&[0; 4]);
+    chat.pstring(nickname, 64).expect("nickname");
+    chat.pstring(message, 255).expect("message");
+    send_packet(
+        &mut player.stream,
+        player.key,
+        4,
+        0x0003,
+        &chat.into_inner(),
+    )
+    .await;
+}
+
+/// The retail client keeps Start disabled for a tournament master alone in the room. With
+/// `allow_solo_tourney`, the room chat `!start` begins the tournament for that one player: it
+/// plays, settles first of one under `retail-v1` with a field of one, and gets the results.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
+    let (address, shutdown, task) = start_service(tourney_service_with(
+        &pool,
+        true,
+        Some(pangya_game::RetailRewardConfig::default()),
+    ))
+    .await;
+    let mut players = join_players(&pool, address, &["SoloCup"]).await;
+    let player = &mut players[0];
+    create_solo_room(player).await;
+    send_room_chat(player, b"NSoloCup", b"!start").await;
+    let opcodes =
+        drain_available(&mut player.stream, player.key, Duration::from_millis(1500)).await;
+    assert!(
+        opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
+        "the card is introduced: {opcodes:04x?}"
+    );
+    assert!(
+        !opcodes.contains(&0x0040),
+        "the command is not echoed as chat"
+    );
+    send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
+    let intro = drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
+    assert_eq!(intro, [0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115]);
+
+    let frames = play_hole(player).await;
+    assert_eq!(
+        frames[..5],
+        [0x0132, 0x0065, 0x006d, 0x0040, 0x006c],
+        "{frames:04x?}"
+    );
+    // Alone, the player is also the last to finish: the results follow at once.
+    assert!(
+        frames.contains(&0x00ce) && frames.contains(&0x0079) && frames.contains(&0x00c8),
+        "winnings, placard and balance: {frames:04x?}"
+    );
+
+    let (mode, players_in_field, place, paid_experience): (String, i16, i16, i64) = sqlx::query_as(
+        "SELECT reward_mode, players, place, paid_experience FROM match_player_rewards \
+         WHERE account_id = $1",
+    )
+    .bind(players[0].account.get())
+    .fetch_one(&pool)
+    .await
+    .expect("reward record");
+    // One player, one hole, a plain course: (int)(1 x 1 x 1.0) = 1.
+    assert_eq!(
+        (mode.as_str(), players_in_field, place, paid_experience),
+        ("tourney", 1, 0, 1)
+    );
+
+    let player = &mut players[0];
+    send_packet(&mut player.stream, player.key, 11, 0x0006, &[0; 239]).await;
+    assert_eq!(
+        receive_packet(&mut player.stream, player.key).await.0,
+        0x0045
+    );
+
+    drop(players);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Without `allow_solo_tourney`, `!start` is ordinary room chat and starts nothing.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_solo_tournament_start_is_off_by_default(pool: PgPool) {
+    let (address, shutdown, task) = start_service(tourney_service(&pool)).await;
+    let mut players = join_players(&pool, address, &["NoSoloCup"]).await;
+    let player = &mut players[0];
+    create_solo_room(player).await;
+    send_room_chat(player, b"NNoSoloCup", b"!start").await;
+    let opcodes =
+        drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
+    assert!(!opcodes.contains(&0x0076), "nothing starts: {opcodes:04x?}");
 
     drop(players);
     shutdown.cancel();

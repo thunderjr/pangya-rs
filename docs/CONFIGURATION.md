@@ -65,6 +65,13 @@ rather than verified against a client, so neither is a retail-compatibility clai
 [`protocol/US852_RETAIL_BOOTSTRAP.md`](protocol/US852_RETAIL_BOOTSTRAP.md) and
 [`RUNNING_THE_CLIENT.md`](RUNNING_THE_CLIENT.md).
 
+`game.allow_solo_tourney` (default false) lets the master of a tournament room start it alone by
+typing `!start` in the room chat. The retail client keeps Start disabled for a lone tournament
+master. SuperSS-Dev works around that by showing a visual bot in the roster; this server starts
+the tournament on the chat command instead. The command is not echoed as chat, and outside a
+lone master's tournament room it is ordinary chat. The card plays and settles as any
+tournament card with a field of one.
+
 `[game.rewards]` settles retail matches under the `retail-v1` reward, SuperSS-Dev's Pang
 and experience, and applies only with `game.retail_bootstrap`. It is on by default.
 The client reports its own cumulative Pang in every shot sync. The server keeps those figures

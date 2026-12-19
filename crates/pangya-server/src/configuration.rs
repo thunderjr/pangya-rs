@@ -143,6 +143,7 @@ section_default!(RetailRewardsSection {
 section_default!(GameSection {
     enabled: bool = false,
     retail_bootstrap: bool = false,
+    allow_solo_tourney: bool = false,
     bind: String = "127.0.0.1:20201".to_owned(),
     advertise: String = "127.0.0.1:20201".to_owned(),
     id: u16 = 1,
@@ -402,6 +403,8 @@ pub struct AppConfig {
     pub economy: Option<ValidatedEconomy>,
     /// Emits the reference-derived retail bootstrap instead of the synthetic one.
     pub retail_bootstrap: bool,
+    /// Lets a lone tournament master start with the room chat command `!start`.
+    pub allow_solo_tourney: bool,
     /// The `retail-v1` reward bounds and rates, when retail matches settle under it.
     pub retail_rewards: Option<pangya_game::RetailRewardConfig>,
     /// Admin HTTP listener.
@@ -1753,6 +1756,7 @@ fn validate(
         stroke_two,
         economy,
         retail_bootstrap: raw.game.retail_bootstrap,
+        allow_solo_tourney: raw.game.allow_solo_tourney,
         retail_rewards: (raw.game.retail_bootstrap && raw.game.rewards.enabled).then_some(
             pangya_game::RetailRewardConfig {
                 max_pang_per_sync: raw.game.rewards.max_pang_per_sync,
