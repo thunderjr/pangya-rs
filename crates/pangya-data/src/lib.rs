@@ -30,9 +30,9 @@ use unicode_normalization::is_nfc;
 
 mod equipment_stats;
 pub use equipment_stats::{
-    AuxPartStats, CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_RECORD_BYTES,
-    CLIENT_PAK_CHARACTER_RECORD_BYTES, CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, MascotStats,
-    StatArray,
+    AuxPartStats, CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_EFFECT_OFFSET,
+    CLIENT_PAK_CARD_RECORD_BYTES, CLIENT_PAK_CHARACTER_RECORD_BYTES,
+    CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, MascotStats, StatArray,
 };
 
 /// Original M3-M6 manifest schema version (kept byte/fingerprint compatible).
@@ -960,6 +960,45 @@ pub const CLIENT_CARD_EFFECT_OFFSET: usize = 204;
 /// Minutes a timed special card lasts (`u16`) in a U.S. `Card.iff` record: SuperSS
 /// `Card::tempo`, just before the volume.
 pub const CLIENT_CARD_MINUTES_OFFSET: usize = 328;
+/// Rarity byte in a PAK `Card.iff` record (issue #162): the same field order after the PAK's
+/// 168-byte base, 16 bytes later than the U.S. table. Lolo (SC) (`0x7c400013`) reads 3.
+pub const CLIENT_PAK_CARD_RARITY_OFFSET: usize = CLIENT_CARD_RARITY_OFFSET + 16;
+/// Book volume (`u16`) in a PAK `Card.iff` record. Lolo (SC) reads 4.
+pub const CLIENT_PAK_CARD_VOLUME_OFFSET: usize = CLIENT_CARD_VOLUME_OFFSET + 16;
+/// Minutes a timed special card lasts (`u16`) in a PAK `Card.iff` record. Cocoa's Sweetness
+/// (`0x7c800003`) reads 120.
+pub const CLIENT_PAK_CARD_MINUTES_OFFSET: usize = CLIENT_CARD_MINUTES_OFFSET + 16;
+
+/// Where one `Card.iff` generation keeps the fields the server reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CardLayout {
+    rarity: usize,
+    volume: usize,
+    /// Effect type; its amount follows, and `c[5]` ends right before it.
+    effect: usize,
+    minutes: usize,
+}
+
+/// The layout of a `Card.iff` record of `width` bytes: the U.S. base table's 336-byte records
+/// or the PAK's 360-byte ones, which add 16 bytes of base and SuperSS's trailing `flag1`/`flag2`
+/// (`Projeto IOCP/TYPE/data_iff.h:680-705`). Any other width is unmeasured.
+const fn card_layout(width: usize) -> Option<CardLayout> {
+    match width {
+        CLIENT_CARD_RECORD_BYTES => Some(CardLayout {
+            rarity: CLIENT_CARD_RARITY_OFFSET,
+            volume: CLIENT_CARD_VOLUME_OFFSET,
+            effect: CLIENT_CARD_EFFECT_OFFSET,
+            minutes: CLIENT_CARD_MINUTES_OFFSET,
+        }),
+        CLIENT_PAK_CARD_RECORD_BYTES => Some(CardLayout {
+            rarity: CLIENT_PAK_CARD_RARITY_OFFSET,
+            volume: CLIENT_PAK_CARD_VOLUME_OFFSET,
+            effect: CLIENT_PAK_CARD_EFFECT_OFFSET,
+            minutes: CLIENT_PAK_CARD_MINUTES_OFFSET,
+        }),
+        _ => None,
+    }
+}
 
 /// What a card is, from the six bits under its group (SuperSS `Card::CARD_SUB_TYPE`,
 /// `Projeto IOCP/TYPE/data_iff.h:682-689`).
@@ -1033,11 +1072,9 @@ pub struct CardInfo {
 }
 
 fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
-    if record_width(record) != CLIENT_CARD_RECORD_BYTES {
-        return None;
-    }
+    let layout = card_layout(record_width(record))?;
     let base = CLIENT_TYPE_ID_OFFSET + 4;
-    let rarity = match *record.opaque.get(CLIENT_CARD_RARITY_OFFSET - base)? {
+    let rarity = match *record.opaque.get(layout.rarity - base)? {
         0 => CardRarity::Normal,
         1 => CardRarity::Rare,
         2 => CardRarity::SuperRare,
@@ -1051,10 +1088,10 @@ fn card_info(type_id: ItemTypeId, record: &CatalogRecord) -> Option<CardInfo> {
     Some(CardInfo {
         kind: CardKind::from_type_id(type_id)?,
         rarity,
-        volume: word(CLIENT_CARD_VOLUME_OFFSET)?,
-        effect: word(CLIENT_CARD_EFFECT_OFFSET)?,
-        effect_amount: word(CLIENT_CARD_EFFECT_OFFSET + 2)?,
-        minutes: word(CLIENT_CARD_MINUTES_OFFSET)?,
+        volume: word(layout.volume)?,
+        effect: word(layout.effect)?,
+        effect_amount: word(layout.effect + 2)?,
+        minutes: word(layout.minutes)?,
     })
 }
 
@@ -1403,10 +1440,12 @@ impl Catalog {
 
     /// Returns what kind of card `type_id` is, its rarity and the book it belongs to.
     ///
-    /// Only the U.S. `Card.iff` layout is read (336-byte records, measured against the shipped
-    /// U.S. 851 table): the rarity byte sits right after the 152-byte shared base and the book
-    /// volume 330 bytes in, matching SuperSS-Dev's field order for `Card` (`Projeto IOCP/TYPE/
-    /// data_iff.h:680-705`) once its wider Japanese base and trailing flags are accounted for.
+    /// Both `Card.iff` generations are read (issue #162): the U.S. base table's 336-byte records
+    /// and the 360-byte records of the PAK tables the server deploys. In the U.S. table the
+    /// rarity byte sits right after the 152-byte shared base and the book volume 330 bytes in,
+    /// matching SuperSS-Dev's field order for `Card` (`Projeto IOCP/TYPE/data_iff.h:680-705`)
+    /// once its wider Japanese base and trailing flags are accounted for; the PAK keeps the same
+    /// order after a 168-byte base and adds the flags. Any other width reads as no card.
     /// The kind comes from the type id itself (`UTIL/iff.cpp:515-517`).
     #[must_use]
     pub fn card(&self, type_id: ItemTypeId) -> Option<CardInfo> {
