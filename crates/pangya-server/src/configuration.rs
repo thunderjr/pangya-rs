@@ -138,7 +138,8 @@ section_default!(RetailRewardsSection {
     max_pang_per_sync: u32 = 4_000,
     max_pang_per_hole: u32 = 1_500,
     experience_rate: u32 = 100,
-    pang_rate: u32 = 100
+    pang_rate: u32 = 100,
+    rain_rate: u32 = 100
 });
 section_default!(GameSection {
     enabled: bool = false,
@@ -1766,6 +1767,7 @@ fn validate(
                     experience_percent: raw.game.rewards.experience_rate,
                     pang_percent: raw.game.rewards.pang_rate,
                 },
+                rain_rate: raw.game.rewards.rain_rate,
             },
         ),
         http_bind: required(http_bind)?,

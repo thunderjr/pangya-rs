@@ -105,6 +105,9 @@ max_pang_per_sync = 4000
 max_pang_per_hole = 1500
 experience_rate = 100
 pang_rate = 100
+# Rain weight of each hole's weather lottery against four clear weights of 1000 - rate
+# (SuperSS ChuvaRate; 100 is about 2.7% rain per hole).
+rain_rate = 100
 
 [http]
 bind = "127.0.0.1:8080"

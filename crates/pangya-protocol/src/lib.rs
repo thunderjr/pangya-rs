@@ -243,8 +243,8 @@ pub use us852_match_relay::{
     RetailClubChangeRequest, RetailCometReliefAnnounce, RetailCometReliefRequest,
     RetailContinueAloneAnswer, RetailContinueAloneOffer, RetailHoleInfo, RetailItemUseAnnounce,
     RetailItemUseRequest, RetailPauseAnnounce, RetailPauseRequest, RetailPlayerLeftNotice,
-    RetailPlayerQuitGame, RetailShotArrowSequence, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSyncReport,
+    RetailPlayerQuitGame, RetailShotArrowSequence, RetailShotCommit, RetailShotFlags,
+    RetailShotMeterInput, RetailShotPowerAnnounce, RetailShotPowerRequest, RetailShotSyncReport,
 };
 pub use us852_match_statistics::RetailMatchStatisticsReport;
 pub use us852_papel::{
@@ -306,6 +306,7 @@ pub use us852_tourney::{
     RETAIL_SHOT_END_LOCATION_BYTES, RETAIL_TOURNEY_MEDALS, RETAIL_TOURNEY_NO_TEAM,
     RetailShotEndAnnounce, RetailShotEndLocation, RetailTourneyFinishNotice, RetailTourneyOutcome,
     RetailTourneyPlacard, RetailTourneyPlayerState, RetailTourneyProgress, RetailTourneyWinnings,
+    ShotEndFields,
 };
 pub use writer::PacketWriter;
 

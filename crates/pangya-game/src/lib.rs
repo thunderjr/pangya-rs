@@ -166,32 +166,32 @@ use pangya_protocol::{
     RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused, RetailSelectChannel,
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
-    RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport, RetailSlotAssignItem,
-    RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect,
-    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat,
-    RetailTeamChatMessage, RetailTreasureDraw, RetailTreasureDrawn, RetailTreasurePoints,
-    RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd, RetailTurnStart,
-    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
-    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
-    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailShotCommit, RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput,
+    RetailShotPowerAnnounce, RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport,
+    RetailSlotAssignItem, RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding,
+    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
+    RetailTeamChat, RetailTeamChatMessage, RetailTreasureDraw, RetailTreasureDrawn,
+    RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd,
+    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
+    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
+    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
+    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -7546,15 +7546,19 @@ where
         plan: MatchPlan,
         shuffle: bool,
         card_field: u8,
+        artifact_id: u32,
     ) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
         let config = self.config.retail_rewards?;
         let ordinal = u8::try_from(plan.course_id().get().saturating_sub(1)).unwrap_or(0);
+        // An experience artifact adds its points to the server rate, as SuperSS's
+        // `Game::initArtefact` does (`GAME/game.cpp:837-853`).
+        let rates = artifacts::with_experience_points(config.rates, artifact_id);
         Some((
             pangya_domain::RetailRewardContext {
                 mode,
                 course: self.catalog.course_reward(ordinal),
                 shuffle,
-                rates: config.rates,
+                rates,
                 card_field,
             },
             config,
@@ -7816,7 +7820,7 @@ where
     /// Whether `account_id` may put `artifact_id` on its room: an artifact whose effect this
     /// server applies, owned together with at least one unit of its mana.
     async fn retail_artifact_selectable(&self, account_id: AccountId, artifact_id: u32) -> bool {
-        if !artifacts::is_supported(artifact_id) {
+        if !artifacts::is_supported(artifact_id, self.config.retail_rewards.is_some()) {
             return false;
         }
         let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
@@ -7846,7 +7850,9 @@ where
             return None;
         };
         let profile = snapshot.summary().profile();
-        if profile.grand_prix.is_some() || !artifacts::is_supported(profile.artifact_id) {
+        if profile.grand_prix.is_some()
+            || !artifacts::is_supported(profile.artifact_id, self.config.retail_rewards.is_some())
+        {
             return None;
         }
         let master = snapshot
@@ -8097,7 +8103,24 @@ where
         };
         // The match's persisted weather stays its own record; the client is told each hole's
         // own sky, drawn from the room's rain rate and every player's rain cards.
-        let mut rain = match_state::RainTerms::default();
+        let mut rain = match_state::RainTerms {
+            rate: self
+                .config
+                .retail_rewards
+                .map_or(match_state::SERVER_RAIN_RATE, |config| config.rain_rate),
+            persist: false,
+        };
+        // A rain artifact adds its points to the room's rate (`GAME/game.cpp:855-866`). A Grand
+        // Prix room's "artifact" is its rule, which carries no rain points.
+        if let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            rain.rate = rain.rate.saturating_add(artifacts::rain_points(
+                snapshot.summary().profile().artifact_id,
+            ));
+        }
         for member in roster {
             if let Ok(running) = self
                 .repository
@@ -8242,6 +8265,38 @@ where
             Some(live.course),
         );
         Some(live)
+    }
+
+    /// Starts the live board's last shot from a committed shot (`0x0012`). Read-only: a body
+    /// this server cannot read is simply not recorded, and the frame is handled as before.
+    fn live_shot_committed(&self, account_id: AccountId, payload: &[u8]) {
+        if let Ok(commit) = decode_packet_payload::<RetailShotCommit>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) {
+            self.live_board.shot_committed(
+                account_id,
+                self.clock.now(),
+                pangya_domain::LiveShot {
+                    club_index: Some(commit.club),
+                    gauge_fraction: Some(commit.gauge_fraction()),
+                    spin: Some(commit.ball_effect[1]),
+                    curve: Some(commit.ball_effect[0]),
+                    aim: Some(commit.aim),
+                    special_shot: Some(commit.special_shot),
+                    ..pangya_domain::LiveShot::default()
+                },
+            );
+        }
+    }
+
+    /// Adds the power shots a player's own shot sync (`0x001B`) reports to its last shot.
+    fn live_shot_synced(&self, account_id: AccountId, report: &RetailShotSyncReport) {
+        if let Some(flags) = report.shot_flags {
+            self.live_board
+                .shot_synced(account_id, self.clock.now(), flags.power_shots());
+        }
     }
 
     /// Ends this connection's live-board entry: its match is over or it left.
@@ -9182,7 +9237,7 @@ where
                 .await;
         }
         if opcode == RetailShotEndLocation::OPCODE {
-            self.handle_retail_shot_end_location(identity.connection_id, match_context, payload)
+            self.handle_retail_shot_end_location(identity, match_context, payload)
                 .await?;
             return Ok(state);
         }
@@ -9304,6 +9359,7 @@ where
                     course,
                     profile.hole_progression == 3,
                     1,
+                    profile.artifact_id,
                 ) {
                     Some((context, config)) => plan.with_retail(context, config),
                     None => plan,
@@ -9395,6 +9451,7 @@ where
                     },
                 )
                 .await?;
+                self.live_shot_committed(identity.account_id, payload);
                 Ok(state)
             }
             // Practice answers sync immediately with its reduced `0x006e` body. It is also the
@@ -9420,6 +9477,13 @@ where
                 self.record_retail_stroke(identity.connection_id, strokes, false)
                     .await?;
                 self.report_retail_solo_pang(identity, &sync).await;
+                if let Ok(report) = decode_packet_payload::<RetailShotSyncReport>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                ) {
+                    self.live_shot_synced(identity.account_id, &report);
+                }
                 let announce = RetailPracticeShotSync {
                     connection_id: sync.connection_id,
                     hole: match_context.solo_hole,
@@ -9812,6 +9876,7 @@ where
                     .await;
                 if retail_action_is_accepted(&routed) {
                     retail_sequence.accepted_action();
+                    self.live_shot_committed(identity.account_id, payload);
                     self.relay_retail_match_frame(
                         identity.connection_id,
                         RetailMatchRelay::Shot(retail_shot_announce_payload(payload)?),
@@ -9839,6 +9904,7 @@ where
                         pangya_domain::LivePoint { x, y: Some(y), z },
                         Some(report.state),
                     );
+                    self.live_shot_synced(identity.account_id, &report);
                     let _tracked = self
                         .lobby
                         .route_stroke(
@@ -10791,6 +10857,7 @@ where
             course,
             profile.hole_progression == 3,
             1,
+            profile.artifact_id,
         ) {
             Some((context, config)) => plan.with_retail(context, config),
             None => plan,

@@ -74,6 +74,9 @@ but bounds them in three ways:
 - A card reports at most `max_pang_per_hole` (1500) × holes of Pang plus bonus.
 Anything the bounds remove is logged and recorded in `match_player_rewards.pang_clamped`.
 `experience_rate` and `pang_rate` are the server rates in percent; 100 is neutral.
+`rain_rate` is the rain weight in each hole's weather lottery, against four clear weights of
+`1000 - rain_rate` (SuperSS `ChuvaRate`). The default of 100 rains on about 2.7% of holes;
+rain artifacts and rain cards add to it. With rewards disabled the default rate applies.
 Set `enabled = false` to keep the synthetic `solo-v1`/`stroke-two-v1` contracts.
 
 `[game.economy]` is the independent disabled-by-default synthetic M7 inventory/shop

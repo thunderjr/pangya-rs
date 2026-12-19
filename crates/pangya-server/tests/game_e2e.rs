@@ -9932,9 +9932,25 @@ async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
         }
         body.extend_from_slice(&[2, 0, 0]);
         body.extend_from_slice(&[0; 12]);
+        // Shot flags: one power shot (SuperSS `ShotSyncData::state_shot.shot`).
+        body.extend_from_slice(&(1_u32 << 12).to_le_bytes());
+        body.extend_from_slice(&[0; 3]);
         body
     };
-    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &[0; 8]).await;
+    // The committed shot: subtype 0, then SuperSS `ShotData` for a 1W Tomahawk with the power
+    // bar at 490 (a 13/14 gauge), spin click 0.3 and curve click -0.1.
+    let mut commit = 0_u16.to_le_bytes().to_vec();
+    for value in [490.0_f32, 140.0, -0.1, 0.3] {
+        commit.extend_from_slice(&value.to_le_bytes());
+    }
+    commit.push(1);
+    commit.extend_from_slice(&(1_u32 << 4).to_le_bytes());
+    commit.extend_from_slice(&[0; 4]);
+    commit.extend_from_slice(&0.05_f32.to_le_bytes());
+    commit.extend_from_slice(&[0; 8]);
+    commit.push(0);
+    commit.extend_from_slice(&[0; 24]);
+    send_packet(&mut pair.host, pair.host_key, 7, 0x0012, &commit).await;
     send_packet(
         &mut pair.host,
         pair.host_key,
@@ -9958,6 +9974,37 @@ async fn game_retail_live_board_follows_the_current_hole(pool: PgPool) {
         Some((30.0, Some(2.5), 50.0))
     );
     assert_eq!((hole.lie, hole.stroke), (Some(2), 1));
+    // The last shot as the client reported it: club, gauge, click, special shot and the power
+    // shot from the sync.
+    let shot = hole.last_shot.expect("last shot");
+    assert_eq!(
+        (shot.club_index, shot.special_shot, shot.power_shots),
+        (Some(0), Some(1 << 4), Some(1))
+    );
+    assert!((shot.gauge_fraction.expect("gauge") - 130.0 / 140.0).abs() < 1e-6);
+    assert_eq!(
+        (shot.spin, shot.curve, shot.aim),
+        (Some(0.3), Some(-0.1), Some(0.05))
+    );
+    // The client's end data, where it sends it, adds its own range and launch power.
+    let mut end = vec![0_u8; 87];
+    end[0..4].copy_from_slice(&0.94_f32.to_le_bytes());
+    end[63..67].copy_from_slice(&325.27_f32.to_le_bytes());
+    end[67..71].copy_from_slice(&288.0_f32.to_le_bytes());
+    send_packet(&mut pair.host, pair.host_key, 9, 0x012f, &end).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        let ended = pair
+            .live
+            .get(pair.host_account)
+            .and_then(|hole| hole.last_shot)
+            .and_then(|shot| shot.end);
+        if ended.is_some() || tokio::time::Instant::now() >= deadline {
+            break ended.expect("end data on the board");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!((ended.power_club, ended.power_factor), (288.0, 325.27));
     // Leaving the room ends the host's entry.
     drop(pair.host);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -13380,17 +13427,55 @@ const CARD_GOLD_TICKET: u32 = 0x7cc0_0001;
 const CARDS_BOOK_ONE: [u32; 4] = [0x7c00_0000, 0x7c00_0001, 0x7c00_0002, 0x7c00_0003];
 const CARD_BOOK_TWO: u32 = 0x7c40_0000;
 
-/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
-/// (one of each rarity) and one book-two caddie card, laid out as the U.S. `Card.iff` is: 336-byte
-/// records, rarity at 0x98, volume at 330.
-fn card_catalog(tag: &str) -> Catalog {
-    card_catalog_with(tag, &[])
+/// Which `Card.iff` generation a card catalog is laid out as (issue #162).
+#[derive(Clone, Copy, Debug)]
+enum CardTable {
+    /// The U.S. base table: 336-byte records, rarity at 0x98, volume at 330.
+    Us,
+    /// The PAK table the server deploys: 360-byte records, every field 16 bytes later.
+    Pak,
 }
 
-/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`, written
-/// where the U.S. `Card.iff` keeps them.
-fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
-    let base = std::env::temp_dir().join(format!("pangya-e2e-cards-{tag}-{}", std::process::id()));
+impl CardTable {
+    const fn width(self) -> usize {
+        match self {
+            Self::Us => pangya_data::CLIENT_CARD_RECORD_BYTES,
+            Self::Pak => pangya_data::CLIENT_PAK_CARD_RECORD_BYTES,
+        }
+    }
+
+    /// `(rarity, volume, effect, minutes)` offsets.
+    const fn offsets(self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::Us => (
+                pangya_data::CLIENT_CARD_RARITY_OFFSET,
+                pangya_data::CLIENT_CARD_VOLUME_OFFSET,
+                pangya_data::CLIENT_CARD_EFFECT_OFFSET,
+                pangya_data::CLIENT_CARD_MINUTES_OFFSET,
+            ),
+            Self::Pak => (
+                pangya_data::CLIENT_PAK_CARD_RARITY_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_VOLUME_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_EFFECT_OFFSET,
+                pangya_data::CLIENT_PAK_CARD_MINUTES_OFFSET,
+            ),
+        }
+    }
+}
+
+/// A client-schema catalog with Pangya Card Pack #1, the Gold Card Ticket, four book-one cards
+/// (one of each rarity) and one book-two caddie card, laid out as `table`.
+fn card_catalog(tag: &str, table: CardTable) -> Catalog {
+    card_catalog_with(tag, table, &[])
+}
+
+/// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`.
+fn card_catalog_with(tag: &str, table: CardTable, specials: &[(u32, u16, u16, u16)]) -> Catalog {
+    let (rarity_at, volume_at, effect_at, minutes_at) = table.offsets();
+    let base = std::env::temp_dir().join(format!(
+        "pangya-e2e-cards-{tag}-{table:?}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("temp");
     let record = |type_id: u32, size: usize| {
@@ -13400,10 +13485,9 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
         record
     };
     let card = |type_id: u32, rarity: u8, volume: u16| {
-        let mut row = record(type_id, pangya_data::CLIENT_CARD_RECORD_BYTES);
-        row[pangya_data::CLIENT_CARD_RARITY_OFFSET] = rarity;
-        row[pangya_data::CLIENT_CARD_VOLUME_OFFSET..pangya_data::CLIENT_CARD_VOLUME_OFFSET + 2]
-            .copy_from_slice(&volume.to_le_bytes());
+        let mut row = record(type_id, table.width());
+        row[rarity_at] = rarity;
+        row[volume_at..volume_at + 2].copy_from_slice(&volume.to_le_bytes());
         row
     };
     let mut manifest = String::from("manifest_version = 3\n\n");
@@ -13445,20 +13529,12 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
     }
     for &(type_id, effect, amount, minutes) in specials {
         let mut row = card(type_id, 0, 0);
-        let at = pangya_data::CLIENT_CARD_EFFECT_OFFSET;
-        row[at..at + 2].copy_from_slice(&effect.to_le_bytes());
-        row[at + 2..at + 4].copy_from_slice(&amount.to_le_bytes());
-        let at = pangya_data::CLIENT_CARD_MINUTES_OFFSET;
-        row[at..at + 2].copy_from_slice(&minutes.to_le_bytes());
+        row[effect_at..effect_at + 2].copy_from_slice(&effect.to_le_bytes());
+        row[effect_at + 2..effect_at + 4].copy_from_slice(&amount.to_le_bytes());
+        row[minutes_at..minutes_at + 2].copy_from_slice(&minutes.to_le_bytes());
         cards.push(row);
     }
-    manifest += &stat_client_table(
-        &base,
-        "card.bin",
-        "card",
-        pangya_data::CLIENT_CARD_RECORD_BYTES,
-        &cards,
-    );
+    manifest += &stat_client_table(&base, "card.bin", "card", table.width(), &cards);
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("card catalog");
@@ -13472,6 +13548,19 @@ fn card_catalog_with(tag: &str, specials: &[(u32, u16, u16, u16)]) -> Catalog {
 /// with SuperSS's single code.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
+    game_retail_card_packs_open_once_and_list_in_card_holic_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_packs_open_once_and_list_in_card_holic_pak(pool: PgPool) {
+    game_retail_card_packs_open_once_and_list_in_card_holic_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_packs_open_once_and_list_in_card_holic_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardOwner", 0, 0x1000_0000).await;
     let mut pack_ids = Vec::new();
     for (key, type_id) in [
@@ -13493,7 +13582,7 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("packs"),
+            card_catalog("packs", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13721,6 +13810,16 @@ async fn connect_retail_cards(
 /// character block.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
+    game_retail_card_slots_equip_patch_remove_and_persist_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slots_equip_patch_remove_and_persist_pak(pool: PgPool) {
+    game_retail_card_slots_equip_patch_remove_and_persist_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_slots_equip_patch_remove_and_persist_on(pool: PgPool, table: CardTable) {
     let owner = create_account(&pool, "CardSlots", 0, 0x1000_0000).await;
     let account = owner.account.id;
     let (character_id, character_type): (i64, i64) = sqlx::query_as(
@@ -13755,7 +13854,7 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("slots"),
+            card_catalog("slots", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -13931,6 +14030,19 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist(pool: PgPool) {
 /// SuperSS sends for an in-room character change (`GAME/channel.cpp:5052-5061`).
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
+    game_retail_card_slot_in_a_room_is_announced_to_members_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_slot_in_a_room_is_announced_to_members_pak(pool: PgPool) {
+    game_retail_card_slot_in_a_room_is_announced_to_members_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_slot_in_a_room_is_announced_to_members_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardRoomHost", 0, 0x1000_0000).await;
     let guest = create_account(&pool, "CardRoomGuest", 0, 0x1000_0000).await;
     let account = owner.account.id;
@@ -13953,7 +14065,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("room"),
+            card_catalog("room", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],
@@ -14048,6 +14160,19 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members(pool: PgPool) {
 /// is listed in the next login's `0x0137`.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool) {
+    game_retail_special_cards_pay_out_or_run_for_their_minutes_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_pak(pool: PgPool) {
+    game_retail_special_cards_pay_out_or_run_for_their_minutes_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     const EXPERIENCE_CARD: u32 = 0x7c80_0000;
     const PANG_CARD: u32 = 0x7c80_0009;
     const PANG_RATE_CARD: u32 = 0x7c80_0003;
@@ -14080,6 +14205,7 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
             Arc::new(PgRepository::new(pool.clone())),
             card_catalog_with(
                 "special",
+                table,
                 &[
                     (EXPERIENCE_CARD, 1, 25, 0),
                     (PANG_CARD, 4, 2000, 0),
@@ -14217,6 +14343,19 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes(pool: PgPool
 /// wrong fee, a Secret card or a card not owned is refused with `0x022A` and changes nothing.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool) {
+    game_retail_card_exchange_charges_once_and_grants_one_card_on(pool, CardTable::Us).await;
+}
+
+/// The same against the PAK `Card.iff` the server deploys (issue #162).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_card_exchange_charges_once_and_grants_one_card_pak(pool: PgPool) {
+    game_retail_card_exchange_charges_once_and_grants_one_card_on(pool, CardTable::Pak).await;
+}
+
+async fn game_retail_card_exchange_charges_once_and_grants_one_card_on(
+    pool: PgPool,
+    table: CardTable,
+) {
     let owner = create_account(&pool, "CardSwap", 0, 0x1000_0000).await;
     let account = owner.account.id;
     for (index, type_id) in [
@@ -14247,7 +14386,7 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card(pool: PgPool
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
-            card_catalog("swap"),
+            card_catalog("swap", table),
             GameRuntimeConfig {
                 channel_id: 1,
                 advertised_channel_ids: vec![1],

@@ -9,7 +9,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use pangya_domain::{AccountId, LiveHole, LivePoint, LiveWeather};
+use pangya_domain::{AccountId, LiveHole, LivePoint, LiveShot, LiveWeather};
 use serde::Serialize;
 
 use crate::{AdminError, AdminState, Reader};
@@ -47,6 +47,37 @@ pub(crate) struct LiveHoleBody {
     ball: Option<BallBody>,
     stroke: u16,
     derived: DerivedBody,
+    /// Absent until the player's first shot of the match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_shot: Option<LastShotBody>,
+}
+
+/// The player's last shot as its client reported it.
+#[derive(Debug, PartialEq, Serialize)]
+struct LastShotBody {
+    /// `1W` … `SW`, `PT`; `null` for an index outside the club table.
+    club: Option<&'static str>,
+    /// The club index the client sent (SuperSS club table order).
+    club_index: Option<u8>,
+    /// Gauge fraction, 1.0 at full power: the end data's when present, else the committed
+    /// shot's `(bar - 360) / 140`.
+    pct: Option<f64>,
+    /// Spin and curve as the calculator enters them: the ball click times 30.
+    spin: Option<f64>,
+    curve: Option<f64>,
+    /// `dunk`, `tomahawk`, `spike` or `cobra`.
+    special: Option<&'static str>,
+    /// Power shots spent: 0, 1 or 2.
+    power_shot: Option<u8>,
+    /// Aim, radians.
+    aim_rad: Option<f64>,
+    /// The client's own gauge range for this club and power shot, yards. Only where the client
+    /// sends its end data (tournament-style games and Practice).
+    range_y: Option<f64>,
+    /// The client's own launch power at full gauge, world units per second. Same condition.
+    power_factor: Option<f64>,
+    /// Launch power after gauge, special shot and terrain. Same condition.
+    power_factor_shot: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -127,6 +158,52 @@ fn derived(hole: &LiveHole) -> DerivedBody {
     }
 }
 
+/// SuperSS's club table order (`Game Server/UTIL/club_info3d.cpp:23-43`): the index the
+/// committed shot carries (`GAME/coin_cube_location_update_system.cpp:370`).
+const CLUB_LABELS: [&str; 15] = [
+    "1W", "2W", "3W", "2I", "3I", "4I", "5I", "6I", "7I", "8I", "9I", "PW", "SW", "PT", "PT",
+];
+
+/// `uSpecialShot` (`Game Server/TYPE/game_type.hpp:121-132`): tomahawk, cobra and spike are the
+/// fifth to seventh bits.
+const fn special_text(bits: u32) -> &'static str {
+    if bits & (1 << 4) != 0 {
+        "tomahawk"
+    } else if bits & (1 << 5) != 0 {
+        "cobra"
+    } else if bits & (1 << 6) != 0 {
+        "spike"
+    } else {
+        "dunk"
+    }
+}
+
+fn last_shot(shot: LiveShot) -> LastShotBody {
+    let end = shot.end;
+    let ui = |click: f32| round(f64::from(click) * 30.0, 2);
+    LastShotBody {
+        club: shot
+            .club_index
+            .and_then(|index| CLUB_LABELS.get(usize::from(index)).copied()),
+        club_index: shot.club_index,
+        pct: end
+            .map(|end| end.gauge_fraction)
+            .or(shot.gauge_fraction)
+            .map(|pct| round(f64::from(pct), 4)),
+        spin: end.map(|end| end.spin).or(shot.spin).map(ui),
+        curve: end.map(|end| end.curve).or(shot.curve).map(ui),
+        special: shot
+            .special_shot
+            .or(end.map(|end| end.special_shot))
+            .map(special_text),
+        power_shot: shot.power_shots,
+        aim_rad: shot.aim.map(|aim| round(f64::from(aim), 5)),
+        range_y: end.map(|end| round(f64::from(end.power_club), 2)),
+        power_factor: end.map(|end| round(f64::from(end.power_factor), 3)),
+        power_factor_shot: end.map(|end| round(f64::from(end.power_factor_shot), 3)),
+    }
+}
+
 const fn ground(point: LivePoint) -> GroundBody {
     GroundBody {
         x: point.x,
@@ -164,6 +241,7 @@ pub(crate) fn body(hole: Option<LiveHole>) -> LiveBody {
         }),
         stroke: hole.stroke,
         derived: derived(&hole),
+        last_shot: hole.last_shot.map(last_shot),
     }))
 }
 
@@ -258,5 +336,54 @@ mod tests {
         );
         assert_eq!(json["match_id"], serde_json::Value::Null);
         assert!(json.get("last_shot").is_none());
+    }
+
+    #[test]
+    fn the_last_shot_merges_the_commit_the_sync_and_the_end_data() {
+        let board = LiveBoard::default();
+        let account = AccountId::new(9).expect("account");
+        let now = SystemTime::UNIX_EPOCH;
+        board.begin_match(account, now, None, None, Some(0));
+        board.shot_committed(
+            account,
+            now,
+            LiveShot {
+                club_index: Some(0),
+                gauge_fraction: Some(0.93),
+                spin: Some(0.3),
+                curve: Some(-0.1),
+                aim: Some(0.0123),
+                special_shot: Some(1 << 4),
+                ..LiveShot::default()
+            },
+        );
+        board.shot_synced(account, now, 1);
+        let json = serde_json::to_value(body(board.get(account))).expect("json");
+        assert_eq!(
+            json["last_shot"],
+            serde_json::json!({
+                "club": "1W", "club_index": 0, "pct": 0.93, "spin": 9.0, "curve": -3.0,
+                "special": "tomahawk", "power_shot": 1, "aim_rad": 0.0123,
+                "range_y": null, "power_factor": null, "power_factor_shot": null
+            })
+        );
+        board.shot_ended(
+            account,
+            now,
+            pangya_domain::LiveShotEnd {
+                gauge_fraction: 0.94,
+                club: 0,
+                power_factor: 325.27,
+                power_club: 288.0,
+                power_factor_shot: 410.5,
+                special_shot: 1 << 4,
+                spin: 0.3,
+                curve: -0.1,
+            },
+        );
+        let json = serde_json::to_value(body(board.get(account))).expect("json");
+        assert_eq!(json["last_shot"]["pct"], 0.94);
+        assert_eq!(json["last_shot"]["range_y"], 288.0);
+        assert_eq!(json["last_shot"]["power_factor"], 325.27);
     }
 }
