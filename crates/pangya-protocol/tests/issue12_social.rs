@@ -230,13 +230,38 @@ fn all_user_info_fanout_packets_have_reference_bodies() {
         encode_packet_payload(
             &UserGrandPrixTrophiesInfoResponse {
                 request_type: 5,
-                user_id: 7
+                user_id: 7,
+                trophies: Vec::new(),
             },
             &PROFILE
         )
         .expect("gp trophies")
         .len(),
         7
+    );
+    // PacketDoc `server/0257.ksy`: each trophy is slot, item id and count.
+    assert_eq!(
+        encode_packet_payload(
+            &UserGrandPrixTrophiesInfoResponse {
+                request_type: 5,
+                user_id: 7,
+                trophies: vec![pangya_protocol::RetailGrandPrixTrophy {
+                    id: 3,
+                    type_id: 0x7880_0001,
+                    quantity: 2,
+                }],
+            },
+            &PROFILE
+        )
+        .expect("gp trophies")
+        .as_slice(),
+        [
+            &[5, 7, 0, 0, 0, 1, 0][..],
+            &3_u32.to_le_bytes(),
+            &0x7880_0001_u32.to_le_bytes(),
+            &2_u32.to_le_bytes(),
+        ]
+        .concat()
     );
 }
 

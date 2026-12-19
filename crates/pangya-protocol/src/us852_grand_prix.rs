@@ -263,6 +263,98 @@ impl EncodePacket for RetailGrandPrixClearUpdated {
     }
 }
 
+/// Server `0x025C`: the player won a Grand Prix trophy (`grand_prix.cpp:1674-1681`):
+/// `0:u32, trophy:u32`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixTrophyWon {
+    /// Trophy catalog id.
+    pub trophy_type_id: u32,
+}
+
+impl EncodePacket for RetailGrandPrixTrophyWon {
+    const OPCODE: u16 = 0x025C;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        writer.u32_le(0);
+        writer.u32_le(self.trophy_type_id);
+        Ok(())
+    }
+}
+
+/// One Grand Prix trophy kind as the client lists it (SuperSS `TrofelEspecialInfo`, `TYPE/
+/// pangya_game_st.h:993-1000`; PacketDoc `server/0257.ksy`): row, catalog id, count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixTrophy {
+    /// The stored row, shown as the trophy's slot.
+    pub id: u32,
+    /// Trophy catalog id.
+    pub type_id: u32,
+    /// How many.
+    pub quantity: u32,
+}
+
+/// Most trophy kinds one list carries; far more than the client's trophy table holds.
+pub const MAX_GRAND_PRIX_TROPHIES: usize = 512;
+
+pub(crate) fn grand_prix_trophy_count(
+    trophies: &[RetailGrandPrixTrophy],
+) -> Result<u32, PacketEncodeError> {
+    if trophies.len() > MAX_GRAND_PRIX_TROPHIES {
+        return Err(PacketEncodeError::Limit {
+            field: "Grand Prix trophies",
+            actual: trophies.len(),
+            maximum: MAX_GRAND_PRIX_TROPHIES,
+        });
+    }
+    u32::try_from(trophies.len()).map_err(|_| PacketEncodeError::Invalid {
+        field: "Grand Prix trophies",
+    })
+}
+
+impl RetailGrandPrixTrophy {
+    pub(crate) fn encode(self, writer: &mut PacketWriter) {
+        writer.u32_le(self.id);
+        writer.u32_le(self.type_id);
+        writer.u32_le(self.quantity);
+    }
+}
+
+/// Server `0x025D`: the player's own Grand Prix trophies, sent at login once for the current
+/// season (`5`) and once for the earlier ones (`0`) (`login_task.cpp:195-198`,
+/// `packet_func_sv.cpp` `pacote25D`): `season:u8, count:u32, count:u32`, then the trophies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailGrandPrixTrophyList {
+    /// `5` for the current season, `0` for the earlier ones.
+    pub season: u8,
+    /// The trophies.
+    pub trophies: Vec<RetailGrandPrixTrophy>,
+}
+
+impl EncodePacket for RetailGrandPrixTrophyList {
+    const OPCODE: u16 = 0x025D;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        profile.require_us852()?;
+        let count = grand_prix_trophy_count(&self.trophies)?;
+        writer.u8(self.season);
+        writer.u32_le(count);
+        writer.u32_le(count);
+        for trophy in &self.trophies {
+            trophy.encode(writer);
+        }
+        Ok(())
+    }
+}
+
 /// Server `0x0254`: the player left a Grand Prix room (`channel.cpp:887-891`): `0:u32, -1:i16`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RetailGrandPrixRoomLeft;
@@ -301,6 +393,47 @@ pub fn grand_prix_average_score(score: i64, holes: u64, unfinished: u64) -> f32 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn trophy_won_and_trophy_list_match_superss() {
+        let profile = CompatibilityProfile::US_852;
+        let won = crate::encode_packet_payload(
+            &RetailGrandPrixTrophyWon {
+                trophy_type_id: 0x7880_0001,
+            },
+            &profile,
+        )
+        .expect("0x025c");
+        assert_eq!(
+            won.as_slice(),
+            [&0_u32.to_le_bytes()[..], &0x7880_0001_u32.to_le_bytes()].concat()
+        );
+        let list = crate::encode_packet_payload(
+            &RetailGrandPrixTrophyList {
+                season: 5,
+                trophies: vec![RetailGrandPrixTrophy {
+                    id: 9,
+                    type_id: 0x7880_0002,
+                    quantity: 3,
+                }],
+            },
+            &profile,
+        )
+        .expect("0x025d");
+        assert_eq!(
+            list.as_slice(),
+            [
+                &[5][..],
+                &1_u32.to_le_bytes(),
+                &1_u32.to_le_bytes(),
+                &9_u32.to_le_bytes(),
+                &0x7880_0002_u32.to_le_bytes(),
+                &3_u32.to_le_bytes(),
+            ]
+            .concat()
+        );
+    }
+
     use super::*;
     use crate::encode_packet_payload;
 
