@@ -231,6 +231,96 @@ pub fn retail_hole_wind(seed: MatchSeed, hole: u8, range: WindRange) -> HoleWind
     HoleWindDraw { strength, heading }
 }
 
+/// SuperSS-Dev's default server rain rate (`pangya_config.ChuvaRate DEFAULT 100`,
+/// `bk-squema-postgres.sql`).
+pub const SERVER_RAIN_RATE: u32 = 100;
+
+/// What decides a card's rain: the room's rain rate and whether rain carries to the next hole.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RainTerms {
+    /// Rain weight against four clear weights of `1000 − rate` (`GAME/course.cpp:432-439`):
+    /// the server rate plus every player's rain-rate effects (`GAME/game.cpp:650-745`).
+    pub rate: u32,
+    /// A rainy hole is followed by another rainy hole (`GAME/game.cpp:760-830`).
+    pub persist: bool,
+}
+
+impl Default for RainTerms {
+    fn default() -> Self {
+        Self {
+            rate: SERVER_RAIN_RATE,
+            persist: false,
+        }
+    }
+}
+
+/// Special card effect that adds its amount to the room's rain rate (`GAME/game.cpp:709-722`).
+pub const CARD_EFFECT_RAIN_RATE: u16 = 19;
+/// Special card effect that carries a hole's rain to the next (`GAME/game.cpp:817-830`).
+pub const CARD_EFFECT_RAIN_PERSISTS: u16 = 31;
+
+impl RainTerms {
+    /// Adds one player's running special cards: each rain-rate card adds its amount, and any
+    /// persisting card makes rain persist for the whole card.
+    pub fn add_cards(&mut self, cards: impl IntoIterator<Item = (u16, u16)>) {
+        for (effect, amount) in cards {
+            match effect {
+                CARD_EFFECT_RAIN_RATE => self.rate = self.rate.saturating_add(u32::from(amount)),
+                CARD_EFFECT_RAIN_PERSISTS => self.persist = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `ChaCha` stream used for a card's weather; distinct from stream zero and the wind streams.
+const RETAIL_WEATHER_STREAM: u64 = 0x5745_4154_4845_5200;
+
+/// Draws a whole card's weather, one entry per hole; holes past the card are clear.
+///
+/// A port of SuperSS-Dev `Course::init_hole` (`GAME/course.cpp:428-490`). Each hole spins a
+/// lottery of four clear entries weighted `1000 − rate` (one if the rate reaches 1000, all of
+/// it if the rate is zero) against one rain entry weighted `rate`. With rain persisting, a rainy
+/// hole makes the next one rainy too, after which the hole draws normally again. A clear hole
+/// right before a rainy one turns cloudy. Keyed by the match seed, so every player sees the
+/// same sky.
+#[must_use]
+pub fn retail_card_weather(seed: MatchSeed, hole_count: u8, rain: RainTerms) -> [Weather; 18] {
+    let mut rng = ChaCha12Rng::from_seed(*seed.as_bytes());
+    rng.set_stream(RETAIL_WEATHER_STREAM);
+    let clear = if rain.rate == 0 {
+        1000
+    } else if rain.rate < 1000 {
+        1000 - rain.rate
+    } else {
+        1
+    };
+    let total = u64::from(clear) * 4 + u64::from(rain.rate);
+    let mut card = [Weather::Clear; 18];
+    let mut persisting = false;
+    for hole in 0..usize::from(hole_count.min(18)) {
+        let spin = u64::from(rng.next_u32()) % total;
+        let mut weather = if spin < u64::from(clear) * 4 {
+            Weather::Clear
+        } else {
+            Weather::Rain
+        };
+        if persisting || weather == Weather::Rain {
+            if !persisting && weather == Weather::Rain && rain.persist {
+                persisting = true;
+            } else if persisting {
+                weather = Weather::Rain;
+                persisting = false;
+            }
+            if hole > 0 && card[hole - 1] == Weather::Clear {
+                card[hole - 1] = Weather::Cloudy;
+            }
+        }
+        card[hole] = weather;
+    }
+    card
+}
+
 /// Immutable, checked reservation used before calling `MatchRepository::begin_solo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SoloStartPlan {
@@ -967,6 +1057,110 @@ mod tests {
         assert_eq!(
             drawn_metres(WindRange::for_room(ARTIFACT_PENNE_ABACUS, false, true)),
             metres(&[1, 3, 5])
+        );
+    }
+
+    fn rainy_holes(card: &[Weather]) -> usize {
+        card.iter()
+            .filter(|weather| **weather == Weather::Rain)
+            .count()
+    }
+
+    #[test]
+    fn card_weather_is_stable_and_clear_past_the_card() {
+        let seed = MatchSeed::new([9; 32]);
+        let card = retail_card_weather(seed, 9, RainTerms::default());
+        assert_eq!(card, retail_card_weather(seed, 9, RainTerms::default()));
+        assert!(card[9..].iter().all(|weather| *weather == Weather::Clear));
+    }
+
+    /// At the default rate a hole rains `100 / (4 × 900 + 100)` ≈ 2.7% of the time.
+    #[test]
+    fn default_rain_rate_matches_the_reference_lottery() {
+        let holes: usize = (0..=u8::MAX)
+            .map(|byte| {
+                rainy_holes(&retail_card_weather(
+                    MatchSeed::new([byte; 32]),
+                    18,
+                    RainTerms::default(),
+                ))
+            })
+            .sum();
+        let share = holes as f64 / (256.0 * 18.0);
+        assert!((0.015..0.045).contains(&share), "rain share {share}");
+    }
+
+    #[test]
+    fn zero_rate_never_rains_and_a_full_rate_rains_far_more() {
+        let none = RainTerms {
+            rate: 0,
+            persist: false,
+        };
+        let heavy = RainTerms {
+            rate: 1000,
+            persist: false,
+        };
+        let mut heavy_holes = 0;
+        for byte in 0..64_u8 {
+            let seed = MatchSeed::new([byte; 32]);
+            assert_eq!(rainy_holes(&retail_card_weather(seed, 18, none)), 0);
+            heavy_holes += rainy_holes(&retail_card_weather(seed, 18, heavy));
+        }
+        // One rain weight of 1000 against four of 1: nearly every hole.
+        assert!(heavy_holes > 64 * 18 * 9 / 10, "{heavy_holes}");
+    }
+
+    #[test]
+    fn the_hole_before_rain_turns_cloudy() {
+        for byte in 0..=u8::MAX {
+            let card = retail_card_weather(MatchSeed::new([byte; 32]), 18, RainTerms::default());
+            for hole in 1..18 {
+                if card[hole] == Weather::Rain {
+                    assert_ne!(card[hole - 1], Weather::Clear, "{card:?}");
+                }
+            }
+            for hole in 0..17 {
+                if card[hole] == Weather::Cloudy {
+                    assert_eq!(card[hole + 1], Weather::Rain, "{card:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persisting_rain_carries_to_the_next_hole() {
+        let persist = RainTerms {
+            rate: 300,
+            persist: true,
+        };
+        let mut carried = 0;
+        for byte in 0..=u8::MAX {
+            let card = retail_card_weather(MatchSeed::new([byte; 32]), 18, persist);
+            let plain = retail_card_weather(
+                MatchSeed::new([byte; 32]),
+                18,
+                RainTerms {
+                    persist: false,
+                    ..persist
+                },
+            );
+            assert!(rainy_holes(&card) >= rainy_holes(&plain));
+            carried += rainy_holes(&card) - rainy_holes(&plain);
+        }
+        assert!(carried > 0);
+    }
+
+    #[test]
+    fn rain_cards_add_their_rate_and_one_persisting_card_is_enough() {
+        let mut rain = RainTerms::default();
+        rain.add_cards([(CARD_EFFECT_RAIN_RATE, 10), (2, 50)]);
+        rain.add_cards([(CARD_EFFECT_RAIN_RATE, 10), (CARD_EFFECT_RAIN_PERSISTS, 0)]);
+        assert_eq!(
+            rain,
+            RainTerms {
+                rate: 120,
+                persist: true
+            }
         );
     }
 
