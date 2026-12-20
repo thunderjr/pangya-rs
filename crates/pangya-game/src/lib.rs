@@ -47,8 +47,9 @@ pub use room::{
 };
 pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
-    BallPosition, MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome,
-    StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
+    BallPosition, HoleInfo, HoleSnapshot, MAX_STROKE_STROKES, PlayerBall,
+    STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError,
+    StrokeMatchPhase, StrokeStartPlan, TeamScore,
 };
 
 use std::{
@@ -173,7 +174,8 @@ use pangya_protocol::{
     RetailShotPowerAnnounce, RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport,
     RetailSlotAssignItem, RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding,
     RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
-    RetailTeamChat, RetailTeamChatMessage, RetailTreasureDraw, RetailTreasureDrawn,
+    RetailTeamChat, RetailTeamChatMessage, RetailTeamHoleFinish, RetailTeamMatchDecided,
+    RetailTeamMatchFinish, RetailTeamStanding, RetailTreasureDraw, RetailTreasureDrawn,
     RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd,
     RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
     RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
@@ -906,6 +908,9 @@ enum AbortResolution {
 #[derive(Clone, Debug, Default)]
 struct ConnectionMatchContext {
     stroke: Option<ConnectionStrokeContext>,
+    /// A team match's final score, told just before its settlement arrives; the results then
+    /// go out as `0x0091` rather than `0x0066`.
+    team_score: Option<TeamScore>,
     /// The match this connection is playing, for the live board.
     live: Option<LiveMatch>,
     /// One-based hole currently loading/playing in a retail card.
@@ -6493,6 +6498,11 @@ where
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::TeamMatchDecided(score) => {
+                    self.send(framed, &RetailTeamMatchDecided).await?;
+                    match_context.team_score = Some(*score);
+                    return Ok(RoomEventEffect::Remain);
+                }
                 // The versus room's shared Treasure Hunter meter after a finished hole.
                 RoomEvent::TreasurePoints(points) => {
                     match_context.versus_treasure = *points;
@@ -7091,11 +7101,18 @@ where
                             .position(|candidate| *candidate == connection_id)?;
                         result.players().get(index).copied()
                     });
+                    let team = match_context.team_score.take();
                     let draw = self
                         .settle_versus_treasure(connection_id, result, match_context)
                         .await;
-                    self.send_retail_stroke_committed(framed, *result, match_context.stroke, draw)
-                        .await?;
+                    self.send_retail_stroke_committed(
+                        framed,
+                        *result,
+                        match_context.stroke,
+                        draw,
+                        team,
+                    )
+                    .await?;
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
@@ -7181,6 +7198,7 @@ where
             | RoomEvent::TreasurePoints(_)
             | RoomEvent::StrokeInGameRequested(_)
             | RoomEvent::TeamChat { .. }
+            | RoomEvent::TeamMatchDecided(_)
             | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
@@ -8173,6 +8191,20 @@ where
             {
                 rain.add_cards(running.iter().map(|card| (card.effect, card.amount)));
             }
+            if let Ok(equipment) = self
+                .repository
+                .load_retail_equipment(member.account_id())
+                .await
+            {
+                let parts = equipment
+                    .character_parts
+                    .map_or([0; 24], |(_, parts, _)| parts);
+                rain.add_equipment(
+                    &parts,
+                    equipment.caddie.map(|(_, type_id)| type_id),
+                    equipment.mascot.map(|(_, type_id)| type_id),
+                );
+            }
         }
         let card_weather =
             match_state::retail_card_weather(seed, hole_count, rain).map(retail_weather);
@@ -8649,6 +8681,7 @@ where
         result: StrokeMatchResult,
         context: Option<ConnectionStrokeContext>,
         treasure: Option<RetailTreasureDraw>,
+        team: Option<TeamScore>,
     ) -> Result<(), GameRuntimeError> {
         let context = context.ok_or(GameRuntimeError::Protocol)?;
         if context.match_id != result.match_id() {
@@ -8681,6 +8714,44 @@ where
             })
             .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
+        if let Some(score) = team {
+            // A team match ends with SuperSS's `0x0091` (`Match::sendPlacar`,
+            // `Game Server/GAME/match.cpp:1294-1325`), its lines in roster order. `0x0199`
+            // already told the players it was decided.
+            let standings = result
+                .players()
+                .iter()
+                .zip(&context.roster)
+                .map(|(player, connection_id)| RetailTeamStanding {
+                    connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+                    place: player.place().get(),
+                    strokes: i8::try_from(player.strokes()).unwrap_or(i8::MAX),
+                    experience: u16::try_from(
+                        player
+                            .experience_reward()
+                            .saturating_add(player.card_experience_bonus()),
+                    )
+                    .unwrap_or(u16::MAX),
+                    pang: player.pang_reward(),
+                    bonus_pang: player.card_pang_bonus(),
+                })
+                .collect();
+            // The treasure draw goes out before the placar, as in `Match::requestFinishData`
+            // (`GAME/match.cpp:1283-1290`).
+            if let Some(treasure) = treasure {
+                self.send(framed, &treasure).await?;
+            }
+            return self
+                .send(
+                    framed,
+                    &RetailTeamMatchFinish {
+                        standings,
+                        points: score.points,
+                        winner: score.winner,
+                    },
+                )
+                .await;
+        }
         // A terminal room event is delivered once to each captured roster member, including the
         // last finisher's opponent. Emit the terminal hole marker here (rather than in the command
         // path) so every player gets exactly one `0x0065`, then one authoritative `0x0066`.
@@ -9858,12 +9929,28 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::HoleInfo {
+                            LobbyStrokeCommand::HoleInfo(HoleInfo {
+                                course_hole: info.hole,
+                                par: info.par,
                                 tee: point(info.tee),
                                 pin: point(info.pin),
-                            },
+                            }),
                         )
                         .await;
+                }
+                Ok(Some(state))
+            }
+            (GameState::InStrokeMatch, <RetailTeamHoleFinish as DecodePacket>::OPCODE) => {
+                // A team's hole finish (9 putt, 10 chip-in). SuperSS answers nothing
+                // (`match.cpp:483-503`); the hole-out already decided the hole here.
+                if decode_packet_payload::<RetailTeamHoleFinish>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                )
+                .is_err()
+                {
+                    tracing::debug!("malformed team hole finish dropped");
                 }
                 Ok(Some(state))
             }
@@ -9953,7 +10040,10 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                            LobbyStrokeCommand::BallMoved(
+                                BallPosition { x, y, z },
+                                Some(report.state),
+                            ),
                         )
                         .await;
                 }
@@ -10120,7 +10210,7 @@ where
                     .lobby
                     .route_stroke(
                         identity.connection_id,
-                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }, None),
                     )
                     .await;
                 RetailMatchRelay::CometRelief(request.position.map(f32::to_bits))
