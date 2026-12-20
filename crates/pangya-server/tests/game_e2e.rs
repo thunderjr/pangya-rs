@@ -6838,8 +6838,9 @@ async fn game_retail_bulk_equipment_is_acknowledged_owned_and_restart_safe(pool:
     assert_eq!(opcode, 0x006b);
     assert_eq!(body, [4, 5, valid[1], valid[2], valid[3], valid[4]]);
 
-    // An exact encrypted retry reuses the durable operation and does not bump the projection.
-    send_packet(&mut stream, key, 4, 0x0020, &valid).await;
+    // An exact encrypted retry (same salt, same body) reuses the durable operation and does not
+    // bump the projection.
+    send_packet(&mut stream, key, 3, 0x0020, &valid).await;
     assert_eq!(
         receive_packet(&mut stream, key).await,
         (0x006b, body.clone())
@@ -12977,8 +12978,43 @@ async fn game_retail_caddie_parts_and_holiday_equip(pool: PgPool) {
         .expect("pang");
     assert_eq!(pang, 3_500);
 
-    // On holiday it cannot be equipped: answered as a success with no caddie, and nothing is
-    // worn.
+    // Equip, unequip, equip again (#172): the same body sent again is a new change, so the
+    // caddie ends up worn, as the client is told.
+    let mut equip = vec![1];
+    equip.extend_from_slice(&wire_id.to_le_bytes());
+    let mut worn = vec![4, 1];
+    worn.extend_from_slice(&wire_id.to_le_bytes());
+    let caddie_slot = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM player_equipment_slots \
+             WHERE account_id = $1 AND slot_family = 'caddie'",
+        )
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("caddie slot")
+    };
+    send_packet(&mut stream, key, 7, 0x0020, &equip).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x006b, worn.clone())
+    );
+    send_packet(&mut stream, key, 8, 0x0020, &[1, 0, 0, 0, 0]).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x006b, vec![4, 1, 0, 0, 0, 0])
+    );
+    assert_eq!(caddie_slot(pool.clone()).await, 0);
+    send_packet(&mut stream, key, 9, 0x0020, &equip).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x006b, worn));
+    assert_eq!(
+        caddie_slot(pool.clone()).await,
+        1,
+        "the stored caddie matches the reply"
+    );
+
+    // On holiday the same request no longer equips it: answered as a success with no caddie,
+    // and nothing is worn.
     sqlx::query(
         "UPDATE caddie_employment SET employed_until = now() - interval '1 hour' \
          WHERE inventory_item_id = $1",
@@ -12987,21 +13023,12 @@ async fn game_retail_caddie_parts_and_holiday_equip(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("holiday");
-    let mut equip = vec![1];
-    equip.extend_from_slice(&wire_id.to_le_bytes());
-    send_packet(&mut stream, key, 7, 0x0020, &equip).await;
+    send_packet(&mut stream, key, 10, 0x0020, &equip).await;
     assert_eq!(
         receive_packet(&mut stream, key).await,
         (0x006b, vec![4, 1, 0, 0, 0, 0])
     );
-    let worn: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM player_equipment_slots WHERE account_id = $1 AND slot_family = 'caddie'",
-    )
-    .bind(account_id.get())
-    .fetch_one(&pool)
-    .await
-    .expect("caddie slot");
-    assert_eq!(worn, 0);
+    assert_eq!(caddie_slot(pool.clone()).await, 0);
     drop(stream);
 
     // The roster carries the part and its hours.
