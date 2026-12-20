@@ -12882,6 +12882,20 @@ where
                 if !fits || matches!(slot, 4 | 8) != patcher {
                     return Ok(refused);
                 }
+                // The third caddie slot opens only while a worn part's `Part.iff` caddie count
+                // is non-zero (SuperSS `isEquipedPartSlotThirdCaddieCardSlot`,
+                // `Projeto IOCP/TYPE/pangya_st.h:638-648`, checked at `GAME/channel.cpp:7783`).
+                if slot == THIRD_CADDIE_CARD_SLOT {
+                    let (part_iff_ids, part_uids) = self
+                        .repository
+                        .load_character_parts(account_id, character_id)
+                        .await
+                        .map_err(|_| GameRuntimeError::Snapshot)?;
+                    if worn_card_slots(&self.catalog, &part_iff_ids, &part_uids).caddie == 0 {
+                        tracing::debug!(slot, "card slot refused: no worn part opens it");
+                        return Ok(refused);
+                    }
+                }
                 CardSlotChangeKind::Equip {
                     card_inventory_id: item_id,
                     card_type_id: card_type,
@@ -17915,6 +17929,32 @@ fn character_stat_slots(
         .filter_map(|(type_id, _)| catalog.part_stat_slots(ItemTypeId::new(*type_id)))
         .map(|slots| u32::from(slots[stat.index()]))
         .sum()
+}
+
+/// The card slot only a worn part opens (SuperSS `GAME/channel.cpp:7783`).
+const THIRD_CADDIE_CARD_SLOT: u8 = 7;
+
+/// Card slots a character's worn parts open, summed per kind from `Part.iff`.
+///
+/// A part counts only when it is an owned row, as SuperSS's `parts_id[i] != 0` test requires
+/// (`Projeto IOCP/TYPE/pangya_st.h:642-645`).
+fn worn_card_slots(
+    catalog: &Catalog,
+    part_iff_ids: &[u32; CHARACTER_PARTS],
+    part_uids: &[u32; CHARACTER_PARTS],
+) -> pangya_data::PartCardSlots {
+    part_iff_ids
+        .iter()
+        .zip(part_uids)
+        .filter(|(type_id, uid)| **type_id != 0 && **uid != 0)
+        .filter_map(|(type_id, _)| catalog.part_card_slots(ItemTypeId::new(*type_id)))
+        .fold(pangya_data::PartCardSlots::default(), |sum, part| {
+            pangya_data::PartCardSlots {
+                character: sum.character.saturating_add(part.character),
+                caddie: sum.caddie.saturating_add(part.caddie),
+                npc: sum.npc.saturating_add(part.npc),
+            }
+        })
 }
 
 /// Derives a stable operation key for one retail character stat frame.

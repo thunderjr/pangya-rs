@@ -263,6 +263,19 @@ fn the_shipped_client_tables_load() {
         .map(|(_, record)| record.type_id)
         .collect();
     assert!(oversized.is_empty(), "packs above the stack: {oversized:?}");
+    // Part.iff card slots (`character_slot`, `flag_caddie_card_slot`, `npc_slot`).
+    let slots = |type_id| catalog.part_card_slots(id(type_id)).expect("part");
+    assert_eq!(
+        slots(0x0818_40e7),
+        pangya_data::PartCardSlots {
+            character: 2,
+            caddie: 1,
+            npc: 1
+        },
+        "Snow Black Hair Skirt (Arin)"
+    );
+    assert_eq!(slots(0x0802_2806).caddie, 1, "Blue Star Headset (N)");
+    assert_eq!(slots(0x0800_6007), pangya_data::PartCardSlots::default());
     // Issue #162: the shipped 360-byte Card.iff reads through `card()`. Lolo (SC) is a secret
     // caddie card in book 4; Cocoa's Sweetness runs 120 minutes; packs are never drawable.
     let lolo = catalog.card(id(0x7c40_0013)).expect("Lolo (SC)");

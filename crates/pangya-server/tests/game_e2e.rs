@@ -14117,6 +14117,17 @@ fn card_catalog(tag: &str, table: CardTable) -> Catalog {
 
 /// [`card_catalog`] plus special cards given as `(type id, effect, amount, minutes)`.
 fn card_catalog_with(tag: &str, table: CardTable, specials: &[(u32, u16, u16, u16)]) -> Catalog {
+    card_catalog_with_parts(tag, table, specials, &[])
+}
+
+/// [`card_catalog_with`] plus 544-byte PAK `Part.iff` rows given as `(type id, [character,
+/// caddie, npc] card slots)`.
+fn card_catalog_with_parts(
+    tag: &str,
+    table: CardTable,
+    specials: &[(u32, u16, u16, u16)],
+    parts: &[(u32, [u16; 3])],
+) -> Catalog {
     let (rarity_at, volume_at, effect_at, minutes_at) = table.offsets();
     let base = std::env::temp_dir().join(format!(
         "pangya-e2e-cards-{tag}-{table:?}-{}",
@@ -14181,6 +14192,22 @@ fn card_catalog_with(tag: &str, table: CardTable, specials: &[(u32, u16, u16, u1
         cards.push(row);
     }
     manifest += &stat_client_table(&base, "card.bin", "card", table.width(), &cards);
+    if !parts.is_empty() {
+        let width = pangya_data::CLIENT_PAK_PART_RECORD_BYTES;
+        let at = pangya_data::CLIENT_PAK_PART_STAT_SLOTS_OFFSET
+            + pangya_data::CLIENT_PART_CARD_SLOTS_AFTER_STAT_SLOTS;
+        let rows: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|&(type_id, slots)| {
+                let mut row = record(type_id, width);
+                for (index, count) in slots.into_iter().enumerate() {
+                    row[at + 2 * index..at + 2 * index + 2].copy_from_slice(&count.to_le_bytes());
+                }
+                row
+            })
+            .collect();
+        manifest += &stat_client_table(&base, "part.bin", "character_part", width, &rows);
+    }
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("card catalog");
@@ -14449,6 +14476,113 @@ async fn connect_retail_cards(
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
     (stream, key, roster, equipped)
+}
+
+/// The third caddie card slot (7) opens only while a worn part's `Part.iff` caddie count is
+/// non-zero (SuperSS `isEquipedPartSlotThirdCaddieCardSlot`); an authored count opens it too.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_third_caddie_card_slot_needs_a_worn_part_that_opens_it(pool: PgPool) {
+    const HEADSET: u32 = 0x0802_2806;
+    let owner = create_account(&pool, "CardSlotSeven", 0, 0x1000_0000).await;
+    let account = owner.account.id;
+    let character_id = owner.character.id.get();
+    let character_type = owner.character.item_type_id.get();
+    let insert = |type_id: u32, key: &'static str, class: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+                 VALUES ($1, $2, $3, 1, $4) RETURNING id",
+            )
+            .bind(account.get())
+            .bind(i64::from(type_id))
+            .bind(key)
+            .bind(class)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+            id
+        }
+    };
+    let card = insert(CARD_BOOK_TWO, "e2e.slot7.card", "card").await;
+    let headset = insert(HEADSET, "e2e.slot7.headset", "character_part").await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            card_catalog_with_parts("slot7", CardTable::Pak, &[], &[(HEADSET, [0, 1, 0])]),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: None,
+                allow_solo_tourney: false,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("card slot service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _, _) =
+        connect_retail_cards(&pool, address, account, "CardSlotSeven").await;
+    let equip: Vec<u8> = [
+        character_type,
+        u32::try_from(character_id).expect("character id"),
+        CARD_BOOK_TWO,
+        u32::try_from(card).expect("card id"),
+        7,
+    ]
+    .iter()
+    .flat_map(|value| value.to_le_bytes())
+    .collect();
+
+    // Unclothed: no part opens slot 7, so the equip is refused and the card stays put.
+    send_packet(&mut stream, key, 3, 0x018a, &equip).await;
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, &refused[0..4]),
+        (0x0271, &0x0520_0750_u32.to_le_bytes()[..])
+    );
+
+    // Wearing the headset, whose `Part.iff` caddie count is one, opens it.
+    sqlx::query(
+        "INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, $2, 0, $3, $4)",
+    )
+    .bind(account.get())
+    .bind(character_id)
+    .bind(headset)
+    .bind(i64::from(HEADSET))
+    .execute(&pool)
+    .await
+    .expect("worn headset");
+    send_packet(&mut stream, key, 4, 0x018a, &equip).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0216);
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(
+        (opcode, &body[0..4], &body[4..8]),
+        (0x0271, &[0_u8; 4][..], &CARD_BOOK_TWO.to_le_bytes()[..])
+    );
+    let slotted: i64 = sqlx::query_scalar(
+        "SELECT card_type_id FROM character_card_slots WHERE character_id = $1 AND slot = 7",
+    )
+    .bind(character_id)
+    .fetch_one(&pool)
+    .await
+    .expect("slot 7");
+    assert_eq!(slotted, i64::from(CARD_BOOK_TWO));
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
 }
 
 /// Issue #5: a card goes into a character slot from the card inventory and comes back out with a
