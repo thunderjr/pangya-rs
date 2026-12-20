@@ -8641,6 +8641,15 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("running special card");
+    // A running type-1 item buff (Sweet Yam style, 30 %) adds to the experience rate (#26).
+    sqlx::query(
+        "INSERT INTO item_buffs (account_id, item_type_id, kind, percent, started_at, expires_at) \
+         VALUES ($1, 436207795, 1, 30, now(), now() + interval '1 hour')",
+    )
+    .bind(account.account.id.get())
+    .execute(&pool)
+    .await
+    .expect("running item buff");
     let service = Arc::new(
         GameService::new(
             Arc::new(PgRepository::new(pool.clone())),
@@ -8696,7 +8705,8 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
         },
     )
     .await;
-    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+    // One more than usual: the running item buff's `0x0181` list.
+    for _ in 0..=RETAIL_BOOTSTRAP_FRAMES {
         let _ = receive_packet(&mut stream, key).await;
     }
     // Retail sends the one-byte sub-server ID for channel entry, and gets two frames back.
@@ -8899,18 +8909,23 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert_eq!(strokes, 1, "one physical shot counted once");
     assert_eq!(currency_rows, 1, "exactly one immutable Pang ledger row");
     assert_eq!(progression_rows, 1, "exactly one immutable EXP ledger row");
-    let pang_reward: i64 =
-        sqlx::query_scalar("SELECT pang_reward FROM match_players WHERE account_id = $1")
-            .bind(account.account.id.get())
-            .fetch_one(&pool)
-            .await
-            .expect("reward");
+    let (pang_reward, experience_reward): (i64, i64) = sqlx::query_as(
+        "SELECT pang_reward, experience_reward FROM match_players WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("reward");
     let bonus: (i64, i64) =
         sqlx::query_as("SELECT pang_bonus, experience_bonus FROM match_card_bonuses")
             .fetch_one(&pool)
             .await
             .expect("card bonus row");
-    assert_eq!(bonus, (pang_reward / 2, 0), "the card pays half the reward");
+    assert_eq!(
+        bonus,
+        (pang_reward / 2, experience_reward * 30 / 100),
+        "the card pays half the Pang reward, the buff 30 % of the experience"
+    );
     assert_eq!(
         u64::from_le_bytes(standings[18..26].try_into().expect("bonus")),
         u64::try_from(pang_reward / 2).expect("bonus"),
@@ -12278,6 +12293,13 @@ fn character_stat_catalog(tag: &str) -> Catalog {
         .copy_from_slice(&100_u32.to_le_bytes());
     consumable[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
     manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &[consumable]);
+    // `TimeLimitItem.iff`: the consumable starts a 50 % experience buff for two hours.
+    let mut buff = vec![0_u8; 100];
+    buff[4..8].copy_from_slice(&0x1800_0000_u32.to_le_bytes());
+    buff[88..92].copy_from_slice(&1_u32.to_le_bytes());
+    buff[92..96].copy_from_slice(&50_u32.to_le_bytes());
+    buff[96..100].copy_from_slice(&120_u32.to_le_bytes());
+    manifest += &stat_client_table(&base, "time_limit.bin", "time_limit_item", 100, &[buff]);
     let mut part = record(STAT_PART, 524);
     for (index, value) in [1_u16, 0, 1, 0, 0].into_iter().enumerate() {
         let offset = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET + 2 * index;
@@ -12675,7 +12697,7 @@ async fn game_retail_inventory_lifecycle_answers_every_button_without_disconnect
     send_packet(&mut stream, key, 10, 0x00d8, &0x1a00_0001_u32.to_le_bytes()).await;
     assert_eq!(
         receive_packet(&mut stream, key).await,
-        (0x0181, 0x0550_0404_u32.to_le_bytes().to_vec())
+        (0x0181, 0x0404_u32.to_le_bytes().to_vec())
     );
     let mut refill = Vec::new();
     refill.extend_from_slice(&0x1a00_0001_u32.to_le_bytes());
@@ -13092,6 +13114,111 @@ async fn game_retail_rentals_expire_while_online(pool: PgPool) {
     );
 
     drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Issue #26: an item with a `TimeLimitItem.iff` row starts its buff when used (`0x00d8`), as
+/// SuperSS `channel::requestUseItemBuff` does (`GAME/channel.cpp:13327-13480`): one item leaves
+/// the stack and `0x0181` answers `2, 1, typeid` and the 65-byte `ItemBuff` carrying the whole
+/// run; the same item again adds its minutes and keeps the start; an item not owned is refused
+/// with SuperSS's code; and a relog lists the running buff with the time left.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_item_buffs_start_extend_and_list_at_login(pool: PgPool) {
+    let account = create_account(&pool, "RetailBuff", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let stack: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 402653184, 'e2e.buff.stack', 2, 'consumable') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("buff item");
+    let (address, shutdown, task) =
+        start_service(character_stat_service(pool.clone(), "buff")).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailBuff").await;
+
+    let item = 0x1800_0000_u32.to_le_bytes();
+    let tempo = |body: &[u8]| {
+        let high = u32::from(u16::from_le_bytes([body[12 + 56], body[12 + 57]]));
+        let low = u32::from(u16::from_le_bytes([body[12 + 58], body[12 + 59]]));
+        high * 0xffff + low
+    };
+    send_packet(&mut stream, key, 3, 0x00d8, &item).await;
+    let (opcode, first) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0181);
+    assert_eq!(first.len(), 12 + 65);
+    assert_eq!(&first[..12], &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x18]);
+    assert_eq!(&first[12 + 4..12 + 8], &item);
+    assert_eq!(&first[12 + 60..12 + 64], &1_u32.to_le_bytes(), "type 1");
+    assert_eq!(first[12 + 64], 1, "in use");
+    assert_eq!(tempo(&first), 7_200, "two hours");
+    assert_eq!(inventory_row_quantity(&pool, stack).await, Some(1));
+
+    // Again while it runs: two more hours on the end, the same start.
+    send_packet(&mut stream, key, 4, 0x00d8, &item).await;
+    let (opcode, second) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0181);
+    assert_eq!(
+        &second[12 + 28..12 + 44],
+        &first[12 + 28..12 + 44],
+        "same start"
+    );
+    assert!(
+        (14_399..=14_400).contains(&tempo(&second)),
+        "four hours in all"
+    );
+    assert_eq!(
+        inventory_row_quantity(&pool, stack).await,
+        None,
+        "the stack is used up"
+    );
+
+    // None left: SuperSS's not-owned code, low 16 bits only.
+    send_packet(&mut stream, key, 5, 0x00d8, &item).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x0181, 0x0402_u32.to_le_bytes().to_vec())
+    );
+    drop(stream);
+
+    // A relog lists the running buff, with the time left.
+    let token = issue_token(&pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RetailBuff".to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut list = None;
+    for _ in 0..=RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0181 {
+            list = Some(body);
+        }
+    }
+    let list = list.expect("buffs listed at login");
+    assert_eq!(list.len(), 5 + 65);
+    assert_eq!(&list[..5], &[0, 0, 0, 0, 1]);
+    assert_eq!(&list[5 + 4..5 + 8], &item);
+    let high = u32::from(u16::from_le_bytes([list[5 + 56], list[5 + 57]]));
+    let low = u32::from(u16::from_le_bytes([list[5 + 58], list[5 + 59]]));
+    assert!(
+        (14_000..=14_400).contains(&(high * 0xffff + low)),
+        "time left"
+    );
+    drop(stream);
+
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }

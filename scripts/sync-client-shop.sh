@@ -44,6 +44,11 @@ CATALOG=${PANGYA_SHOP_CATALOG:-local-data/custom-shop/catalog.json}
 OUTPUT_DIR=${PANGYA_SHOP_OUTPUT_DIR:-local-data/custom-shop}
 SERVER_IFF_DIR=${PANGYA_SERVER_IFF_DIR:-$OUTPUT_DIR/iff-gb}
 PATCH_DIR=${PANGYA_PATCH_DIR:-local-data/us851}
+# The U.S. PAK ships `TimeLimitItem.iff` empty; the loose pre-PAK copy of `pangya_gb.iff` has the
+# item buff rows. When that copy is present its buff table is carried into the authored archive
+# (issue #26), so the client and the server both see the buffs. It is operator data and stays
+# under local-data/. Set PANGYA_OVERLAY_IFF to an empty string to skip it.
+OVERLAY_IFF=${PANGYA_OVERLAY_IFF-local-data/us851-data/data/pangya_gb.iff}
 # The default follows the mode, because the two modes want opposite ends of the series and a
 # single default would be silently wrong for one of them. `replace` must rebuild the LAST archive
 # the client mounts (projectg851gb.pak); `latest` must land past the series end.
@@ -83,6 +88,9 @@ author_args=(
   --pak-entry data/pangya_gb.iff
   --report "$REPORT"
 )
+if [[ -n "$OVERLAY_IFF" && -f "$OVERLAY_IFF" ]]; then
+  author_args+=(--overlay-archive "$OVERLAY_IFF")
+fi
 if [[ "$PATCH_MODE" == "latest" ]]; then
   # One entry, nothing borrowed from a retail archive.
   author_args+=(--out-pak "$AUTHORED_PAK")

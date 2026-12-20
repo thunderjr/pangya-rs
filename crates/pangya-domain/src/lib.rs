@@ -1005,6 +1005,49 @@ pub struct RentalChanged {
     pub pang_balance: u64,
 }
 
+/// Use one item to start or extend its buff, once per operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemBuffUse {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The item used.
+    pub item_type_id: ItemTypeId,
+    /// Buff type, from `TimeLimitItem.iff`.
+    pub kind: u32,
+    /// Buff percentage, from `TimeLimitItem.iff`.
+    pub percent: u32,
+    /// Minutes one use adds.
+    pub minutes: u32,
+}
+
+/// One running item buff.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveItemBuff {
+    /// The item that started it.
+    pub item_type_id: ItemTypeId,
+    /// Buff type.
+    pub kind: u32,
+    /// Buff percentage.
+    pub percent: u32,
+    /// When it started, Unix seconds.
+    pub started_at: i64,
+    /// When it runs out, Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Durable result of one item buff use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemBuffUsed {
+    /// The item's inventory row.
+    pub inventory_id: InventoryItemId,
+    /// Units left in it.
+    pub quantity_after: u32,
+    /// The buff now running.
+    pub buff: ActiveItemBuff,
+}
+
 /// Exact committed purchase result stored for replay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PurchaseResult {
@@ -5494,6 +5537,25 @@ pub trait EconomyRepository: Send + Sync {
         Box::pin(std::future::ready(Err(EconomyError::Storage(
             StorageFault::Unsupported,
         ))))
+    }
+
+    /// Uses one item to start or extend its buff, or exactly replays the committed result.
+    /// Repositories without durable inventory refuse it without mutating.
+    fn use_item_buff(
+        &self,
+        _request: ItemBuffUse,
+    ) -> RepositoryFuture<'_, Result<EconomyCommit<ItemBuffUsed>, EconomyError>> {
+        Box::pin(std::future::ready(Err(EconomyError::Storage(
+            StorageFault::Unsupported,
+        ))))
+    }
+
+    /// The account's running item buffs. Repositories without them have none.
+    fn active_item_buffs(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<ActiveItemBuff>, EconomyError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     /// Plays Papel once, or exactly replays the committed result. Repositories without durable

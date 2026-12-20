@@ -179,9 +179,21 @@ SERVER_TABLE_KINDS = {
     "GrandPrixAIOptionalData.sff": "grand_prix_ai_optional_data",
     # Level-up prizes (issue #125): the items mailed for each level reached (SuperSS-Dev
     # `player::addExp`, `SESSION/player.cpp:128-176`). Keyed by level, kept by position.
-    # Thirty-three tables in all, under the server's 48-file bound.
     "LevelUpPrizeItem.iff": "level_up_prize",
+    # Item buffs (issue #26): what a usable item starts and for how long (SuperSS-Dev
+    # `channel::requestUseItemBuff`). Kept by position, searched by type id. Thirty-five tables
+    # in all, under the server's 48-file bound.
+    "TimeLimitItem.iff": "time_limit_item",
 }
+
+# Server tables a client may ship empty. The U.S. PAK's `TimeLimitItem.iff` has no rows (only the
+# loose pre-PAK copy has them), and the server treats each of these as optional, so an empty one
+# is left out of the server manifest instead of failing the publish.
+OPTIONAL_SERVER_TABLES = frozenset({"TimeLimitItem.iff"})
+
+# Tables `--overlay-archive` carries in by default: the item buff rows the U.S. PAK ships empty
+# (issue #26). They are operator data read from a local client copy and never committed.
+DEFAULT_OVERLAY_TABLES = ("TimeLimitItem.iff",)
 
 
 class AuthorError(ValueError):
@@ -478,7 +490,16 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
     managed: list[str],
     offers: list[Offer],
     invent: bool = False,
+    overlays: dict[str, bytes] | None = None,
 ) -> list[dict[str, object]]:
+    """Authors the managed tables' offers and swaps in each overlay table whole.
+
+    An overlay replaces a member the base archive already has with the same table taken from
+    another copy of the client's data, for example the item buff rows the U.S. PAK ships empty.
+    It must keep the base table's record width when the base has rows, so a swapped table can
+    never change a layout the client reads.
+    """
+    overlays = overlays or {}
     per_table = {table: [offer for offer in offers if offer.table == table] for table in managed}
     if any(not rows for rows in per_table.values()):
         empty = [table for table, rows in per_table.items() if not rows]
@@ -488,9 +509,11 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
         with zipfile.ZipFile(source, "r") as archive:
             infos = archive.infolist()
             names = [info.filename for info in infos]
-            missing = sorted(set(managed) - set(names))
+            missing = sorted((set(managed) | set(overlays)) - set(names))
             if missing:
                 raise AuthorError(f"base archive is missing: {', '.join(missing)}")
+            if set(managed) & set(overlays):
+                raise AuthorError("a table cannot be both managed and overlaid")
             members = [(info, archive.read(info)) for info in infos]
     except (OSError, zipfile.BadZipFile, RuntimeError) as error:
         raise AuthorError(f"cannot read base archive {source}: {error}") from error
@@ -502,6 +525,8 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
     try:
         with zipfile.ZipFile(temporary, "w") as output:
             for info, data in members:
+                if info.filename in overlays:
+                    data = overlay_table(info.filename, data, overlays[info.filename])
                 if info.filename in per_table:
                     data, authored = author_table(
                         data, info.filename, per_table[info.filename], invent
@@ -516,6 +541,28 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
             pass
         raise
     return report
+
+
+def overlay_table(table: str, base: bytes, overlay: bytes) -> bytes:
+    """Checks one overlay against the base table it replaces and returns it."""
+    _, width = table_shape(overlay, table, priced=False)
+    base_count = struct.unpack_from("<H", base, 0)[0] if len(base) >= HEADER_BYTES else 0
+    if base_count:
+        _, base_width = table_shape(base, table, priced=False)
+        if base_width != width:
+            raise AuthorError(
+                f"overlay {table} has {width}-byte records; the base table has {base_width}"
+            )
+    return overlay
+
+
+def load_overlays(archive_path: pathlib.Path, tables: list[str]) -> dict[str, bytes]:
+    """Reads the named tables from another copy of ``pangya_gb.iff``."""
+    try:
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            return {table: archive.read(table) for table in tables}
+    except (OSError, KeyError, zipfile.BadZipFile, RuntimeError) as error:
+        raise AuthorError(f"cannot read overlay archive {archive_path}: {error}") from error
 
 
 def write_server_iff_directory(archive_path: pathlib.Path, destination: pathlib.Path) -> dict[str, object]:
@@ -537,6 +584,12 @@ def write_server_iff_directory(archive_path: pathlib.Path, destination: pathlib.
     files: list[dict[str, object]] = []
     for filename, kind in SERVER_TABLE_KINDS.items():
         payload = payloads[filename]
+        if (
+            filename in OPTIONAL_SERVER_TABLES
+            and len(payload) >= HEADER_BYTES
+            and struct.unpack_from("<H", payload, 0)[0] == 0
+        ):
+            continue
         count, record_size = table_shape(payload, filename, priced=False)
         binding, version = struct.unpack_from("<HI", payload, 2)
         digest = hashlib.sha256(payload).hexdigest()
@@ -849,6 +902,16 @@ def main() -> int:
         type=pathlib.Path,
         help="rebuilt manual-sync PAK (requires --replace-in-pak)",
     )
+    parser.add_argument(
+        "--overlay-archive",
+        type=pathlib.Path,
+        help="another pangya_gb.iff whose --overlay-table members replace the base's",
+    )
+    parser.add_argument(
+        "--overlay-table",
+        action="append",
+        help=f"table to carry from --overlay-archive (default: {', '.join(DEFAULT_OVERLAY_TABLES)})",
+    )
     parser.add_argument("--pak-entry", default="data/pangya_gb.iff")
     parser.add_argument("--region", default="us", choices=sorted(REGION_KEYS))
     parser.add_argument("--report", type=pathlib.Path)
@@ -858,8 +921,15 @@ def main() -> int:
         if (args.replace_in_pak is None) != (args.out_client_pak is None):
             raise AuthorError("--replace-in-pak and --out-client-pak must be provided together")
         managed, offers, invent = load_catalog(args.catalog)
+        overlays: dict[str, bytes] = {}
+        if args.overlay_archive is not None:
+            overlays = load_overlays(
+                args.overlay_archive, args.overlay_table or list(DEFAULT_OVERLAY_TABLES)
+            )
+        elif args.overlay_table:
+            raise AuthorError("--overlay-table needs --overlay-archive")
         authored = author_archive(
-            args.base_archive, args.out_archive, managed, offers, invent
+            args.base_archive, args.out_archive, managed, offers, invent, overlays
         )
         authored_bytes = args.out_archive.read_bytes()
         if args.out_pak is not None:
@@ -900,6 +970,14 @@ def main() -> int:
             "pak_replacement": replacement,
             "server_iff": server_iff,
             "managed_tables": managed,
+            "overlays": [
+                {
+                    "table": table,
+                    "count": struct.unpack_from("<H", data, 0)[0],
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+                for table, data in sorted(overlays.items())
+            ],
             "offers": authored,
         }
         rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
