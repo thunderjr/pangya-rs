@@ -126,11 +126,8 @@ async fn start_tourney(players: &mut [Player]) {
 async fn play_hole(player: &mut Player, expected: usize) -> Vec<u16> {
     let mut shot = vec![0, 0];
     shot.extend_from_slice(&[1; 77]);
+    // No shot relay (`0x0055`) in a tournament: the next frame is the sync's answer.
     send_packet(&mut player.stream, player.key, 6, 0x0012, &shot).await;
-    assert_eq!(
-        receive_packet(&mut player.stream, player.key).await.0,
-        0x0055
-    );
     let mut sync = pangya_protocol::PacketWriter::default();
     sync.u32_le(player.id);
     sync.f32_le(1.0);
@@ -171,17 +168,20 @@ async fn play_hole(player: &mut Player, expected: usize) -> Vec<u16> {
         &[&player.id.to_le_bytes()[..], &[1]].concat()[..]
     );
     assert_eq!(&shot_end[5..], &SHOT_END_LOCATION);
+    // The shot ends with `0x00cc` alone: a tournament has no turns, and a `0x0063` here sends
+    // the client round a new turn it ends at once, counting strokes without a swing.
     send_packet(&mut player.stream, player.key, 9, 0x001c, &[]).await;
     assert_eq!(
         receive_packet(&mut player.stream, player.key).await.0,
         0x00cc
     );
-    assert_eq!(
-        receive_packet(&mut player.stream, player.key).await.0,
-        0x0063
-    );
     send_packet(&mut player.stream, player.key, 10, 0x0031, &[]).await;
-    receive_opcodes(&mut player.stream, player.key, expected).await
+    let frames = receive_opcodes(&mut player.stream, player.key, expected).await;
+    assert!(
+        !frames.contains(&0x0063) && !frames.contains(&0x0055),
+        "no turn hand-back or shot relay: {frames:04x?}"
+    );
+    frames
 }
 
 async fn join_players(pool: &PgPool, address: std::net::SocketAddr, names: &[&str]) -> Vec<Player> {

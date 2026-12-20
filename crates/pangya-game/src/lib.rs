@@ -10011,15 +10011,20 @@ where
                     self.observer.shot(GameShotObservation::RateLimited);
                     return Ok(state);
                 }
-                self.send(
-                    framed,
-                    &RetailShotCommitRelay {
-                        connection_id: u32::try_from(identity.connection_id.get())
-                            .unwrap_or_default(),
-                        shot: retail_shot_announce_payload(payload)?,
-                    },
-                )
-                .await?;
+                // A tournament does not relay the shot back (`0x0055` is "not relayed during
+                // tournaments", PacketDoc `gameservice/server/0055.ksy:15`; SuperSS's tournament
+                // path never sends it).
+                if match_context.tourney.is_none() {
+                    self.send(
+                        framed,
+                        &RetailShotCommitRelay {
+                            connection_id: u32::try_from(identity.connection_id.get())
+                                .unwrap_or_default(),
+                            shot: retail_shot_announce_payload(payload)?,
+                        },
+                    )
+                    .await?;
+                }
                 self.live_shot_committed(identity.account_id, payload);
                 Ok(state)
             }
@@ -10084,8 +10089,14 @@ where
             (GameState::InMatch, RETAIL_C2S_SHOT_END) => {
                 let connection_id = u32::try_from(identity.connection_id.get()).unwrap_or_default();
                 self.send(framed, &RetailTurnEnd { connection_id }).await?;
-                self.send(framed, &RetailTurnStart { connection_id })
-                    .await?;
+                // A tournament has no turns: every player is always playing, and SuperSS's
+                // tournament path never sends `0x0063` (PacketDoc `server/0063.ksy`: "not
+                // relayed during tournaments"). A tournament client takes one as a new turn and
+                // ends it again at once, looping the shot count up without a swing.
+                if match_context.tourney.is_none() {
+                    self.send(framed, &RetailTurnStart { connection_id })
+                        .await?;
+                }
                 Ok(state)
             }
             (GameState::InMatch, RETAIL_C2S_HOLE_FINISH) => {
