@@ -328,6 +328,10 @@ async fn builder_body(state: &AdminState, account: AccountId) -> Result<BuilderB
                 .iter()
                 .find(|club| club.inventory_id == item.id.get())?;
             let definition = catalog.club_set(item.item_type_id);
+            // Pre-M7 rows are all `legacy`, so a starter ball has a progress row too.
+            if definition.is_none() && item.class != pangya_domain::InventoryClass::ClubSet {
+                return None;
+            }
             Some(ClubBody {
                 inventory_id: item.id.get(),
                 type_id: item.item_type_id.get(),
