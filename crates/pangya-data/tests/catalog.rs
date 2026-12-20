@@ -348,6 +348,13 @@ fn character_stat_catalog(name: &str) -> (std::path::PathBuf, Catalog) {
         let offset = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET + 2 * index;
         slotted[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
     }
+    // Card slots: character, caddie, NPC, after `slot[5]`, `equippable_with[40]`, `sub_part[2]`.
+    let cards = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET
+        + pangya_data::CLIENT_PART_CARD_SLOTS_AFTER_STAT_SLOTS;
+    assert_eq!(cards, 0x200);
+    for (index, value) in [2_u16, 1, 3].into_iter().enumerate() {
+        slotted[cards + 2 * index..cards + 2 * index + 2].copy_from_slice(&value.to_le_bytes());
+    }
     // The direct-bonus array `c[5]` sits immediately before the slot array and must not leak
     // into the slot count.
     let bonus = pangya_data::CLIENT_PART_STAT_SLOTS_OFFSET - 10;
@@ -392,6 +399,25 @@ fn part_stat_slots_read_the_slot_array_not_the_bonus_array() {
         Some([0; 5])
     );
     assert_eq!(catalog.part_stat_slots(ItemTypeId::new(0x0800_0003)), None);
+    fs::remove_dir_all(base).expect("cleanup");
+}
+
+#[test]
+fn part_card_slots_read_character_caddie_and_npc_counts() {
+    let (base, catalog) = character_stat_catalog("part-card-slots");
+    assert_eq!(
+        catalog.part_card_slots(ItemTypeId::new(0x0800_0001)),
+        Some(pangya_data::PartCardSlots {
+            character: 2,
+            caddie: 1,
+            npc: 3
+        })
+    );
+    assert_eq!(
+        catalog.part_card_slots(ItemTypeId::new(0x0800_0002)),
+        Some(pangya_data::PartCardSlots::default())
+    );
+    assert_eq!(catalog.part_card_slots(ItemTypeId::new(0x0800_0003)), None);
     fs::remove_dir_all(base).expect("cleanup");
 }
 
