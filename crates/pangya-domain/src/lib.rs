@@ -962,8 +962,20 @@ pub struct PurchaseRequest {
     pub catalog: CatalogFingerprint,
     /// Server-resolved definition containing authoritative price and rules.
     pub definition: ItemDefinition,
-    /// Client-selected positive quantity; unique definitions require one.
+    /// Client-selected positive number of packs charged; unique definitions require one.
     pub quantity: u32,
+    /// Units each pack delivers: `1` for an item sold by the unit, the `Item.iff` `c[0]` pack
+    /// size for a consumable sold in bundles (Auto Caliper's 200, say). Unique definitions
+    /// require one.
+    pub pack_units: u32,
+}
+
+impl PurchaseRequest {
+    /// Units the purchase delivers, packs times units per pack; `None` on overflow.
+    #[must_use]
+    pub const fn units(&self) -> Option<u32> {
+        self.quantity.checked_mul(self.pack_units)
+    }
 }
 
 /// Rent a part for a number of days, or extend a rental, once per operation.

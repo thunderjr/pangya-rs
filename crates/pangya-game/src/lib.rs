@@ -1717,6 +1717,16 @@ where
     /// overlay's whole purpose is to be able to offer something the client's own tables mark
     /// as unavailable. It still cannot reach a type the catalog has never heard of, so the
     /// client's data remains the outer bound on what exists.
+    /// Units one retail pack of `definition` delivers: the `Item.iff` `c[0]` pack size for a
+    /// consumable, one for everything else.
+    fn pack_units(&self, definition: &ItemDefinition) -> u32 {
+        if matches!(definition.kind, ItemKind::Consumable) {
+            self.catalog.retail_pack_quantity(definition.type_id)
+        } else {
+            1
+        }
+    }
+
     fn resolve_offer(&self, type_id: ItemTypeId) -> Option<ItemDefinition> {
         let definition = self.catalog.item_definition(type_id).copied()?;
         self.shop_overlay.borrow().resolve(definition)
@@ -2233,6 +2243,9 @@ where
         // replay reuses its commit, while a later intentional purchase (new salt) is a new command.
         let retail_purchase_scope = uuid::Uuid::new_v4();
         let mut retail_purchase_replays = RetailWireReplayWindow::new();
+        // Equipment changes get their own window: an exact encrypted retry (same salt and body)
+        // reuses its commit, while the same body sent again later is a new change (#172).
+        let mut retail_equipment_replays = RetailWireReplayWindow::new();
         // Social state updates are also replay-keyed by the frame salt and digest. This keeps a
         // transport retry from repeating a durable write while the bounded windows still allow
         // intentional later updates.
@@ -2852,11 +2865,15 @@ where
                                 let Some(established) = identity.as_mut() else {
                                     break Err(GameRuntimeError::Protocol);
                                 };
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let equipment_sequence = retail_equipment_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
                                 match self
                                     .handle_retail_equipment_update(
                                         &mut framed,
                                         established.account_id,
                                         &frame.payload,
+                                        (retail_purchase_scope, equipment_sequence),
                                     )
                                     .await
                                 {
@@ -4229,6 +4246,7 @@ where
                     catalog: self.catalog.fingerprint(),
                     definition,
                     quantity: request.quantity(),
+                    pack_units: 1,
                 };
                 let result =
                     timeout(economy.command_timeout, self.repository.purchase(input)).await;
@@ -11799,6 +11817,7 @@ where
         framed: &mut Framed<TcpStream, FrameCodec>,
         account_id: AccountId,
         payload: &[u8],
+        replay: (uuid::Uuid, u64),
     ) -> Result<Option<MemberCard>, GameRuntimeError> {
         let profile = &CompatibilityProfile::US_852;
         let request =
@@ -11809,7 +11828,7 @@ where
             requested = ?request.requested,
             "retail equipment update decoded"
         );
-        let operation_id = retail_equipment_update_operation_id(account_id, payload);
+        let operation_id = retail_equipment_update_operation_id(account_id, payload, replay);
         // Every non-minimum slot goes through one ownership-checked transaction. The returned
         // projection is the acknowledgement, never the packet's untrusted values.
         let persisted = match request.requested {
@@ -12246,12 +12265,8 @@ where
         let mut pang_balance = None;
         let mut granted = Vec::with_capacity(request.items.len());
         for (line_index, item) in request.items.iter().enumerate() {
-            if item.quantity == 0 || item.quantity > economy.max_purchase_quantity {
-                tracing::debug!(
-                    stage = "quantity",
-                    quantity = item.quantity,
-                    "retail purchase refused"
-                );
+            if item.quantity == 0 {
+                tracing::debug!(stage = "quantity", quantity = 0, "retail purchase refused");
                 return self.refuse_retail_purchase(framed, account_id).await;
             }
             let Some(definition) = self.resolve_offer(ItemTypeId::new(item.item_type_id)) else {
@@ -12265,6 +12280,21 @@ where
                 );
                 return self.refuse_retail_purchase(framed, account_id).await;
             };
+            // A consumable sold in packs names its units, not its packs: Auto Caliper's 200 is
+            // one pack at one price. The purchase cap counts packs, so a bundle is not refused
+            // for being larger than the cap.
+            let Some((packs, pack_units)) =
+                retail_packs(self.pack_units(&definition), item.quantity)
+                    .filter(|(packs, _)| *packs <= economy.max_purchase_quantity)
+            else {
+                tracing::debug!(
+                    stage = "quantity",
+                    quantity = item.quantity,
+                    pack_units = self.pack_units(&definition),
+                    "retail purchase refused"
+                );
+                return self.refuse_retail_purchase(framed, account_id).await;
+            };
             // Retail balls are sold as packs: the packet quantity is the pack's displayed ball
             // count (for example 50), while the durable inventory/equipment model owns one ball
             // definition. Other kinds use the packet quantity as their purchase quantity.
@@ -12274,7 +12304,7 @@ where
             ) {
                 1
             } else {
-                item.quantity
+                packs
             };
             // These client assertions are safe to log and are indispensable when a retail row's
             // package semantics disagree with the server definition.
@@ -12333,7 +12363,7 @@ where
                     account_id,
                     operation_id,
                     &definition,
-                    committed_quantity,
+                    committed_quantity.saturating_mul(pack_units),
                 ) else {
                     tracing::debug!(
                         stage = "bundle_contents",
@@ -12408,6 +12438,7 @@ where
                     catalog: self.catalog.fingerprint(),
                     definition,
                     quantity: committed_quantity,
+                    pack_units,
                 }),
             )
             .await;
@@ -17800,13 +17831,21 @@ impl RetailWireReplayWindow {
 ///
 /// The packet has no application operation identifier, so the authenticated account and complete
 /// wire payload form its durable identity. This intentionally does not include connection state.
+/// The operation key of one `0x0020` equipment change: the account and body, scoped to this
+/// connection's replay window. An exact encrypted retry (same salt and body) maps to the same
+/// sequence and so reuses its commit; the same body sent again as a new request gets a new
+/// sequence and applies again. Keyed by the body alone, equipping A, then B, then A replayed the
+/// first A and left the stored equipment on B (#172).
 fn retail_equipment_update_operation_id(
     account_id: AccountId,
     payload: &[u8],
+    (scope, sequence): (uuid::Uuid, u64),
 ) -> EconomyOperationId {
     let mut hasher = Sha256::new();
-    hasher.update(b"retail-equipment-update-v1");
+    hasher.update(b"retail-equipment-update-v2");
     hasher.update(account_id.get().to_le_bytes());
+    hasher.update(scope.as_bytes());
+    hasher.update(sequence.to_le_bytes());
     hasher.update(payload);
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
@@ -18203,6 +18242,26 @@ fn unix_seconds(time: SystemTime) -> u32 {
         .map_or(0, |duration| {
             u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
         })
+}
+
+/// Splits a retail shop quantity into packs charged and units per pack.
+///
+/// The client asks for units. A consumable whose `Item.iff` `c[0]` is above one is sold in
+/// packs of that many units, and the reference charges the price once per pack
+/// (SuperSS-Dev `item_manager::initItemFromBuyItem`, `Game Server/GAME/item_manager.cpp:340-360`,
+/// checked against `price * qntd` in `channel::requestBuyItemShop`, `channel.cpp:5902`). A
+/// quantity that is not a whole number of packs is refused.
+#[must_use]
+pub(crate) fn retail_packs(pack_units: u32, quantity: u32) -> Option<(u32, u32)> {
+    if quantity == 0 {
+        return None;
+    }
+    if pack_units <= 1 {
+        return Some((quantity, 1));
+    }
+    quantity
+        .is_multiple_of(pack_units)
+        .then_some((quantity / pack_units, pack_units))
 }
 
 /// Derives a stable economy operation key for one retail purchase line.
@@ -18699,6 +18758,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn retail_packs_charges_a_200_and_300_unit_bundle_as_one_pack() {
+        assert_eq!(retail_packs(200, 200), Some((1, 200)));
+        assert_eq!(retail_packs(300, 300), Some((1, 300)));
+    }
+
+    #[test]
+    fn retail_packs_sells_unit_items_by_the_unit() {
+        assert_eq!(retail_packs(1, 99), Some((99, 1)));
+        assert_eq!(retail_packs(0, 99), Some((99, 1)));
+    }
+
+    #[test]
+    fn retail_packs_refuses_a_partial_pack_or_nothing() {
+        assert_eq!(retail_packs(200, 250), None);
+        assert_eq!(retail_packs(200, 0), None);
+        assert_eq!(retail_packs(200, 400), Some((2, 200)));
+    }
+
     fn hole_wind_bytes(seed: pangya_domain::MatchSeed, hole: u8) -> Vec<u8> {
         encode_packet_payload(
             &retail_hole_wind_frame(seed, hole, WindRange::RETAIL_DEFAULT),
@@ -19163,23 +19241,31 @@ mod tests {
     }
 
     #[test]
-    fn retail_equipment_operation_id_is_restart_stable_and_payload_bound() {
+    fn retail_equipment_operation_id_dedupes_a_retry_but_not_a_new_request() {
         let account = AccountId::new(7).unwrap_or_else(|_| unreachable!());
         let payload = [RetailEquipmentSlot::Consumables.tag(), 1, 2, 3];
-        let same = retail_equipment_update_operation_id(account, &payload);
+        let scope = uuid::Uuid::from_u128(9);
+        let same = retail_equipment_update_operation_id(account, &payload, (scope, 1));
         assert_eq!(
             same,
-            retail_equipment_update_operation_id(account, &payload)
+            retail_equipment_update_operation_id(account, &payload, (scope, 1)),
+            "an exact retry keeps its key"
         );
         assert_ne!(
             same,
-            retail_equipment_update_operation_id(account, &[payload[0], 1, 2, 4])
+            retail_equipment_update_operation_id(account, &payload, (scope, 2)),
+            "the same body sent again later is a new change (#172)"
+        );
+        assert_ne!(
+            same,
+            retail_equipment_update_operation_id(account, &[payload[0], 1, 2, 4], (scope, 1))
         );
         assert_ne!(
             same,
             retail_equipment_update_operation_id(
                 AccountId::new(8).unwrap_or_else(|_| unreachable!()),
-                &payload
+                &payload,
+                (scope, 1)
             )
         );
     }
