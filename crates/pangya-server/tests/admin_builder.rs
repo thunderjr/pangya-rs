@@ -690,6 +690,9 @@ async fn a_club_build_is_bounded_by_its_catalog_row(pool: PgPool) {
     assert_eq!(status, 200, "{equipped}");
     let club = &equipped["club_sets"][0];
     assert_eq!(club["upgrade_limits"], json!([2, 3, 4, 0, 0]));
+    // The workshop budget: slots add up to 31, so 28 points fit below 60.
+    assert_eq!(club["slots"], json!([8, 9, 8, 3, 3]));
+    assert_eq!(club["workshop_total_max"], 59);
     let path = format!(
         "/accounts/{id}/builder/clubs/{}",
         club["inventory_id"].as_i64().expect("club id")

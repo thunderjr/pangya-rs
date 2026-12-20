@@ -271,6 +271,11 @@ struct ClubBody {
     upgrade_limits: Option<[i32; CHARACTER_STAT_COUNT]>,
     /// Whether the set takes workshop points at all.
     workshop_enabled: bool,
+    /// The set's slot ceiling per stat (`ClubSet.iff` `slot[5]`); with the workshop points they
+    /// make the total that ranks the set. `null` when the catalog has no row for the set.
+    slots: Option<[u16; CHARACTER_STAT_COUNT]>,
+    /// Highest total of `slots` plus workshop points a set may hold.
+    workshop_total_max: i32,
     workshop_stats: [i16; CHARACTER_STAT_COUNT],
     workshop_level: i32,
     workshop_rank: i32,
@@ -341,6 +346,8 @@ async fn builder_body(state: &AdminState, account: AccountId) -> Result<BuilderB
                     .map(|definition| upgrade_limits(definition, progress.workshop.stats)),
                 workshop_enabled: definition
                     .is_some_and(|definition| definition.workshop_type >= 0),
+                slots: definition.as_ref().map(|definition| definition.slots),
+                workshop_total_max: WORKSHOP_TOTAL_LIMIT - 1,
                 workshop_stats: progress.workshop.stats,
                 workshop_level: progress.workshop.level,
                 workshop_rank: progress.workshop.rank,
