@@ -520,6 +520,15 @@ where
             .map_or(self.capacity, |entries| entries.len())
     }
 
+    /// Returns whether `key` currently holds a lease, retiring or not. A poisoned registry
+    /// answers `true`, so a caller using this to refuse work refuses rather than proceeds.
+    #[must_use]
+    pub fn contains(&self, key: &K) -> bool {
+        self.entries
+            .lock()
+            .map_or(true, |entries| entries.contains_key(key))
+    }
+
     /// Returns whether no keys are currently registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {

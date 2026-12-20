@@ -942,7 +942,7 @@ const fn inventory_class_text_admin(value: InventoryClass) -> &'static str {
 }
 
 /// Maps a database failure, naming the two constraints an operator can actually trip.
-fn admin_db_error(error: sqlx::Error) -> AdminMutationError {
+pub(crate) fn admin_db_error(error: sqlx::Error) -> AdminMutationError {
     let constraint = error
         .as_database_error()
         .and_then(sqlx::error::DatabaseError::constraint);
@@ -1420,6 +1420,27 @@ impl AdminRepository for PgRepository {
         request: AdminEquipmentUpdate,
     ) -> RepositoryFuture<'_, Result<EquipmentSet, AdminMutationError>> {
         Box::pin(self.observed(self.set_equipment_inner(request)))
+    }
+
+    fn set_character_progress(
+        &self,
+        request: pangya_domain::AdminCharacterProgressUpdate,
+    ) -> RepositoryFuture<'_, Result<Character, AdminMutationError>> {
+        Box::pin(self.observed(self.set_character_progress_inner(request)))
+    }
+
+    fn set_character_cards(
+        &self,
+        request: pangya_domain::AdminCardSlotsUpdate,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::AdminCardSlotsResult, AdminMutationError>> {
+        Box::pin(self.observed(self.set_character_cards_inner(request)))
+    }
+
+    fn set_club_progress(
+        &self,
+        request: pangya_domain::AdminClubProgressUpdate,
+    ) -> RepositoryFuture<'_, Result<pangya_domain::ClubSetProgress, AdminMutationError>> {
+        Box::pin(self.observed(self.set_club_progress_inner(request)))
     }
 
     fn load_shop_overlay(&self) -> RepositoryFuture<'_, Result<ShopOverlay, RepositoryError>> {

@@ -34,6 +34,9 @@ pub(crate) struct CatalogQuery {
     sold: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
+    /// Comma-separated decimal type ids: only these rows, so a page can name what it shows in
+    /// one request.
+    ids: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -88,12 +91,17 @@ pub(crate) async fn list(
         .q
         .map(|value| value.trim().to_lowercase())
         .filter(|value| !value.is_empty());
+    let ids = query.ids.as_deref().map(parse_ids).transpose()?;
     let limit = query.limit.unwrap_or(100).clamp(1, MAX_ITEMS);
     let offset = query.offset.unwrap_or(0);
 
     let items = catalog
         .records()
         .filter(|(family, _)| kind.is_none_or(|wanted| *family == wanted))
+        .filter(|(_, record)| {
+            ids.as_ref()
+                .is_none_or(|ids| ids.contains(&record.type_id.get()))
+        })
         .filter(|(_, record)| {
             let sold = matches!(
                 record.definition().map(|definition| definition.sale),
@@ -172,6 +180,20 @@ fn catalog(state: &AdminState) -> Result<&Catalog, AdminError> {
         .catalog
         .as_ref()
         .ok_or(AdminError::Conflict("catalog_not_loaded"))
+}
+
+/// Parses the `ids` filter, at most one page of them.
+fn parse_ids(value: &str) -> Result<std::collections::BTreeSet<u32>, AdminError> {
+    let ids = value
+        .split(',')
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| id.trim().parse::<u32>())
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .map_err(|_| AdminError::BadRequest("invalid_ids"))?;
+    if ids.len() > MAX_ITEMS {
+        return Err(AdminError::BadRequest("invalid_ids"));
+    }
+    Ok(ids)
 }
 
 fn parse_kind(value: &str) -> Result<CatalogKind, AdminError> {
@@ -266,6 +288,23 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ids_filter_takes_decimal_ids_and_refuses_anything_else() {
+        assert_eq!(
+            parse_ids("67108864, 268435456,,").map(|ids| ids.into_iter().collect::<Vec<_>>()),
+            Ok(vec![67_108_864, 268_435_456])
+        );
+        assert_eq!(
+            parse_ids("0x10"),
+            Err(AdminError::BadRequest("invalid_ids"))
+        );
+        let too_many = (0..=MAX_ITEMS).map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_ids(&too_many.join(",")),
+            Err(AdminError::BadRequest("invalid_ids"))
+        );
+    }
 
     #[test]
     fn the_kind_vocabulary_is_closed_and_round_trips() {
