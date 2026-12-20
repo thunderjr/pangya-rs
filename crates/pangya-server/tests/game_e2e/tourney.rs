@@ -413,7 +413,7 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
     let intro = drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
     assert_eq!(intro, [0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115]);
 
-    let frames = play_hole(player).await;
+    let frames = play_hole(player, 9).await;
     assert_eq!(
         frames[..5],
         [0x0132, 0x0065, 0x006d, 0x0040, 0x006c],
