@@ -59,6 +59,7 @@ mod live;
 mod loadout;
 mod preview;
 mod publish;
+mod ranges;
 mod server_status;
 pub mod session;
 mod shop;

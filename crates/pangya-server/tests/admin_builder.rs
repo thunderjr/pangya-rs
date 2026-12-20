@@ -773,6 +773,11 @@ async fn a_preview_derives_an_unsaved_build_and_writes_nothing(pool: PgPool) {
     assert_eq!(derived["extra_power"]["mascot"], 2);
     // Nuri card -1, Pippin +3.
     assert_eq!(derived["extra_power"]["card"], 2);
+    // 1W: 230 + 2 * (24 - 15) + mascot 2 + cards 2; a power shot adds 10, two add 20.
+    assert_eq!(
+        derived["club_ranges"][0],
+        json!({"club": "1W", "no_power_shot": 252, "one_power_shot": 262, "two_power_shot": 272})
+    );
     assert!(harness.audited().await.is_empty());
     assert_eq!(harness.builder().await["characters"], before["characters"]);
 }
