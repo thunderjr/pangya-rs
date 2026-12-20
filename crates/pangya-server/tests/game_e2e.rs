@@ -507,6 +507,7 @@ fn retail_economy_service_with_catalog(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics,
         )
@@ -547,6 +548,7 @@ fn economy_service_with(
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics,
         )
@@ -673,6 +675,7 @@ fn solo_service(
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics,
         )
@@ -734,6 +737,7 @@ fn stroke_service_with_deadlines(
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics,
         )
@@ -763,6 +767,7 @@ fn game_service_with_policy(
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics,
         )
@@ -1991,6 +1996,7 @@ async fn login_bearer_to_game_snapshot_catalog_segments_and_channel_is_real_db(p
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics.clone(),
         )
@@ -4896,6 +4902,7 @@ async fn game_m6_shutdown_replacement_retains_the_only_cleanup_claim(pool: PgPoo
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics.clone(),
         )
@@ -6492,6 +6499,7 @@ async fn game_m7_economy_command_deadline_reports_timeout_without_persisting(poo
                 retail_bootstrap: false,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -6568,6 +6576,7 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             metrics.clone(),
         )
@@ -7718,6 +7727,7 @@ async fn game_retail_offline_note_encrypted_write_failure_retries_after_lease(po
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             delivery_observation.clone(),
         )
@@ -7843,6 +7853,7 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8320,6 +8331,7 @@ async fn game_retail_social_rate_limit_closes_without_partial_delivery(pool: PgP
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8377,6 +8389,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8771,6 +8784,7 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9090,6 +9104,7 @@ async fn game_retail_practice_item_use_is_debited_announced_and_reaches_the_live
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9364,6 +9379,7 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9752,6 +9768,7 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9959,6 +9976,7 @@ async fn game_retail_practice_settles_retail_v1_with_bounded_client_pang(pool: P
                 retail_bootstrap: true,
                 retail_rewards: Some(pangya_game::RetailRewardConfig::default()),
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10292,6 +10310,7 @@ async fn retail_two_player_match_with(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10779,6 +10798,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11076,6 +11096,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11385,6 +11406,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12376,6 +12398,7 @@ async fn game_issue11_my_room_visit_layout_character_mascot_and_restart(pool: Pg
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12441,6 +12464,7 @@ async fn game_issue11_my_room_visit_layout_character_mascot_and_restart(pool: Pg
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12541,6 +12565,7 @@ async fn game_issue23_topology_utility_opcodes_work_over_encrypted_tcp(pool: PgP
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12753,6 +12778,7 @@ fn character_stat_service_with(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13307,6 +13333,7 @@ async fn game_retail_caddie_parts_and_holiday_equip(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13813,6 +13840,7 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14177,6 +14205,7 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14667,6 +14696,7 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic_on(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14921,6 +14951,7 @@ async fn game_retail_third_caddie_card_slot_needs_a_worn_part_that_opens_it(pool
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15047,6 +15078,7 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist_on(pool: PgPool, 
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15259,6 +15291,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members_on(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15406,6 +15439,7 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_on(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15582,6 +15616,7 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card_on(
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15835,6 +15870,7 @@ async fn game_retail_shop_sells_characters_and_sets(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16024,6 +16060,7 @@ async fn game_retail_papel_shuffle_and_big_papel_pay_draw_and_grant_once(pool: P
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16201,6 +16238,7 @@ async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16380,6 +16418,7 @@ async fn game_retail_club_set_stats_upgrade_to_the_catalog_ceiling(pool: PgPool)
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16544,6 +16583,7 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16695,6 +16735,7 @@ async fn game_retail_box_open_spends_box_and_key_and_mails_the_prize_once(pool: 
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16917,6 +16958,7 @@ async fn game_retail_club_workshop_level_up_cycle(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17132,6 +17174,7 @@ async fn game_retail_club_workshop_rank_up(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17358,6 +17401,7 @@ async fn game_retail_club_workshop_tools(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17890,6 +17934,7 @@ async fn game_retail_mastery_slots_unlock_from_the_catalog(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -18067,6 +18112,7 @@ async fn game_retail_legacy_tiki_shop_trades_both_ways(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -18266,6 +18312,7 @@ async fn game_retail_tiki_recycle_mints_points_from_mileage(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -19039,6 +19086,7 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )

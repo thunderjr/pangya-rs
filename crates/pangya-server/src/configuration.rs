@@ -145,6 +145,7 @@ section_default!(GameSection {
     enabled: bool = false,
     retail_bootstrap: bool = false,
     allow_solo_tourney: bool = false,
+    client_utc_offset_minutes: i16 = 0,
     bind: String = "127.0.0.1:20201".to_owned(),
     advertise: String = "127.0.0.1:20201".to_owned(),
     id: u16 = 1,
@@ -409,6 +410,9 @@ pub struct AppConfig {
     pub retail_bootstrap: bool,
     /// Lets a lone tournament master start with the room chat command `!start`.
     pub allow_solo_tourney: bool,
+    /// The players' clock, minutes from UTC, for the wall-clock times the client compares
+    /// with its own.
+    pub client_utc_offset_minutes: i16,
     /// The `retail-v1` reward bounds and rates, when retail matches settle under it.
     pub retail_rewards: Option<pangya_game::RetailRewardConfig>,
     /// Admin HTTP listener.
@@ -1763,6 +1767,7 @@ fn validate(
         economy,
         retail_bootstrap: raw.game.retail_bootstrap,
         allow_solo_tourney: raw.game.allow_solo_tourney,
+        client_utc_offset_minutes: raw.game.client_utc_offset_minutes,
         retail_rewards: (raw.game.retail_bootstrap && raw.game.rewards.enabled).then_some(
             pangya_game::RetailRewardConfig {
                 max_pang_per_sync: raw.game.rewards.max_pang_per_sync,

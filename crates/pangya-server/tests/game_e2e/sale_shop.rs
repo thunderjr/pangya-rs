@@ -52,6 +52,7 @@ async fn game_retail_sale_shop_opens_stocks_is_browsed_and_closes(pool: PgPool) 
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -211,6 +212,7 @@ async fn game_retail_sale_shop_purchase_moves_pang_and_item_once(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )

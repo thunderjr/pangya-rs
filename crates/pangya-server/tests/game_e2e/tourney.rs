@@ -54,6 +54,8 @@ fn tourney_service_with(
                 retail_bootstrap: true,
                 retail_rewards,
                 allow_solo_tourney,
+                // The players are three hours behind UTC, as the homelab's are.
+                client_utc_offset_minutes: -180,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -456,6 +458,21 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
         .map(|(_, body)| body.clone())
         .unwrap_or_default();
     assert_eq!(start.len(), 21, "a bare start time: {start:02x?}");
+    // The start is stamped on the players' clock, not UTC (SuperSS `GetLocalTime`): a
+    // tournament client measures its game time against its own.
+    let hour = u16::from_le_bytes([start[13], start[14]]);
+    let local_hour = ((std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        / 3600
+        + 24
+        - 3)
+        % 24) as u16;
+    assert!(
+        hour == local_hour || hour == (local_hour + 1) % 24,
+        "start hour {hour} on the players' clock ({local_hour}): {start:02x?}"
+    );
     assert_eq!(
         &start[..5],
         &[0x04, 1, 0, 0, 0],
