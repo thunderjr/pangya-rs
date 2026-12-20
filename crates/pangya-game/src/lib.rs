@@ -165,7 +165,7 @@ use pangya_protocol::{
     RetailRoomInviteInfo, RetailRoomInviteInfoResponse, RetailRoomInviteNotification,
     RetailRoomInviteResponse, RetailRoomJoin, RetailRoomJoinResult, RetailRoomKick,
     RetailRoomLeave, RetailRoomList, RetailRoomPlayer, RetailRoomResync, RetailRoomSettingChange,
-    RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus, RetailRoomType,
+    RetailRoomSettingsUpdate, RetailRoomState, RetailRoomStatus, RetailRoomTrophy, RetailRoomType,
     RetailScratchyOpen, RetailScratchyOpened, RetailScratchyPlay, RetailScratchyPlayed,
     RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused, RetailSelectChannel,
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
@@ -926,6 +926,9 @@ struct ConnectionMatchContext {
     /// A practice card moved to its next hole and the client is loading it: the hole's
     /// introduction waits for that load's `0x0011`.
     solo_intro_pending: bool,
+    /// A tournament card's game data, held from the start until the client sends its
+    /// equipment (`0x000c`), as SuperSS's `room::startGame` does.
+    tourney_intro: Option<(Vec<MemberSnapshot>, RetailHoleIntro)>,
     /// Weather and wind for the hole being loaded, withheld until the room actor hands out
     /// the first turn.
     ///
@@ -2829,7 +2832,21 @@ where
                                 if (frame.opcode == RETAIL_C2S_EQUIPMENT_LOBBY && state != GameState::InChannel)
                                     || (frame.opcode == RETAIL_C2S_EQUIPMENT_ROOM && state != GameState::InRoom)
                                 {
-                                    break Err(GameRuntimeError::Protocol);
+                                    // A change from the wrong place (the lobby's `0x000b` sent
+                                    // while the session is still settling out of a room) is
+                                    // refused like any other, not a reason to disconnect.
+                                    tracing::warn!(
+                                        opcode = frame.opcode,
+                                        ?state,
+                                        "retail equipment change outside its place refused"
+                                    );
+                                    if let Err(error) = self
+                                        .send(&mut framed, &RetailEquipmentAnnounceRefused { error: 1 })
+                                        .await
+                                    {
+                                        break Err(error);
+                                    }
+                                    continue;
                                 }
                                 // Scoped to this connection like 0x0020: a body alone would
                                 // map one character change to the same durable operation
@@ -6739,39 +6756,67 @@ where
                             begin.config(),
                         )
                         .await;
-                    match_context.atmosphere = Some(
-                        self.send_retail_hole_intro(
-                            framed,
-                            connection_id,
-                            &roster,
-                            RetailHoleIntro {
-                                course_id: begin.config().course_id().get(),
-                                hole_count: begin.config().hole_count(),
-                                hole_mode: begin.config().hole_mode(),
-                                seed: begin.seed(),
-                                wind_range: self.retail_wind_range(connection_id).await,
-                                wind_card: cards::WindCard::None,
-                                shot_timer: RETAIL_SOLO_SHOT_TIMER,
-                                game_timer: RETAIL_SOLO_GAME_TIMER,
-                                room_ui_type: if match_context.tourney.is_some() {
-                                    tourney::TOURNEY_MODE
-                                } else {
-                                    0
-                                },
-                                grand_prix: match_context
-                                    .grand_prix
-                                    .as_ref()
-                                    .map(GrandPrixMatch::announcement),
-                            },
-                        )
-                        .await?,
-                    );
-                    // The card is read once the intro is out, so the loading screen is not held
-                    // up; the wind it calms is sent only after every player has loaded.
-                    let wind_card = self.retail_wind_card(connection_id).await;
-                    if let Some(atmosphere) = match_context.atmosphere.as_mut() {
-                        atmosphere.wind_card = wind_card;
+                    let tournament = match_context.tourney.is_some();
+                    // A tournament plays on the room's own clock, with no per-shot timer
+                    // (SuperSS `TourneyBase::startTime`, luismk `TourneyBase.cs:2078`), and
+                    // under the room's trophy.
+                    let (shot_timer, game_timer, trophy) = if tournament {
+                        let game_timer = match self
+                            .lobby
+                            .route(connection_id, LobbyRoomCommand::GetState)
+                            .await
+                        {
+                            Ok(LobbyRouteResult::Snapshot(snapshot)) => {
+                                snapshot.summary().profile().game_timer_ms
+                            }
+                            _ => 0,
+                        };
+                        let game_timer = if game_timer == 0 {
+                            RETAIL_SOLO_GAME_TIMER
+                        } else {
+                            Duration::from_millis(u64::from(game_timer))
+                        };
+                        (Duration::ZERO, game_timer, tourney_trophy(&roster))
+                    } else {
+                        (RETAIL_SOLO_SHOT_TIMER, RETAIL_SOLO_GAME_TIMER, 0)
+                    };
+                    let intro = RetailHoleIntro {
+                        course_id: begin.config().course_id().get(),
+                        hole_count: begin.config().hole_count(),
+                        hole_mode: begin.config().hole_mode(),
+                        seed: begin.seed(),
+                        wind_range: self.retail_wind_range(connection_id).await,
+                        wind_card: cards::WindCard::None,
+                        shot_timer,
+                        game_timer,
+                        room_ui_type: if tournament { tourney::TOURNEY_MODE } else { 0 },
+                        trophy,
+                        grand_prix: match_context
+                            .grand_prix
+                            .as_ref()
+                            .map(GrandPrixMatch::announcement),
+                    };
+                    if tournament {
+                        // SuperSS and luismk open a tournament with the trophy and the three
+                        // opening frames only, and send the game data once the client answers
+                        // with its equipment (`0x000c`), `room.cpp:3756-3770` then
+                        // `tourney_base.cpp:64-105`. Sent at once, the client takes it for a
+                        // game already running and stays on the room's standings.
+                        self.send(framed, &RetailRoomTrophy { trophy }).await?;
+                        self.send(framed, &RetailMatchOpen).await?;
+                        self.send(framed, &RetailMatchOpenAck).await?;
+                        self.send(framed, &RetailPangRate::default()).await?;
+                        match_context.tourney_intro = Some((roster, intro));
+                        return Ok(RoomEventEffect::EnterLoading);
                     }
+                    self.send_retail_card_intro(
+                        framed,
+                        connection_id,
+                        match_context,
+                        &roster,
+                        intro,
+                    )
+                    .await?;
                     return Ok(RoomEventEffect::EnterLoading);
                 }
                 RoomEvent::SoloPhase { phase, .. } => {
@@ -6916,6 +6961,7 @@ where
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
                                 room_ui_type: 0,
+                                trophy: 0,
                                 grand_prix: None,
                             },
                         )
@@ -8382,6 +8428,7 @@ where
             shot_timer,
             game_timer,
             room_ui_type,
+            trophy,
             grand_prix,
         } = hole;
         let millis = |duration: Duration| {
@@ -8439,9 +8486,14 @@ where
             self.send(framed, &RetailGrandPrixRoomRefused { code: 0 })
                 .await?;
         }
-        self.send(framed, &RetailMatchOpen).await?;
-        self.send(framed, &RetailMatchOpenAck).await?;
-        self.send(framed, &RetailPangRate::default()).await?;
+        let tournament = room_ui_type == tourney::TOURNEY_MODE;
+        // A tournament's opening frames went out at the start; the rest waits for the
+        // client's equipment (see `begin_retail_tourney_intro`).
+        if !tournament {
+            self.send(framed, &RetailMatchOpen).await?;
+            self.send(framed, &RetailMatchOpenAck).await?;
+            self.send(framed, &RetailPangRate::default()).await?;
+        }
         let seats: Vec<_> = roster
             .iter()
             .enumerate()
@@ -8453,7 +8505,7 @@ where
         // (SuperSS `TourneyBase::sendInitialData`, `GAME/tourney_base.cpp:84-92`); a roster
         // starts a versus game, which in a tournament room leaves the player on the
         // standings screen instead of the course.
-        if room_ui_type == tourney::TOURNEY_MODE {
+        if tournament {
             self.send(
                 framed,
                 &RetailMatchStart::TimeOnly {
@@ -8501,6 +8553,7 @@ where
                 room_ui_type,
                 hole_mode,
                 hole_count,
+                trophy,
                 shot_timer_ms: millis(shot_timer)?,
                 game_timer_ms: millis(game_timer)?,
                 holes: Self::retail_hole_order(course_id, hole_count, hole_mode)
@@ -8521,11 +8574,13 @@ where
         self.send(framed, &RetailMascotSeed::default()).await?;
         // The census modification that closes the start sequence. `SuperSS-Dev`
         // (`GAME/room.cpp` `room::startGame`) sends exactly this for a stroke or match room,
-        // right after the initial data, addressed to the player who started.
-        if let Some((slot, member)) = roster
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.connection_id() == connection_id)
+        // right after the initial data, addressed to the player who started. A tournament
+        // sends none (`room.cpp:5012-5015`, luismk `Room.cs:6318`).
+        if !tournament
+            && let Some((slot, member)) = roster
+                .iter()
+                .enumerate()
+                .find(|(_, member)| member.connection_id() == connection_id)
         {
             self.send(
                 framed,
@@ -8539,6 +8594,28 @@ where
             wind_range,
             wind_card,
         })
+    }
+
+    /// Sends a solo card's game data and keeps its hole atmosphere for the first hole.
+    async fn send_retail_card_intro(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        connection_id: PlayerConnectionId,
+        match_context: &mut ConnectionMatchContext,
+        roster: &[MemberSnapshot],
+        intro: RetailHoleIntro,
+    ) -> Result<(), GameRuntimeError> {
+        match_context.atmosphere = Some(
+            self.send_retail_hole_intro(framed, connection_id, roster, intro)
+                .await?,
+        );
+        // The card is read once the intro is out, so the loading screen is not held up; the
+        // wind it calms is sent only after every player has loaded.
+        let wind_card = self.retail_wind_card(connection_id).await;
+        if let Some(atmosphere) = match_context.atmosphere.as_mut() {
+            atmosphere.wind_card = wind_card;
+        }
+        Ok(())
     }
 
     /// Sends the three voice and effect rate tables that follow `0x0053`.
@@ -9594,6 +9671,26 @@ where
             return self
                 .start_retail_tourney(identity, snapshot.summary().profile())
                 .await;
+        }
+        // A tournament card's game data goes out once the client sends the equipment it takes
+        // into the hole, as SuperSS's `room::startGame` does on `0x000c` (`room.cpp:3239`,
+        // `:5002-5015`).
+        if state == GameState::InMatchLoading
+            && matches!(
+                opcode,
+                RETAIL_C2S_EQUIPMENT_ROOM | RETAIL_C2S_EQUIPMENT_LOBBY
+            )
+            && let Some((roster, intro)) = match_context.tourney_intro.take()
+        {
+            self.send_retail_card_intro(
+                framed,
+                identity.connection_id,
+                match_context,
+                &roster,
+                intro,
+            )
+            .await?;
+            return Ok(state);
         }
         if opcode == RetailShotEndLocation::OPCODE {
             self.handle_retail_shot_end_location(identity, match_context, payload)
@@ -17921,6 +18018,23 @@ const fn protocol_abort_reason(reason: MatchAbortReason) -> ProtocolMatchAbortRe
     }
 }
 
+/// A tournament room's trophy from its members' levels, SuperSS `room::updateTrofel`
+/// (`GAME/room.cpp:5712-5750`) and `STDA_MAKE_TROFEL` (`TYPE/game_type.hpp:54,76`): the
+/// trophy family (`iff::MATCH`, 44) with the members' average level, capped at 60, in fifths.
+fn tourney_trophy(roster: &[MemberSnapshot]) -> u32 {
+    const TROPHY_FAMILY: u32 = 44;
+    let members = u32::try_from(roster.len()).unwrap_or(u32::MAX);
+    if members == 0 {
+        return 0;
+    }
+    let sum: u32 = roster
+        .iter()
+        .map(|member| u32::from(member.card().level().level.min(61)).saturating_sub(1))
+        .sum();
+    let rounded = sum + (5 - sum % 5) - 5;
+    (TROPHY_FAMILY << 26) | ((rounded / members / 5) << 16)
+}
+
 /// Everything about the hole a retail client is about to load, other than who is in it.
 #[derive(Clone, Debug)]
 struct RetailHoleIntro {
@@ -17936,6 +18050,8 @@ struct RetailHoleIntro {
     /// tournament type for a tournament card, which the client plays as a tournament; 0 for
     /// the stroke and practice paths, as before.
     room_ui_type: u8,
+    /// The room's trophy, sent in `0x0052`; zero outside a tournament.
+    trophy: u32,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
     /// roster is followed by this field (`0x0256`).
     grand_prix: Option<RetailGrandPrixBots>,

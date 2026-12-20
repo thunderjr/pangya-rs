@@ -95,8 +95,10 @@ async fn start_tourney(players: &mut [Player]) {
     }
     let host = &mut players[0];
     send_packet(&mut host.stream, host.key, 4, 0x000e, &0_u32.to_le_bytes()).await;
-    // Every member begins its own card: each one is introduced to the course.
+    // Every member begins its own card: each one is opened, then introduced to the course once
+    // it sends its equipment.
     for player in players.iter_mut() {
+        open_tourney_card(player).await;
         let opcodes = receive_opcodes_with(&mut player.stream, player.key, &[0x0076, 0x0052]).await;
         assert!(
             opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
@@ -342,6 +344,27 @@ async fn game_retail_tournament_plays_on_without_a_player_who_leaves(pool: PgPoo
 }
 
 /// Creates a one-hole tournament room for its master alone.
+/// Receives a tournament card's opening frames (trophy, the start pair and the Pang rate,
+/// and none of the game data), then answers with the equipment the client takes into the
+/// hole, which is what releases the game data (SuperSS `room::startGame`).
+async fn open_tourney_card(player: &mut Player) -> Vec<u16> {
+    let opening = receive_opcodes_with(&mut player.stream, player.key, &[0x0077]).await;
+    assert!(
+        [0x0097, 0x0230, 0x0231, 0x0077]
+            .iter()
+            .all(|opcode| opening.contains(opcode)),
+        "the tournament opens: {opening:04x?}"
+    );
+    assert!(
+        !opening.contains(&0x0076) && !opening.contains(&0x0052),
+        "the game data waits for the client's equipment: {opening:04x?}"
+    );
+    let mut equipment = vec![7_u8];
+    equipment.extend_from_slice(&[0; 16]);
+    send_packet(&mut player.stream, player.key, 4, 0x000c, &equipment).await;
+    opening
+}
+
 async fn create_solo_room(player: &mut Player) {
     let mut create = pangya_protocol::PacketWriter::default();
     create.u8(0);
@@ -401,11 +424,30 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
     let player = &mut players[0];
     create_solo_room(player).await;
     send_room_chat(player, b"NSoloCup", b"!start").await;
+    let opening = open_tourney_card(player).await;
+    assert!(
+        !opening.contains(&0x0040),
+        "the command is not echoed as chat"
+    );
     let frames = receive_frames_until(&mut player.stream, player.key, |frames| {
         frames.iter().any(|(opcode, _)| *opcode == 0x0052)
     })
     .await;
     let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+    // The plan carries the room's trophy (family 44, the level in fifths) and the room's
+    // own game clock with no per-shot timer.
+    let plan = frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0052)
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    let trophy = u32::from_le_bytes(plan[4..8].try_into().unwrap_or_default());
+    assert_eq!(trophy >> 26, 44, "a tournament trophy: {trophy:#x}");
+    assert_eq!(&plan[8..12], &[0, 0, 0, 0], "no per-shot timer");
+    assert!(
+        !opcodes.contains(&0x0048),
+        "no census update at a tournament start: {opcodes:04x?}"
+    );
     // The game-start frame names a tournament (type 4, then 1 and the start time), not a
     // versus roster, or the client stays on the room's standings screen.
     let start = frames
@@ -422,10 +464,6 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
     assert!(
         opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
         "the card is introduced: {opcodes:04x?}"
-    );
-    assert!(
-        !opcodes.contains(&0x0040),
-        "the command is not echoed as chat"
     );
     send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
     let intro = drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
