@@ -73,7 +73,7 @@ const SECRET: &str = "0123456789abcdef0123456789abcdef";
 /// Generous packet deadline for ordinary E2E assertions. Timeout-path tests use their own short
 /// product deadlines, so a missing expected packet fails deterministically instead of hanging.
 /// Frames the retail bootstrap emits before the client is in the lobby.
-const RETAIL_BOOTSTRAP_FRAMES: usize = 17;
+const RETAIL_BOOTSTRAP_FRAMES: usize = 18;
 
 const E2E_RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -6612,13 +6612,13 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     assert_eq!(
         opcodes,
         vec![
-            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0072, 0x0073, 0x004d, 0x0131, 0x021d,
-            0x021e, 0x0138, 0x0136, 0x0137, 0x0095, 0x0096
+            0x0044, 0x0044, 0x0044, 0x0044, 0x0070, 0x0071, 0x0073, 0x00e1, 0x0072, 0x004d, 0x0131,
+            0x021d, 0x021e, 0x0138, 0x0136, 0x0137, 0x0095, 0x0096
         ]
     );
     // Every U.S. course's Treasure Hunter point, all full (issues #5/#90; PacketDoc
     // `server/0131.ksy`).
-    let courses = &seen[9].1;
+    let courses = &seen[10].1;
     assert_eq!(courses[..2], [1, 21]);
     assert_eq!(courses.len(), 2 + 21 * 5);
     assert!(
@@ -6630,12 +6630,12 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
     );
     // This catalog ships no Achievement.iff and the player has no quests yet: each list is one
     // packet with nothing pending (PacketDoc `server/021d.ksy`, `021e.ksy`).
-    assert_eq!(seen[10].1, vec![0; 12]);
     assert_eq!(seen[11].1, vec![0; 12]);
+    assert_eq!(seen[12].1, vec![0; 12]);
     // Card Holic (issue #5): no cards owned, so an empty inventory and an empty equipped list.
-    assert_eq!(seen[12].1, vec![0, 0, 0, 0, 0, 0]);
-    assert!(seen[13].1.is_empty());
-    assert_eq!(seen[14].1, vec![0, 0]);
+    assert_eq!(seen[13].1, vec![0, 0, 0, 0, 0, 0]);
+    assert!(seen[14].1.is_empty());
+    assert_eq!(seen[15].1, vec![0, 0]);
 
     // The three control frames are progress ticks 0..2.
     for (index, expected) in [0_u8, 1, 2].into_iter().enumerate() {
@@ -6661,9 +6661,12 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
 
     // The caddie container is empty but must still arrive.
     assert_eq!(seen[5].1, vec![0, 0, 0, 0]);
+    // No mascots: an empty `0x00e1` list, then the equipment naming no mascot.
+    assert_eq!(seen[7].1, vec![0]);
+    assert_eq!(&seen[8].1[104..108], &[0; 4]);
 
     // The channel list advertises exactly one channel with a zero-padded name.
-    let channels = &seen[8].1;
+    let channels = &seen[9].1;
     assert_eq!(channels[0], 1);
     assert_eq!(&channels[1..10], b"pangya-rs");
     assert_eq!(channels[10], 0);
@@ -18349,6 +18352,149 @@ async fn game_retail_owned_rings_persist_in_the_aux_slots(pool: PgPool) {
             .await
             .expect("count");
     assert_eq!(count, 1, "a refused block leaves the worn rings alone");
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// An equipped mascot survives login (issue #202). An admin (the builder's own storage call)
+/// equips a mascot; login lists it in `0x00e1`, names it in the `0x0072` mascot word and the
+/// handover, and the client's post-login `0x0020` `Mascot` echo of that id keeps it equipped.
+/// Login used to send mascot 0, so the client echoed `Mascot(0)` and took the mascot off.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_login_projects_the_equipped_mascot_so_the_echo_keeps_it(pool: PgPool) {
+    const MASCOT_TYPE: i64 = 0x4000_0001;
+    // The synthetic catalog has no `Mascot.iff`, and login refuses a row it cannot classify, so
+    // this one carries the starter kit plus one mascot.
+    let base = std::env::temp_dir().join(format!("pangya-e2e-mascot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("temp");
+    let priced = |type_id: u32, size: usize, price: u32| {
+        let mut record = vec![0_u8; size];
+        record[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        record[4..8].copy_from_slice(&type_id.to_le_bytes());
+        record[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&price.to_le_bytes());
+        record[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        record
+    };
+    let mut manifest = String::from("manifest_version = 3\n\n");
+    let mut table = |file: &str, kind: &str, size: usize, records: &[Vec<u8>]| {
+        manifest += &stat_client_table(&base, file, kind, size, records);
+    };
+    table(
+        "character.bin",
+        "character",
+        396,
+        &[priced(0x0400_0000, 396, 10)],
+    );
+    table(
+        "club_set.bin",
+        "club_set",
+        236,
+        &[priced(0x1000_0000, 236, 0)],
+    );
+    table("ball.bin", "ball", 208, &[priced(0x1400_0000, 208, 0)]);
+    table(
+        "item.bin",
+        "consumable",
+        208,
+        &[priced(0x1800_0025, 208, 0)],
+    );
+    table(
+        "mascot.bin",
+        "mascot",
+        284,
+        &[priced(u32::try_from(MASCOT_TYPE).expect("type"), 284, 10)],
+    );
+    std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
+    let catalog =
+        Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("mascot catalog");
+    std::fs::remove_dir_all(&base).expect("cleanup");
+
+    let account = create_account(&pool, "MascotKeeper", 0, 0x1000_0000).await;
+    let account_id = account.account.id.get();
+    let mascot_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.mascot', 1, 'mascot') RETURNING id",
+    )
+    .bind(account_id)
+    .bind(MASCOT_TYPE)
+    .fetch_one(&pool)
+    .await
+    .expect("mascot");
+    let mascot_uid = u32::try_from(mascot_id).expect("mascot id");
+    PgRepository::new(pool.clone())
+        .update_retail_equipment(
+            account.account.id,
+            pangya_domain::EconomyOperationId::new(uuid::Uuid::new_v4()),
+            account.equipment.version,
+            pangya_domain::RetailEquipmentChange::Mascot(mascot_uid),
+        )
+        .await
+        .expect("admin equips the mascot");
+    sqlx::query(
+        "INSERT INTO mascot_messages (account_id, inventory_item_id, message) VALUES ($1, $2, 'hi')",
+    )
+    .bind(account_id)
+    .bind(mascot_id)
+    .execute(&pool)
+    .await
+    .expect("mascot message");
+
+    let service =
+        retail_economy_service_with_catalog(pool.clone(), Arc::new(M2Metrics::default()), catalog);
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, frames) =
+        retail_login_frames(&pool, address, account.account.id, "MascotKeeper").await;
+    let position = |wanted: u16| {
+        frames
+            .iter()
+            .position(|(opcode, _)| *opcode == wanted)
+            .unwrap_or_else(|| panic!("no {wanted:#06x} at login"))
+    };
+    assert!(
+        position(0x0073) < position(0x00e1) && position(0x00e1) < position(0x0072),
+        "warehouse, mascots, then equipment, as SuperSS-Dev sends them"
+    );
+    let list = &frames[position(0x00e1)].1;
+    assert_eq!(list.len(), 1 + pangya_protocol::RETAIL_MASCOT_INFO_BYTES);
+    assert_eq!(list[0], 1, "one owned mascot");
+    assert_eq!(&list[1..5], &mascot_uid.to_le_bytes());
+    assert_eq!(
+        &list[5..9],
+        &u32::try_from(MASCOT_TYPE).expect("type").to_le_bytes()
+    );
+    assert_eq!(&list[14..16], b"hi", "the equipped mascot's message");
+    let equipment = &frames[position(0x0072)].1;
+    assert_eq!(
+        &equipment[104..108],
+        &mascot_uid.to_le_bytes(),
+        "UserEquip::mascot_id names the equipped mascot"
+    );
+    let mascot_type = u32::try_from(MASCOT_TYPE).expect("type").to_le_bytes();
+    assert!(
+        frames
+            .iter()
+            .filter(|(opcode, _)| *opcode == 0x0073)
+            .all(|(_, body)| !body.windows(4).any(|word| word == mascot_type)),
+        "the mascot is not also a warehouse row"
+    );
+    // The client's echo of what it was told: the same mascot stays on.
+    let mut echo = vec![8_u8];
+    echo.extend_from_slice(&mascot_uid.to_le_bytes());
+    send_packet(&mut stream, key, 3, 0x0020, &echo).await;
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, &ack[0..2]), (0x006b, &[4_u8, 8][..]));
+    let equipped: Option<i64> = sqlx::query_scalar(
+        "SELECT inventory_item_id FROM player_equipment_slots \
+         WHERE account_id = $1 AND slot_family = 'mascot'",
+    )
+    .bind(account_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("mascot slot");
+    assert_eq!(equipped, Some(mascot_id), "the mascot is still equipped");
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());

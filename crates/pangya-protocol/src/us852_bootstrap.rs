@@ -237,6 +237,10 @@ pub struct RetailEquipment {
     pub decoration_slots: [u32; 6],
     /// Proven catalog ids for portrait decoration and cut-in fields.
     pub decoration_iff_ids: [u32; 6],
+    /// Equipped mascot's inventory id, `0` for none: SuperSS-Dev `UserEquip::mascot_id`
+    /// (`Game Server/TYPE/pangya_game_st.h:1013`). Sending `0` for an equipped mascot makes the
+    /// client echo `0x0020` `Mascot(0)` back, which takes it off.
+    pub mascot_uid: u32,
     /// Opaque furniture fields retained as zero because no durable projection exists.
     pub furniture_ids: [u32; 2],
 }
@@ -256,7 +260,7 @@ impl RetailEquipment {
         for id in self.decoration_iff_ids {
             writer.u32_le(id);
         }
-        writer.u32_le(0); // PacketDoc unknown_user_equipment_data_b
+        writer.u32_le(self.mascot_uid);
         for id in self.furniture_ids {
             writer.u32_le(id);
         }
@@ -273,6 +277,78 @@ impl EncodePacket for RetailEquipment {
     ) -> Result<(), PacketEncodeError> {
         check_encode_profile(profile)?;
         self.encode_body(writer);
+        Ok(())
+    }
+}
+
+/// Exact wire width of one packed `MascotInfo`.
+pub const RETAIL_MASCOT_INFO_BYTES: usize = 62;
+
+/// One owned mascot as SuperSS-Dev's packed `MascotInfo` (`Game Server/TYPE/pangya_game_st.h:1171`):
+/// id, catalog id, level, experience, a thirty-byte message, a type (`1` for a timed mascot), the
+/// end date as `SYSTEMTIME`, and a flag. All zero is the "no mascot" record.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailMascotInfo {
+    /// Inventory id; the client addresses the mascot by this in `0x0020` `Mascot`.
+    pub uid: u32,
+    /// Catalog id from `Mascot.iff`.
+    pub iff_id: u32,
+    /// Message shown over the mascot, at most thirty bytes.
+    pub message: Vec<u8>,
+    /// End of a timed mascot, Unix seconds; `None` for a permanent one.
+    pub ends_at: Option<i64>,
+}
+
+impl RetailMascotInfo {
+    pub(crate) fn encode_body(&self, writer: &mut PacketWriter) -> Result<(), PacketEncodeError> {
+        writer.u32_le(self.uid);
+        writer.u32_le(self.iff_id);
+        writer.u8(0); // level
+        writer.u32_le(0); // experience
+        writer.fixed_nul(&self.message, 30)?;
+        match self.ends_at {
+            Some(ends_at) => {
+                writer.u16_le(1);
+                writer.bytes(&packed_system_time(ends_at, 0));
+            }
+            None => {
+                writer.u16_le(0);
+                writer.bytes(&[0; 16]);
+            }
+        }
+        writer.u8(0); // flag
+        Ok(())
+    }
+}
+
+/// The player's owned mascots, server opcode `0x00e1`: a `u8` count and that many packed
+/// `MascotInfo` records. SuperSS-Dev sends it at login between the warehouse (`0x0073`) and the
+/// equipment (`0x0072`) (`GAME/login_task.cpp:129-140`, `pacote0E1`), and keeps mascots out of
+/// the warehouse list: this is the client's only mascot inventory.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetailMascotList {
+    /// Owned mascots, at most 255.
+    pub mascots: Vec<RetailMascotInfo>,
+}
+
+impl EncodePacket for RetailMascotList {
+    const OPCODE: u16 = 0x00e1;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = u8::try_from(self.mascots.len()).map_err(|_| PacketEncodeError::Limit {
+            field: "mascots",
+            actual: self.mascots.len(),
+            maximum: usize::from(u8::MAX),
+        })?;
+        writer.u8(count);
+        for mascot in &self.mascots {
+            mascot.encode_body(writer)?;
+        }
         Ok(())
     }
 }
@@ -648,6 +724,7 @@ mod tests {
             item_iff_ids: [0; EQUIPPED_ITEM_SLOTS],
             decoration_slots: [0; 6],
             decoration_iff_ids: [0; 6],
+            mascot_uid: 0,
             furniture_ids: [0; 2],
         };
         let payload = encode_packet_payload(&equipment, &profile()).expect("encode");
@@ -657,6 +734,60 @@ mod tests {
         assert_eq!(payload.len(), (4 + EQUIPPED_ITEM_SLOTS + 15) * 4);
         assert_eq!(payload.len(), 116);
         assert_eq!(&payload[12..16], &0x1400_0000_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn equipment_carries_the_mascot_and_the_mascot_list_packs_62_byte_records() {
+        let equipment = RetailEquipment {
+            caddie_uid: 0,
+            character_uid: 2,
+            club_set_uid: 3,
+            comet_iff_id: 0,
+            item_iff_ids: [0; EQUIPPED_ITEM_SLOTS],
+            decoration_slots: [0; 6],
+            decoration_iff_ids: [0; 6],
+            mascot_uid: 77,
+            furniture_ids: [0; 2],
+        };
+        let payload = encode_packet_payload(&equipment, &profile()).expect("encode");
+        // `UserEquip`: four ids, ten items, six skin ids, six skin types, then `mascot_id`.
+        assert_eq!(&payload[104..108], &77_u32.to_le_bytes());
+
+        let list = RetailMascotList {
+            mascots: vec![
+                RetailMascotInfo {
+                    uid: 77,
+                    iff_id: 0x4000_0001,
+                    message: b"hi".to_vec(),
+                    ends_at: None,
+                },
+                RetailMascotInfo {
+                    uid: 78,
+                    iff_id: 0x4000_0002,
+                    message: Vec::new(),
+                    ends_at: Some(0),
+                },
+            ],
+        };
+        let payload = encode_packet_payload(&list, &profile()).expect("encode list");
+        assert_eq!(payload.len(), 1 + 2 * RETAIL_MASCOT_INFO_BYTES);
+        assert_eq!(payload[0], 2);
+        assert_eq!(&payload[1..5], &77_u32.to_le_bytes());
+        assert_eq!(&payload[5..9], &0x4000_0001_u32.to_le_bytes());
+        assert_eq!(&payload[14..16], b"hi");
+        assert_eq!(
+            &payload[1 + 43..1 + 45],
+            &[0, 0],
+            "a permanent mascot is type 0"
+        );
+        let second = 1 + RETAIL_MASCOT_INFO_BYTES;
+        assert_eq!(&payload[second..second + 4], &78_u32.to_le_bytes());
+        assert_eq!(
+            &payload[second + 43..second + 45],
+            &[1, 0],
+            "a timed mascot is type 1"
+        );
+        assert_eq!(&payload[second + 45..second + 47], &1970_u16.to_le_bytes());
     }
 
     #[test]
@@ -781,6 +912,7 @@ mod tests {
                 item_iff_ids: [0; EQUIPPED_ITEM_SLOTS],
                 decoration_slots: [0; 6],
                 decoration_iff_ids: [0; 6],
+                mascot_uid: 0,
                 furniture_ids: [0; 2],
             },
             character: RetailCharacter {
@@ -795,6 +927,7 @@ mod tests {
                 cards: [0; crate::CHARACTER_CARDS],
             },
             caddie: RetailCaddie::default(),
+            mascot: RetailMascotInfo::default(),
             club_set_iff_id: 0x1000_0000,
         }
     }
@@ -1431,6 +1564,8 @@ pub struct RetailPlayerData {
     pub character: RetailCharacter,
     /// Equipped caddie.
     pub caddie: RetailCaddie,
+    /// Equipped mascot, all zero for none (SuperSS-Dev `principal`, `packet_func_sv.cpp:6237`).
+    pub mascot: RetailMascotInfo,
     /// Catalog id of the equipped club set.
     ///
     /// The client resolves the club models from this, not from the inventory id beside it. A
@@ -1475,14 +1610,7 @@ impl RetailPlayerData {
         // 62-byte `user_entry_unknown_e`, and SuperSS-Dev's packed `MascotInfo`. Omitting it
         // makes the first player look plausible but starts every later roster entry sixteen
         // bytes early, so the client never constructs the second player's model.
-        writer.u32_le(0);
-        writer.u32_le(0);
-        writer.u8(0);
-        writer.u32_le(0);
-        writer.bytes(&[0; 30]);
-        writer.u16_le(0);
-        writer.bytes(&[0; 16]);
-        writer.u8(0);
+        self.mascot.encode_body(writer)?;
         Ok(())
     }
 }
