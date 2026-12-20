@@ -110,6 +110,10 @@ pub(crate) struct DerivedBody {
     spin_slot: Option<i64>,
     curve_slot: Option<i64>,
     extra_power: ExtraPowerBody,
+    /// Each club's full-gauge yards with no, one and two power shots (`crate::ranges`), from
+    /// `power_slot` and the extra power. `null` when either is unknown. A ring whose bonus needs
+    /// its switch (`aux_conditional`) is left out.
+    club_ranges: Option<Vec<crate::ranges::ClubRange>>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -370,9 +374,22 @@ pub(crate) fn derive(catalog: Option<&Catalog>, inputs: &LoadoutInputs) -> Deriv
         "club_set_stats",
     ]);
     let power_known = slots_known && !missing.any(&["special_cards"]);
+    let club_ranges = match (
+        power_known,
+        extra.aux,
+        extra.mascot,
+        extra.card,
+        extra.ps_card,
+    ) {
+        (true, Some(aux), Some(mascot), Some(card), Some(ps_card)) => Some(
+            crate::ranges::club_ranges(slots[POWER], aux + mascot + card, ps_card),
+        ),
+        _ => None,
+    };
     DerivedBody {
         complete: missing.0.is_empty(),
         missing: missing.0,
+        club_ranges,
         power_slot: power_known.then_some(slots[POWER]),
         spin_slot: slots_known.then_some(slots[SPIN]),
         curve_slot: slots_known.then_some(slots[CURVE]),
@@ -727,6 +744,27 @@ mod tests {
     }
 
     #[test]
+    fn the_totals_carry_each_clubs_yards() {
+        let derived = derive(Some(&catalog()), &inputs());
+        let ranges = derived.club_ranges.expect("ranges");
+        // Power slot 25: 1W is 230 + 2 * (25 - 15) + mascot 2 + cards 4, and 4 more yards only
+        // with a power shot.
+        assert_eq!(
+            serde_json::to_value(&ranges[0]).expect("json"),
+            serde_json::json!({
+                "club": "1W", "no_power_shot": 256, "one_power_shot": 270, "two_power_shot": 280
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_power_has_no_yards() {
+        let mut inputs = inputs();
+        inputs.special_cards = None;
+        assert_eq!(derive(Some(&catalog()), &inputs).club_ranges, None);
+    }
+
+    #[test]
     fn character_upgrades_are_capped_by_open_slots() {
         let mut inputs = inputs();
         if let Some(character) = inputs.character.as_mut() {
@@ -815,7 +853,8 @@ mod tests {
                 "extra_power": {
                     "aux": null, "aux_conditional": null, "mascot": null, "card": null,
                     "ps_card": null
-                }
+                },
+                "club_ranges": null
             })
         );
     }
