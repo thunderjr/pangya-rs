@@ -8581,6 +8581,29 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
     );
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x004c);
 
+    // The host is now alone. A kick the room refuses (the departed guest, the host itself, an
+    // id of zero) is dropped without a reply, as the references do, and never closes the
+    // session: a lone master's 0x0026 used to disconnect the client mid-room.
+    for target in [visitor_connection, host_connection, 0] {
+        send_packet(&mut host, host_key, 10, 0x0026, &target.to_le_bytes()).await;
+        assert!(
+            drain_available(&mut host, host_key, Duration::from_millis(250))
+                .await
+                .is_empty(),
+            "a refused kick of {target} has no reply"
+        );
+    }
+    send_packet(&mut host, host_key, 10, 0x001c, &[0, 0]).await;
+    let after_refused_kicks = receive_frames_with(&mut host, host_key, &[0x0048]).await;
+    assert_eq!(
+        after_refused_kicks
+            .iter()
+            .filter(|(opcode, _)| *opcode == 0x0048)
+            .count(),
+        1,
+        "the session survives refused kicks"
+    );
+
     // Repeat-hole has no authoritative semantics in the vendored references. It is a safe
     // deterministic refusal, not a disconnect or a partial room mutation.
     send_packet(&mut host, host_key, 11, 0x000a, &[0xff, 0xff, 1, 11, 1]).await;
