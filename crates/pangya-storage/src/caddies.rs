@@ -8,15 +8,45 @@
 //! account lock.
 
 use super::*;
-use pangya_domain::{CADDIE_EMPLOYMENT_DAYS, CaddieFeeOutcome, InventoryItemId, OwnedCaddie};
+use pangya_domain::{
+    CADDIE_EMPLOYMENT_DAYS, CaddieExperienceGranted, CaddieFeeOutcome, CaddiePartOutcome,
+    CaddiePartPurchase, InventoryItemId, MatchId, OwnedCaddie, ShopCurrency, add_caddie_experience,
+};
 
-type CaddieRow = (i64, i64, bool, Option<DateTime<Utc>>, bool, i16, i64);
+type CaddieRow = (
+    i64,
+    i64,
+    bool,
+    Option<DateTime<Utc>>,
+    bool,
+    i16,
+    i64,
+    Option<i64>,
+    Option<DateTime<Utc>>,
+);
 
 const CADDIE_COLUMNS: &str = "e.inventory_item_id, i.item_type_id, e.monthly, e.employed_until, \
-     e.holiday_notice, e.level, e.experience";
+     e.holiday_notice, e.level, e.experience, e.parts_type_id, e.parts_until";
 
 fn caddie(row: CaddieRow) -> Result<OwnedCaddie, RepositoryError> {
-    let (id, type_id, monthly, employed_until, holiday_notice, level, experience) = row;
+    let (
+        id,
+        type_id,
+        monthly,
+        employed_until,
+        holiday_notice,
+        level,
+        experience,
+        parts_type_id,
+        parts_until,
+    ) = row;
+    let parts = match (parts_type_id, parts_until) {
+        (Some(type_id), Some(until)) => Some((
+            u32::try_from(type_id).map_err(|_| RepositoryError::CorruptData)?,
+            until.into(),
+        )),
+        _ => None,
+    };
     Ok(OwnedCaddie {
         id: InventoryItemId::new(id).map_err(|_| RepositoryError::CorruptData)?,
         type_id: u32::try_from(type_id).map_err(|_| RepositoryError::CorruptData)?,
@@ -25,6 +55,7 @@ fn caddie(row: CaddieRow) -> Result<OwnedCaddie, RepositoryError> {
         holiday_notice,
         level: u8::try_from(level).map_err(|_| RepositoryError::CorruptData)?,
         experience: u32::try_from(experience).map_err(|_| RepositoryError::CorruptData)?,
+        parts,
     })
 }
 
@@ -181,4 +212,231 @@ impl PgRepository {
         .map_err(repository_db_error)?;
         transaction.commit().await.map_err(repository_db_error)
     }
+
+    /// Puts a part on the player's caddie of `caddie_type_id` for the days bought, charging
+    /// first. The same part again adds its days to whatever time it has left; another part
+    /// replaces it, as a caddie wears one (SuperSS `item_manager::addItem`, `CAD_ITEM`,
+    /// `GAME/item_manager.cpp:1044-1098`).
+    pub(crate) async fn buy_caddie_part_inner(
+        &self,
+        request: CaddiePartPurchase,
+    ) -> Result<CaddiePartOutcome, RepositoryError> {
+        let cost = i64::try_from(request.cost).map_err(|_| RepositoryError::CorruptData)?;
+        if cost <= 0 || request.days == 0 {
+            return Ok(CaddiePartOutcome::Insufficient);
+        }
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, request.account_id).await?;
+        if let Some(row) = sqlx::query(
+            "SELECT account_id, caddie_inventory_id, parts_until, pang_after, points_after \
+             FROM caddie_part_purchases WHERE operation_id = $1",
+        )
+        .bind(request.operation_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?
+        {
+            let account: i64 = row.try_get("account_id").map_err(repository_db_error)?;
+            if account != request.account_id.get() {
+                return Err(RepositoryError::CorruptData);
+            }
+            let outcome = bought(
+                row.try_get("caddie_inventory_id")
+                    .map_err(repository_db_error)?,
+                row.try_get("parts_until").map_err(repository_db_error)?,
+                row.try_get("pang_after").map_err(repository_db_error)?,
+                row.try_get("points_after").map_err(repository_db_error)?,
+            )?;
+            transaction.commit().await.map_err(repository_db_error)?;
+            return Ok(outcome);
+        }
+        let caddie_id: Option<i64> = sqlx::query_scalar(
+            "SELECT e.inventory_item_id FROM caddie_employment e \
+             JOIN inventory_items i ON i.account_id = e.account_id AND i.id = e.inventory_item_id \
+             WHERE e.account_id = $1 AND i.item_type_id = $2 \
+             ORDER BY e.inventory_item_id LIMIT 1 FOR UPDATE OF e",
+        )
+        .bind(request.account_id.get())
+        .bind(i64::from(request.caddie_type_id))
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let Some(caddie_id) = caddie_id else {
+            return Ok(CaddiePartOutcome::NoCaddie);
+        };
+        let balances =
+            sqlx::query("SELECT pang, points FROM profiles WHERE account_id = $1 FOR UPDATE")
+                .bind(request.account_id.get())
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+        let mut pang: i64 = balances.try_get("pang").map_err(repository_db_error)?;
+        let mut points: i64 = balances.try_get("points").map_err(repository_db_error)?;
+        let (balance, currency) = match request.currency {
+            ShopCurrency::Pang => (&mut pang, "pang"),
+            ShopCurrency::Cookie => (&mut points, "cookie"),
+        };
+        if *balance < cost {
+            return Ok(CaddiePartOutcome::Insufficient);
+        }
+        *balance -= cost;
+        sqlx::query(
+            "UPDATE profiles SET pang = $2, points = $3, updated_at = now() WHERE account_id = $1",
+        )
+        .bind(request.account_id.get())
+        .bind(pang)
+        .bind(points)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let parts_until: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE caddie_employment SET \
+               parts_until = CASE WHEN parts_type_id = $3 \
+                                  THEN GREATEST(parts_until, now()) ELSE now() END \
+                             + make_interval(days => $4), \
+               parts_type_id = $3, updated_at = now() \
+             WHERE account_id = $1 AND inventory_item_id = $2 RETURNING parts_until",
+        )
+        .bind(request.account_id.get())
+        .bind(caddie_id)
+        .bind(i64::from(request.parts_type_id))
+        .bind(i32::from(request.days))
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        sqlx::query(
+            "INSERT INTO caddie_part_purchases \
+             (operation_id, account_id, caddie_inventory_id, parts_type_id, days, currency, cost, \
+              parts_until, pang_after, points_after) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(request.operation_id.get())
+        .bind(request.account_id.get())
+        .bind(caddie_id)
+        .bind(i64::from(request.parts_type_id))
+        .bind(i32::from(request.days))
+        .bind(currency)
+        .bind(cost)
+        .bind(parts_until)
+        .bind(pang)
+        .bind(points)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)?;
+        bought(caddie_id, parts_until, pang, points)
+    }
+
+    /// Adds one match's experience to the account's equipped caddie, once per match.
+    pub(crate) async fn grant_caddie_experience_inner(
+        &self,
+        match_id: MatchId,
+        account_id: AccountId,
+        experience: u64,
+    ) -> Result<Option<CaddieExperienceGranted>, RepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(repository_db_error)?;
+        lock_active_account(&mut transaction, account_id).await?;
+        if let Some(row) = sqlx::query(
+            "SELECT caddie_inventory_id, level_after, experience_after \
+             FROM caddie_experience_grants WHERE match_id = $1 AND account_id = $2",
+        )
+        .bind(match_id.get())
+        .bind(account_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?
+        {
+            let granted = granted(
+                row.try_get("caddie_inventory_id")
+                    .map_err(repository_db_error)?,
+                row.try_get("level_after").map_err(repository_db_error)?,
+                row.try_get("experience_after")
+                    .map_err(repository_db_error)?,
+            )?;
+            transaction.commit().await.map_err(repository_db_error)?;
+            return Ok(Some(granted));
+        }
+        let equipped = sqlx::query(
+            "SELECT e.inventory_item_id, e.level, e.experience FROM player_equipment_slots s \
+             JOIN caddie_employment e \
+               ON e.account_id = s.account_id AND e.inventory_item_id = s.inventory_item_id \
+             WHERE s.account_id = $1 AND s.slot_family = 'caddie' FOR UPDATE OF e",
+        )
+        .bind(account_id.get())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        let Some(equipped) = equipped else {
+            return Ok(None);
+        };
+        let caddie_id: i64 = equipped
+            .try_get("inventory_item_id")
+            .map_err(repository_db_error)?;
+        let level: i16 = equipped.try_get("level").map_err(repository_db_error)?;
+        let current: i64 = equipped
+            .try_get("experience")
+            .map_err(repository_db_error)?;
+        let (level, current) = add_caddie_experience(
+            u8::try_from(level).map_err(|_| RepositoryError::CorruptData)?,
+            u32::try_from(current).map_err(|_| RepositoryError::CorruptData)?,
+            experience,
+        );
+        sqlx::query(
+            "UPDATE caddie_employment SET level = $3, experience = $4, updated_at = now() \
+             WHERE account_id = $1 AND inventory_item_id = $2",
+        )
+        .bind(account_id.get())
+        .bind(caddie_id)
+        .bind(i16::from(level))
+        .bind(i64::from(current))
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        sqlx::query(
+            "INSERT INTO caddie_experience_grants \
+             (match_id, account_id, caddie_inventory_id, experience, level_after, experience_after) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(match_id.get())
+        .bind(account_id.get())
+        .bind(caddie_id)
+        .bind(i64::try_from(experience).unwrap_or(i64::MAX))
+        .bind(i16::from(level))
+        .bind(i64::from(current))
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        transaction.commit().await.map_err(repository_db_error)?;
+        Ok(Some(granted(
+            caddie_id,
+            i16::from(level),
+            i64::from(current),
+        )?))
+    }
+}
+
+fn bought(
+    caddie_id: i64,
+    parts_until: DateTime<Utc>,
+    pang: i64,
+    points: i64,
+) -> Result<CaddiePartOutcome, RepositoryError> {
+    Ok(CaddiePartOutcome::Bought {
+        caddie_id: InventoryItemId::new(caddie_id).map_err(|_| RepositoryError::CorruptData)?,
+        parts_until: parts_until.into(),
+        pang_balance: u64::try_from(pang).map_err(|_| RepositoryError::CorruptData)?,
+        points_balance: u64::try_from(points).map_err(|_| RepositoryError::CorruptData)?,
+    })
+}
+
+fn granted(
+    caddie_id: i64,
+    level: i16,
+    experience: i64,
+) -> Result<CaddieExperienceGranted, RepositoryError> {
+    Ok(CaddieExperienceGranted {
+        caddie_id: InventoryItemId::new(caddie_id).map_err(|_| RepositoryError::CorruptData)?,
+        level: u8::try_from(level).map_err(|_| RepositoryError::CorruptData)?,
+        experience: u32::try_from(experience).map_err(|_| RepositoryError::CorruptData)?,
+    })
 }

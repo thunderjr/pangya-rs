@@ -30,6 +30,36 @@ where
     /// each player load and play on its own (`GAME/tourney_base.cpp:242-276`). Here the room
     /// hands every member the shared course and seed, and each member's connection begins its
     /// own durable card from them ([`Self::begin_tourney_card`]).
+    /// Starts the caller's tournament room when the caller is its master and only member, as
+    /// the room chat command `!start` asks. Returns whether it was such a room; a start the
+    /// room refuses still counts, so the command is never echoed as chat.
+    pub(crate) async fn start_solo_tourney(
+        &self,
+        identity: &RoomIdentity,
+    ) -> Result<bool, GameRuntimeError> {
+        let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(identity.connection_id, LobbyRoomCommand::GetState)
+            .await
+        else {
+            return Ok(false);
+        };
+        let profile = snapshot.summary().profile();
+        let alone_master = matches!(
+            snapshot.members(),
+            [member] if member.connection_id() == identity.connection_id && member.is_owner()
+        );
+        if profile.mode != tourney::TOURNEY_MODE || !alone_master {
+            return Ok(false);
+        }
+        tracing::info!(
+            account = identity.account_id.get(),
+            "tournament started alone from room chat"
+        );
+        self.start_retail_tourney(identity, profile).await?;
+        Ok(true)
+    }
+
     pub(crate) async fn start_retail_tourney(
         &self,
         identity: &RoomIdentity,

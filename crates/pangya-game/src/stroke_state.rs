@@ -1220,6 +1220,7 @@ impl StrokeMatchState {
         }
         for member in sharing_ball(active, index) {
             active.players[member].completion = Some(StrokeCompletion::Holed);
+            active.players[member].pang.mark_holed();
         }
         conclude_team_hole(active);
         if active

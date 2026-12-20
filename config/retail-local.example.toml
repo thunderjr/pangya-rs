@@ -54,6 +54,9 @@ command_timeout = "3s"
 # Emits the reference-derived US 852 retail bootstrap instead of the synthetic one.
 # Required by a real client; unverified against one, so it stays opt-in.
 retail_bootstrap = true
+# The retail client keeps Start disabled for a tournament master alone in the room; with this
+# on, typing `!start` in that room's chat starts the tournament anyway.
+allow_solo_tourney = false
 
 [game.solo_practice]
 # Local synthetic protocol only; disabled by default and not retail-compatible.

@@ -53,6 +53,7 @@ async fn game_retail_locker_password_lifecycle_and_pang_moves(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -272,6 +273,7 @@ async fn game_retail_locker_items_move_in_and_out_once(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )

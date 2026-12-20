@@ -506,6 +506,7 @@ fn retail_economy_service_with_catalog(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics,
         )
@@ -545,6 +546,7 @@ fn economy_service_with(
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics,
         )
@@ -670,6 +672,7 @@ fn solo_service(
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics,
         )
@@ -730,6 +733,7 @@ fn stroke_service_with_deadlines(
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics,
         )
@@ -758,6 +762,7 @@ fn game_service_with_policy(
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics,
         )
@@ -1985,6 +1990,7 @@ async fn login_bearer_to_game_snapshot_catalog_segments_and_channel_is_real_db(p
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics.clone(),
         )
@@ -4889,6 +4895,7 @@ async fn game_m6_shutdown_replacement_retains_the_only_cleanup_claim(pool: PgPoo
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics.clone(),
         )
@@ -6484,6 +6491,7 @@ async fn game_m7_economy_command_deadline_reports_timeout_without_persisting(poo
                 login_bonus: None,
                 retail_bootstrap: false,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -6559,6 +6567,7 @@ async fn game_retail_bootstrap_emits_the_reference_derived_sequence(pool: PgPool
                 }),
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             metrics.clone(),
         )
@@ -7661,6 +7670,7 @@ async fn game_retail_offline_note_encrypted_write_failure_retries_after_lease(po
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             delivery_observation.clone(),
         )
@@ -7785,6 +7795,7 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8254,6 +8265,7 @@ async fn game_retail_social_rate_limit_closes_without_partial_delivery(pool: PgP
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8310,6 +8322,7 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8664,6 +8677,7 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -8957,6 +8971,7 @@ async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(poo
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9344,6 +9359,7 @@ async fn game_retail_room_artifact_shapes_the_wind_and_spends_mana(pool: PgPool)
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9550,6 +9566,7 @@ async fn game_retail_practice_settles_retail_v1_with_bounded_client_pang(pool: P
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: Some(pangya_game::RetailRewardConfig::default()),
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -9882,6 +9899,7 @@ async fn retail_two_player_match_with(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10368,6 +10386,7 @@ async fn game_retail_four_seat_match_plays_on_after_a_quit_and_settles_every_sea
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10664,6 +10683,7 @@ async fn game_retail_match_actions_reach_every_participant_in_order(pool: PgPool
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -10972,6 +10992,7 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -11957,6 +11978,7 @@ async fn game_issue11_my_room_visit_layout_character_mascot_and_restart(pool: Pg
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12021,6 +12043,7 @@ async fn game_issue11_my_room_visit_layout_character_mascot_and_restart(pool: Pg
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12120,6 +12143,7 @@ async fn game_issue23_topology_utility_opcodes_work_over_encrypted_tcp(pool: PgP
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12331,6 +12355,7 @@ fn character_stat_service_with(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -12842,6 +12867,176 @@ async fn game_retail_parts_rent_for_a_week_and_extend(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+/// Issues #19/#90: a part bought for an owned caddie goes on that caddie for the days bought,
+/// priced from `CaddieItem.iff` and filed by `0x00aa` as `{part, caddie id, hours, flag 2}`
+/// (SuperSS `item_manager.cpp:493-526`, `:1044-1098`); the same part again adds its days; a part
+/// for a caddie the player does not own is refused with `0x0068 {11}` (`channel.cpp:5970-5978`);
+/// the roster shows the part and its hours; and a caddie on holiday cannot be equipped, answered
+/// as a success with no caddie (`player.cpp:1206-1218`).
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_caddie_parts_and_holiday_equip(pool: PgPool) {
+    let account = create_account(&pool, "RetailCadPart", 0, 0x1000_0000).await;
+    let account_id = account.account.id;
+    let caddie_id: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 469762064, 'e2e.caddie.part', 1, 'caddie') RETURNING id",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("caddie");
+    sqlx::query("UPDATE profiles SET pang = 5000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund");
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            caddie_catalog(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: None,
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: None,
+                allow_solo_tourney: false,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("caddie service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let (mut stream, key, _) =
+        connect_retail_with_roster(&pool, address, account_id, "RetailCadPart").await;
+    let wire_id = u32::try_from(caddie_id).expect("caddie id");
+    let line = |type_id: u32, days: u16, price: u32| {
+        let mut purchase = pangya_protocol::PacketWriter::default();
+        purchase.u8(0);
+        purchase.u16_le(1);
+        purchase.u32_le(u32::MAX);
+        purchase.u32_le(type_id);
+        purchase.u16_le(days);
+        purchase.u16_le(0);
+        purchase.u32_le(1);
+        purchase.u32_le(price);
+        purchase.u32_le(0);
+        purchase.u32_le(0);
+        purchase.into_inner()
+    };
+
+    // Seven days of Pippin's part: 750 Pang, on the caddie for 168 hours.
+    send_packet(&mut stream, key, 3, 0x001d, &line(0x2200_0002, 7, 750)).await;
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+    assert_eq!(opcodes, [0x00c8, 0x0096, 0x00aa, 0x0068]);
+    assert_eq!(
+        u64::from_le_bytes(frames[0].1[0..8].try_into().expect("left")),
+        4_250
+    );
+    let row = &frames[2].1[2..];
+    assert_eq!(&row[0..4], &0x2200_0002_u32.to_le_bytes());
+    assert_eq!(&row[4..8], &wire_id.to_le_bytes(), "filed under the caddie");
+    assert_eq!(&row[8..11], &[168, 0, 2], "168 hours, time flag 2");
+    // The same part again: seven more days on top.
+    send_packet(&mut stream, key, 4, 0x001d, &line(0x2200_0002, 7, 750)).await;
+    let _ = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let (part, hours): (Option<i64>, f64) = sqlx::query_as(
+        "SELECT parts_type_id, EXTRACT(EPOCH FROM parts_until - now())::float8 / 3600 \
+         FROM caddie_employment WHERE inventory_item_id = $1",
+    )
+    .bind(caddie_id)
+    .fetch_one(&pool)
+    .await
+    .expect("part");
+    assert_eq!(part, Some(0x2200_0002));
+    assert!((335.0..=336.0).contains(&hours), "two weeks: {hours}");
+    // Papel's part without Papel: refused with 11, nothing charged.
+    send_packet(&mut stream, key, 5, 0x001d, &line(0x2000_2001, 7, 750)).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_eq!(&body[..4], &11_u32.to_le_bytes());
+    // Days with no price are refused.
+    send_packet(&mut stream, key, 6, 0x001d, &line(0x2200_0002, 15, 0)).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_eq!(&body[..4], &1_u32.to_le_bytes());
+    let pang: i64 = sqlx::query_scalar("SELECT pang FROM profiles WHERE account_id = $1")
+        .bind(account_id.get())
+        .fetch_one(&pool)
+        .await
+        .expect("pang");
+    assert_eq!(pang, 3_500);
+
+    // On holiday it cannot be equipped: answered as a success with no caddie, and nothing is
+    // worn.
+    sqlx::query(
+        "UPDATE caddie_employment SET employed_until = now() - interval '1 hour' \
+         WHERE inventory_item_id = $1",
+    )
+    .bind(caddie_id)
+    .execute(&pool)
+    .await
+    .expect("holiday");
+    let mut equip = vec![1];
+    equip.extend_from_slice(&wire_id.to_le_bytes());
+    send_packet(&mut stream, key, 7, 0x0020, &equip).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x006b, vec![4, 1, 0, 0, 0, 0])
+    );
+    let worn: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM player_equipment_slots WHERE account_id = $1 AND slot_family = 'caddie'",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("caddie slot");
+    assert_eq!(worn, 0);
+    drop(stream);
+
+    // The roster carries the part and its hours.
+    let token = issue_token(&pool, account_id, SystemTime::now(), ServiceKind::Game).await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"RetailCadPart".to_vec(),
+            user_id: u32::try_from(account_id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let mut roster = None;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let (opcode, body) = receive_packet(&mut stream, key).await;
+        if opcode == 0x0071 {
+            roster = Some(body);
+        }
+    }
+    let roster = roster.expect("roster");
+    let caddie = &roster[4..];
+    assert_eq!(&caddie[8..12], &0x2200_0002_u32.to_le_bytes(), "the part");
+    let hours = u16::from_le_bytes([caddie[20], caddie[21]]);
+    assert!((335..=336).contains(&hours), "hours left: {hours}");
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// Issue #26: a worn rental part that runs out while its player is online comes off within one
 /// sweep, as SuperSS's ten-second warehouse check does (`SESSION/player_manager.cpp:489-560`),
 /// and the player is shown the change as the `0x006b` character reply, without relogging.
@@ -13194,6 +13389,7 @@ async fn game_retail_daily_quests_lineup_accept_reward_and_dismiss(pool: PgPool)
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13454,6 +13650,19 @@ fn caddie_catalog() -> Catalog {
         pangya_data::CLIENT_PAK_CADDIE_RECORD_BYTES,
         &[pippin],
     );
+    // Caddie parts (#19): one of Pippin's (0x22000002) and one of Papel's (0x20002001), at the
+    // PAK's 260-byte width, sold for Pang with 1/7/15/30-day prices at the record's end.
+    let parts = [0x2200_0002_u32, 0x2000_2001].map(|type_id| {
+        let mut part = record(type_id, 260);
+        part[pangya_data::CLIENT_PRICE_OFFSET..pangya_data::CLIENT_PRICE_OFFSET + 4]
+            .copy_from_slice(&250_u32.to_le_bytes());
+        part[pangya_data::CLIENT_SHOP_FLAG_OFFSET] = pangya_data::CLIENT_SHOP_LISTED_BIT;
+        for (index, price) in [250_u16, 750, 0, 2_000].into_iter().enumerate() {
+            part[248 + 2 * index..250 + 2 * index].copy_from_slice(&price.to_le_bytes());
+        }
+        part
+    });
+    manifest += &stat_client_table(&base, "caddie_item.bin", "caddie_item", 260, &parts);
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("caddie catalog");
@@ -13496,6 +13705,7 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -13875,6 +14085,7 @@ async fn game_retail_card_packs_open_once_and_list_in_card_holic_on(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14147,6 +14358,7 @@ async fn game_retail_card_slots_equip_patch_remove_and_persist_on(pool: PgPool, 
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14358,6 +14570,7 @@ async fn game_retail_card_slot_in_a_room_is_announced_to_members_on(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14504,6 +14717,7 @@ async fn game_retail_special_cards_pay_out_or_run_for_their_minutes_on(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14679,6 +14893,7 @@ async fn game_retail_card_exchange_charges_once_and_grants_one_card_on(
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -14931,6 +15146,7 @@ async fn game_retail_shop_sells_characters_and_sets(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15119,6 +15335,7 @@ async fn game_retail_papel_shuffle_and_big_papel_pay_draw_and_grant_once(pool: P
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15295,6 +15512,7 @@ async fn game_retail_scratchy_spends_a_card_for_one_prize_once(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15473,6 +15691,7 @@ async fn game_retail_club_set_stats_upgrade_to_the_catalog_ceiling(pool: PgPool)
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15636,6 +15855,7 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15682,13 +15902,26 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
         0x7c80_0001,
         0x4800_0001,
         0x3800_0001,
-        0x2000_0001,
         0x1400_0001,
         0x1000_0001,
         0x1800_0025,
     ] {
         buy(&mut stream, type_id).await;
     }
+    // A caddie part is not a loose row: it goes on its caddie for the days bought, so one for a
+    // caddie the player does not own, with no days, is refused (#19).
+    send_packet(
+        &mut stream,
+        key,
+        sequence,
+        0x001d,
+        &shop_line(0x2000_0001, 0),
+    )
+    .await;
+    sequence = sequence.wrapping_add(1);
+    let (opcode, refused) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0068);
+    assert_ne!(le_u32_at(&refused, 0), 0);
     // A second caddie is refused unchanged.
     send_packet(&mut stream, key, sequence, 0x001d, &shop_line(CADDIE, 0)).await;
     let (opcode, refused) = receive_packet(&mut stream, key).await;
@@ -15706,9 +15939,9 @@ async fn game_retail_shop_sells_every_listed_kind(pool: PgPool) {
     .fetch_one(&pool)
     .await
     .expect("state");
-    assert_eq!(pang, 1000 - 9 * 10, "nine priced rows, one free");
+    assert_eq!(pang, 1000 - 8 * 10, "eight priced rows, one free");
     assert_eq!(hair, 1);
-    assert_eq!(owned, 9, "every kind but the dye is an inventory row");
+    assert_eq!(owned, 8, "every kind but the dye is an inventory row");
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
@@ -15773,6 +16006,7 @@ async fn game_retail_box_open_spends_box_and_key_and_mails_the_prize_once(pool: 
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -15994,6 +16228,7 @@ async fn game_retail_club_workshop_level_up_cycle(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16208,6 +16443,7 @@ async fn game_retail_club_workshop_rank_up(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16433,6 +16669,7 @@ async fn game_retail_club_workshop_tools(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -16964,6 +17201,7 @@ async fn game_retail_mastery_slots_unlock_from_the_catalog(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17140,6 +17378,7 @@ async fn game_retail_legacy_tiki_shop_trades_both_ways(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17338,6 +17577,7 @@ async fn game_retail_tiki_recycle_mints_points_from_mileage(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17748,6 +17988,28 @@ fn grand_prix_catalog() -> Catalog {
         pangya_data::CLIENT_GRAND_PRIX_AI_RECORD_BYTES,
         &[golfer(1), golfer(2), golfer(3)],
     );
+    // `IFF::GrandPrixRankReward`: active, link @4, rank @8, trophy @72. Every rank the player
+    // can reach among three golfers holds a trophy, so the finish always wins one.
+    let rank_reward = |rank: u32| {
+        let mut row = vec![0_u8; pangya_data::CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES];
+        row[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        row[4..8].copy_from_slice(&0x100_u32.to_le_bytes());
+        row[8..12].copy_from_slice(&rank.to_le_bytes());
+        row[72..76].copy_from_slice(&(GP_TROPHY + rank).to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "grand_prix_rank_reward.bin",
+        "grand_prix_rank_reward",
+        pangya_data::CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES,
+        &[
+            rank_reward(1),
+            rank_reward(2),
+            rank_reward(3),
+            rank_reward(4),
+        ],
+    );
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("Grand Prix catalog");
@@ -17756,6 +18018,8 @@ fn grand_prix_catalog() -> Catalog {
 }
 
 const GP_TICKET: u32 = 0x1a00_0264;
+/// Rank `n`'s trophy in [`grand_prix_catalog`] is `GP_TROPHY + n`.
+const GP_TROPHY: u32 = 0x7880_0000;
 
 /// Issue #16: a Rookie Grand Prix is playable. Entry is refused while the player holds no ticket
 /// (`0x06700009`) or the event is locked behind an uncleared one (`0x0670000A`); with a
@@ -17800,6 +18064,7 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
@@ -17947,21 +18212,35 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         [0x0132, 0x0065, 0x0066],
         "treasure meter, hole finished, card settled"
     );
-    // Then the podium, the event's reward and the clear, in SuperSS's order.
+    // Then the podium, the rank's trophy and its count, the event's reward and the clear, in
+    // SuperSS's order (`grand_prix.cpp:1568-1581`).
     let tail: Vec<u16> = opcodes
         .iter()
         .copied()
-        .filter(|opcode| matches!(opcode, 0x0258 | 0x0216 | 0x025a))
+        .filter(|opcode| matches!(opcode, 0x0258 | 0x025c | 0x0216 | 0x025a))
         .collect();
     assert_eq!(
         tail,
-        [0x0258, 0x0216, 0x025a],
+        [0x0258, 0x025c, 0x0216, 0x0216, 0x025a],
         "finish frames: {opcodes:x?}"
     );
     let (_, clear) = finished.last().expect("clear");
     let position = u32::from_le_bytes(clear[8..12].try_into().expect("position"));
     assert_eq!(clear[..8], words(&[0, 0x100]));
     assert!((1..=4).contains(&position), "ranked among three golfers");
+    let (_, trophy) = finished
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x025c)
+        .expect("trophy");
+    assert_eq!(trophy[..], words(&[0, GP_TROPHY + position]));
+    let trophies: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT trophy_type_id, quantity FROM grand_prix_trophies WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_all(&pool)
+    .await
+    .expect("trophies");
+    assert_eq!(trophies, [(i64::from(GP_TROPHY + position), 1)]);
     let tickets: i64 = sqlx::query_scalar(
         "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
     )
@@ -17994,6 +18273,55 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         0x0049,
         "the second event is unlocked"
     );
+    // The player's profile lists the trophy for the current season (`0x0257`, PacketDoc
+    // `server/0257.ksy`): season, uid, count, then slot, trophy and count.
+    let uid = u32::try_from(account_id).expect("uid");
+    let mut info = uid.to_le_bytes().to_vec();
+    info.push(5);
+    send_packet(&mut stream, key, 15, 0x002f, &info).await;
+    let profile = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let (_, listed) = profile
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0257)
+        .expect("Grand Prix trophies");
+    assert_eq!(
+        listed[..7],
+        [&[5][..], &uid.to_le_bytes(), &[1, 0]].concat()
+    );
+    assert_eq!(listed[11..], words(&[GP_TROPHY + position, 1]));
+    drop(stream);
+
+    // The next login lists the player's own trophies for the current season (`0x025D`,
+    // SuperSS `login_task.cpp:195-198`): season, count twice, then slot, trophy and count.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"GpRookie".to_vec(),
+            user_id: uid,
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let bootstrap = drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
+    let (_, own) = bootstrap
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x025d)
+        .expect("own Grand Prix trophies at login");
+    assert_eq!(own[..9], [&[5][..], &words(&[1, 1])].concat());
+    assert_eq!(own[13..], words(&[GP_TROPHY + position, 1]));
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
