@@ -20,7 +20,7 @@ use axum::{
     extract::{Query, State},
     response::{IntoResponse as _, Response},
 };
-use pangya_domain::{NewShopPublishRequest, ShopOverlay};
+use pangya_domain::{NewShopPublishRequest, PartCardSlotOverride, ShopOverlay};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -72,6 +72,21 @@ struct Document {
     /// with no offers would disable that whole family.
     managed_tables: Vec<&'static str>,
     offers: Vec<DocumentOffer>,
+    /// Per-part card slot counts (`crate::card_slots`), independent of `managed_tables`: parts
+    /// it omits keep their retail counts. Absent when there are none, so a document without them
+    /// keeps the bytes and digest it had before the field existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    card_slots: Vec<DocumentCardSlots>,
+}
+
+/// One part's card slot counts, in the shape `author-client-iff.py` parses.
+#[derive(Clone, Debug, Serialize)]
+struct DocumentCardSlots {
+    /// Lowercase `0x`-prefixed, as for offers.
+    type_id: String,
+    character: u8,
+    caddie: u8,
+    npc: u8,
 }
 
 /// Renders the document the client's tables should be authored from.
@@ -80,7 +95,11 @@ struct Document {
 /// banners and sale window (`ShopOverlay::authored_offer`). Once authored, the client draws and
 /// the server parses the same row, which is what makes a completed publish bring the two halves
 /// into agreement.
-fn render(catalog: &pangya_data::Catalog, overlay: &ShopOverlay) -> Document {
+fn render(
+    catalog: &pangya_data::Catalog,
+    overlay: &ShopOverlay,
+    card_slots: &[PartCardSlotOverride],
+) -> Document {
     let mut offers = Vec::new();
     let mut managed_tables = Vec::new();
     for (kind, record) in catalog.records() {
@@ -116,11 +135,26 @@ fn render(catalog: &pangya_data::Catalog, overlay: &ShopOverlay) -> Document {
     offers.sort_unstable_by(|left, right| {
         (left.table, &left.type_id).cmp(&(right.table, &right.type_id))
     });
+    // A part the loaded catalog does not have would fail the authoring run, so it is left out.
+    let mut card_slots: Vec<DocumentCardSlots> = card_slots
+        .iter()
+        .filter(|entry| {
+            catalog.contains(pangya_data::CatalogKind::CharacterPart, entry.item_type_id)
+        })
+        .map(|entry| DocumentCardSlots {
+            type_id: format!("0x{:08x}", entry.item_type_id.get()),
+            character: entry.character,
+            caddie: entry.caddie,
+            npc: entry.npc,
+        })
+        .collect();
+    card_slots.sort_unstable_by(|left, right| left.type_id.cmp(&right.type_id));
     Document {
         version: DOCUMENT_VERSION,
         invent_shop_metadata: true,
         managed_tables,
         offers,
+        card_slots,
     }
 }
 
@@ -157,6 +191,8 @@ struct StatusBody {
     overlay_revision: i64,
     /// How many offers that publish would carry.
     pending_offer_count: usize,
+    /// How many parts' card slot counts that publish would author.
+    card_slot_count: usize,
     /// Per-table breakdown, so an operator can see a family about to be emptied.
     tables: Vec<TableSummary>,
     /// Digest of the document as it would be rendered now. Equal to the newest successful
@@ -200,7 +236,8 @@ pub(crate) async fn status(
         .as_ref()
         .ok_or(AdminError::Conflict("catalog_not_loaded"))?;
     let overlay = state.repository.load_shop_overlay().await?;
-    let document = render(catalog, &overlay);
+    let card_slots = state.repository.list_part_card_slots().await?;
+    let document = render(catalog, &overlay, &card_slots);
     let (_, digest) = serialize(&document)?;
     let digest_hex = hex(&digest);
 
@@ -229,6 +266,7 @@ pub(crate) async fn status(
     Ok(Json(StatusBody {
         overlay_revision: overlay.revision(),
         pending_offer_count: document.offers.len(),
+        card_slot_count: document.card_slots.len(),
         tables,
         document_sha256: digest_hex,
         client_behind,
@@ -258,7 +296,8 @@ pub(crate) async fn document(
         .as_ref()
         .ok_or(AdminError::Conflict("catalog_not_loaded"))?;
     let overlay = state.repository.load_shop_overlay().await?;
-    let document = render(catalog, &overlay);
+    let card_slots = state.repository.list_part_card_slots().await?;
+    let document = render(catalog, &overlay, &card_slots);
     let (text, digest) = serialize(&document)?;
     if query.download.unwrap_or(false) {
         return Ok((
@@ -271,6 +310,7 @@ pub(crate) async fn document(
         "overlay_revision": overlay.revision(),
         "document_sha256": hex(&digest),
         "offer_count": document.offers.len(),
+        "card_slot_count": document.card_slots.len(),
         "managed_tables": document.managed_tables,
     }))
     .into_response())
@@ -286,8 +326,9 @@ pub(crate) async fn enqueue(
         .as_ref()
         .ok_or(AdminError::Conflict("catalog_not_loaded"))?;
     let overlay = state.repository.load_shop_overlay().await?;
-    let document = render(catalog, &overlay);
-    if document.offers.is_empty() {
+    let card_slots = state.repository.list_part_card_slots().await?;
+    let document = render(catalog, &overlay, &card_slots);
+    if document.offers.is_empty() && document.card_slots.is_empty() {
         // Publishing an empty document would author every managed table into an empty shop.
         // That is a legitimate thing to want and a catastrophic thing to do by accident, so it
         // needs a deliberate path rather than an empty overlay and a button.
@@ -514,6 +555,7 @@ mod tests {
                 sale_start: None,
                 sale_end: None,
             }],
+            card_slots: Vec::new(),
         };
         let (first, first_digest) = serialize(&document).expect("serialize");
         let (second, second_digest) = serialize(&document).expect("serialize");
@@ -525,5 +567,30 @@ mod tests {
         assert!(first.contains("\"invent_shop_metadata\":true"));
         assert!(first.contains("\"type_id\":\"0x14000000\""));
         assert!(first.contains("\"price\":1,\"currency\":\"pang\",\"listed\":true}"));
+        // No overrides, no key: the digest of a document without them does not move.
+        assert!(!first.contains("card_slots"));
+    }
+
+    #[test]
+    fn card_slots_render_in_the_shape_the_authoring_script_parses() {
+        let document = Document {
+            version: DOCUMENT_VERSION,
+            invent_shop_metadata: true,
+            managed_tables: Vec::new(),
+            offers: Vec::new(),
+            card_slots: vec![DocumentCardSlots {
+                type_id: "0x081840e7".to_owned(),
+                character: 2,
+                caddie: 1,
+                npc: 1,
+            }],
+        };
+        let (text, _) = serialize(&document).expect("serialize");
+        assert!(
+            text.ends_with(
+                "\"card_slots\":[{\"type_id\":\"0x081840e7\",\"character\":2,\"caddie\":1,\"npc\":1}]}"
+            ),
+            "{text}"
+        );
     }
 }

@@ -51,6 +51,7 @@ mod accounts;
 mod audit;
 mod auth;
 mod builder;
+mod card_slots;
 mod catalog;
 mod inventory;
 mod live;
@@ -258,6 +259,13 @@ pub fn router(state: AdminState) -> Router {
         .route("/shop/publish/claim", post(publish::claim))
         .route("/shop/publish/{id}/finish", post(publish::finish))
         .route("/shop/{type_id}", put(shop::put).delete(shop::delete))
+        .route("/card-slots", get(card_slots::list))
+        .route(
+            "/card-slots/{type_id}",
+            get(card_slots::read)
+                .put(card_slots::put)
+                .delete(card_slots::delete),
+        )
         .route("/accounts/{id}/inventory", post(inventory::grant))
         .route(
             "/accounts/{id}/inventory/{item_id}",

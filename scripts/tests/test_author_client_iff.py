@@ -75,6 +75,66 @@ class AuthorClientIffTests(unittest.TestCase):
             archive.writestr("Untouched.iff", b"opaque")
         return source
 
+    def test_card_slots_write_part_counts_and_leave_other_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "base.iff"
+            record_size = 544
+            part = bytearray(struct.pack("<HHI", 2, 13, 1))
+            for type_id in (0x081840E7, 0x08006007):
+                row = bytearray(record_size)
+                struct.pack_into("<I", row, 0, 1)
+                struct.pack_into("<I", row, author.TYPE_ID_OFFSET, type_id)
+                struct.pack_into("<3H", row, 0x210, 0, 1, 0)
+                part.extend(row)
+            with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("ClubSet.iff", table([(0x10000001, 5000, 0x20)]))
+                archive.writestr("Part.iff", bytes(part))
+            catalog = root / "catalog.json"
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "managed_tables": ["ClubSet.iff"],
+                        "offers": [
+                            {"table": "ClubSet.iff", "type_id": "0x10000001", "price": 10}
+                        ],
+                        "card_slots": [
+                            {"type_id": "0x081840e7", "character": 3, "caddie": 1, "npc": 2}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            managed, offers, invent = author.load_catalog(catalog)
+            slots = author.load_card_slots(catalog)
+            destination = root / "custom.iff"
+            report: list[dict[str, object]] = []
+            author.author_archive(
+                source, destination, managed, offers, invent, None, slots, report
+            )
+            with zipfile.ZipFile(destination) as archive:
+                authored = archive.read("Part.iff")
+            first = author.HEADER_BYTES
+            self.assertEqual(struct.unpack_from("<3H", authored, first + 0x210), (3, 1, 2))
+            self.assertEqual(
+                struct.unpack_from("<3H", authored, first + record_size + 0x210), (0, 1, 0)
+            )
+            self.assertEqual(authored[record_size + first :], bytes(part)[record_size + first :])
+            self.assertEqual(report[0]["original"], {"character": 0, "caddie": 1, "npc": 0})
+
+    def test_card_slots_refuse_a_non_part_or_out_of_range_count(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            catalog = pathlib.Path(temporary) / "catalog.json"
+            for row in (
+                {"type_id": "0x10000001", "character": 1},
+                {"type_id": "0x081840e7", "npc": 5},
+                {"type_id": "0x081840e7", "caddie": True},
+            ):
+                catalog.write_text(json.dumps({"version": 1, "card_slots": [row]}))
+                with self.assertRaises(author.AuthorError):
+                    author.load_card_slots(catalog)
+
     def test_writes_currency_banners_listing_and_sale_window(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
