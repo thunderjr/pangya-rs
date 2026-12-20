@@ -13,8 +13,8 @@
 use super::*;
 use pangya_domain::{
     AccountRole, AdminAccountDetail, AdminAccountQuery, AdminAccountSort, AdminAccountSummary,
-    AdminAuditEvent, AdminAuthenticationRecord, AdminEquipmentUpdate, AdminItemGrant,
-    AdminItemUpdate, AdminLeaderboardEntry, AdminLedgerEntry, AdminLedgerSource, AdminMatchEntry,
+    AdminAuditEvent, AdminAuthenticationRecord, AdminItemGrant, AdminItemUpdate,
+    AdminLeaderboardEntry, AdminLedgerEntry, AdminLedgerSource, AdminMatchEntry,
     AdminMutationError, AdminPage, AdminRepository, AdminSession, AdminSessionId,
     BalanceAssignment, ClaimedShopPublish, CourseId, NewAdminAuditEvent, NewAdminSession,
     NewShopPublishRequest, PartCardSlotOverride, ResolveAdminSession, ShopCurrency, ShopOverlay,
@@ -863,63 +863,6 @@ impl PgRepository {
             progress: CharacterProgress::default(),
         })
     }
-
-    async fn set_equipment_inner(
-        &self,
-        request: AdminEquipmentUpdate,
-    ) -> Result<EquipmentSet, AdminMutationError> {
-        let mut transaction = self.pool.begin().await.map_err(admin_db_error)?;
-        let current = sqlx::query!(
-            "SELECT version FROM equipment_sets WHERE account_id = $1 FOR UPDATE",
-            request.account_id.get()
-        )
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(admin_db_error)?
-        .ok_or(AdminMutationError::NotFound)?;
-        if u32::try_from(current.version).map_err(|_| AdminMutationError::CorruptData)?
-            != request.expected_version
-        {
-            // The same refusal the in-game path gives. An operator editing a stale page must
-            // re-read rather than silently overwrite what changed underneath.
-            return Err(AdminMutationError::VersionConflict);
-        }
-        // The version bump is what keeps a player's next in-game equip from being rejected —
-        // and what makes a concurrent operator write visible rather than silent.
-        let row = sqlx::query!(
-            "UPDATE equipment_sets SET \
-               character_id = $2, club_item_id = $3, ball_item_id = $4, \
-               version = version + 1, updated_at = now() \
-             WHERE account_id = $1 \
-             RETURNING id, account_id, character_id, club_item_id, ball_item_id, version",
-            request.account_id.get(),
-            request.character_id.get(),
-            request.club_item_id.map(InventoryItemId::get),
-            request.ball_item_id.map(InventoryItemId::get)
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(admin_db_error)?;
-        transaction.commit().await.map_err(admin_db_error)?;
-        Ok(EquipmentSet {
-            id: EquipmentSetId::new(row.id).map_err(|_| AdminMutationError::CorruptData)?,
-            account_id: AccountId::new(row.account_id)
-                .map_err(|_| AdminMutationError::CorruptData)?,
-            character_id: CharacterId::new(row.character_id)
-                .map_err(|_| AdminMutationError::CorruptData)?,
-            club_item_id: row
-                .club_item_id
-                .map(InventoryItemId::new)
-                .transpose()
-                .map_err(|_| AdminMutationError::CorruptData)?,
-            ball_item_id: row
-                .ball_item_id
-                .map(InventoryItemId::new)
-                .transpose()
-                .map_err(|_| AdminMutationError::CorruptData)?,
-            version: u32::try_from(row.version).map_err(|_| AdminMutationError::CorruptData)?,
-        })
-    }
 }
 
 const fn inventory_class_text_admin(value: InventoryClass) -> &'static str {
@@ -1475,13 +1418,6 @@ impl AdminRepository for PgRepository {
         item_type_id: ItemTypeId,
     ) -> RepositoryFuture<'_, Result<Character, AdminMutationError>> {
         Box::pin(self.observed(self.grant_character_inner(account_id, item_type_id)))
-    }
-
-    fn set_equipment(
-        &self,
-        request: AdminEquipmentUpdate,
-    ) -> RepositoryFuture<'_, Result<EquipmentSet, AdminMutationError>> {
-        Box::pin(self.observed(self.set_equipment_inner(request)))
     }
 
     fn set_character_progress(

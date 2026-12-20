@@ -30,6 +30,7 @@ use tokio::{
 };
 
 const NURI: u32 = 0x0400_0000;
+const HANA: u32 = 0x0400_0001;
 const AIR_KNIGHT: u32 = 0x1000_0000;
 const BALL: u32 = 0x1400_0000;
 /// Nuri's tee (slot 3) and a second part for her (slot 2).
@@ -91,7 +92,10 @@ fn catalog() -> Catalog {
         "Character.iff",
         "character",
         396,
-        &[row(NURI, 396, &[(0x148, le(&[9, 11, 6, 2, 2]))])],
+        &[
+            row(NURI, 396, &[(0x148, le(&[9, 11, 6, 2, 2]))]),
+            row(HANA, 396, &[]),
+        ],
     );
     // Air Knight: base power 6, ceiling 8, so two power upgrades.
     manifest += &table(
@@ -388,10 +392,14 @@ async fn every_builder_route_needs_a_session(pool: PgPool) {
         ("PUT", format!("/accounts/{id}/builder/equipment")),
         ("PUT", format!("/accounts/{id}/builder/characters/1")),
         ("PUT", format!("/accounts/{id}/builder/clubs/1")),
+<<<<<<< HEAD
         ("GET", "/card-slots".to_owned()),
         ("GET", format!("/card-slots/{TEE}")),
         ("PUT", format!("/card-slots/{TEE}")),
         ("DELETE", format!("/card-slots/{TEE}")),
+=======
+        ("PUT", format!("/accounts/{id}/equipment")),
+>>>>>>> origin/main
     ] {
         let (status, _) = send(harness.address, method, &path, None, Some(json!({}))).await;
         assert_eq!(status, 401, "{method} {path}");
@@ -769,6 +777,7 @@ async fn a_preview_derives_an_unsaved_build_and_writes_nothing(pool: PgPool) {
     assert_eq!(harness.builder().await["characters"], before["characters"]);
 }
 
+<<<<<<< HEAD
 /// Card slots an operator authors into a part: stored, audited, and rendered into the shop
 /// document the client data publish authors from.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -874,4 +883,80 @@ async fn card_slot_overrides_are_audited_and_published(pool: PgPool) {
         .send("GET", "/shop/publish/document?download=true", None)
         .await;
     assert!(document.get("card_slots").is_none(), "{document}");
+=======
+/// #191: the inventory tab's equipment write goes through the in-game equip, so the profile's
+/// selected character moves with the equipment set.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn the_equipment_endpoint_moves_the_selected_character(pool: PgPool) {
+    let harness = harness(pool).await;
+    let id = harness.player.get();
+    let (status, hana) = harness
+        .send(
+            "POST",
+            &format!("/accounts/{id}/characters"),
+            Some(json!({"type_id": HANA})),
+        )
+        .await;
+    assert_eq!(status, 200, "{hana}");
+    let (status, club) = harness
+        .send(
+            "POST",
+            &format!("/accounts/{id}/inventory"),
+            Some(json!({"type_id": AIR_KNIGHT})),
+        )
+        .await;
+    assert_eq!(status, 200, "{club}");
+    let before = harness.builder().await;
+    let path = format!("/accounts/{id}/equipment");
+    let request = |version: u64| {
+        json!({
+            "character_id": hana["id"],
+            "club_item_id": club["id"],
+            "ball_item_id": null,
+            "expected_version": version,
+        })
+    };
+
+    let (status, body) = harness
+        .send("PUT", &path, Some(request(version(&before) + 1)))
+        .await;
+    assert_eq!((status, &body["error"]), (409, &json!("version_conflict")));
+
+    let (status, body) = harness
+        .send("PUT", &path, Some(request(version(&before))))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["version"], json!(version(&before) + 1));
+    let (status, detail) = harness.send("GET", &format!("/accounts/{id}"), None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["selected_character_id"], hana["id"]);
+    assert_eq!(
+        harness.builder().await["equipped"]["character_id"],
+        hana["id"]
+    );
+    let (action, detail) = harness.audited().await.pop().expect("row");
+    assert_eq!(action, "inventory.equipment.set");
+    assert_eq!(detail["character_id"], hana["id"]);
+
+    // An equipped club cannot be deleted from under the equipment set.
+    let (status, body) = harness
+        .send(
+            "DELETE",
+            &format!("/accounts/{id}/inventory/{}", club["id"]),
+            None,
+        )
+        .await;
+    assert_eq!((status, &body["error"]), (409, &json!("item_equipped")));
+
+    // Another account's row is not owned.
+    let (status, body) = harness
+        .send(
+            "PUT",
+            &path,
+            Some(json!({"character_id": hana["id"], "club_item_id": 999_999,
+                        "ball_item_id": null, "expected_version": version(&before) + 1})),
+        )
+        .await;
+    assert_eq!((status, &body["error"]), (409, &json!("not_owned")));
+>>>>>>> origin/main
 }

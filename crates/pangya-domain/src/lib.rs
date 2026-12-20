@@ -23,7 +23,10 @@ mod live;
 mod match_reward;
 mod player_level;
 
-pub use live::{LiveBoard, LiveHole, LivePoint, LiveShot, LiveShotEnd, LiveWeather, LiveWind};
+pub use live::{
+    LIVE_SHOT_MAX_ITEMS, LiveBoard, LiveHole, LivePoint, LiveShot, LiveShotEnd, LiveShotItems,
+    LiveWeather, LiveWind,
+};
 
 pub use match_reward::{
     LAST_LEVEL, NEUTRAL_RATE_PERCENT, RETAIL_REWARD_FORMULA, RetailCourseReward, RetailReward,
@@ -4660,12 +4663,6 @@ pub trait AdminRepository: Send + Sync {
         item_type_id: ItemTypeId,
     ) -> RepositoryFuture<'_, Result<Character, AdminMutationError>>;
 
-    /// Replaces an account's equipment selection under optimistic concurrency.
-    fn set_equipment(
-        &self,
-        request: AdminEquipmentUpdate,
-    ) -> RepositoryFuture<'_, Result<EquipmentSet, AdminMutationError>>;
-
     /// Sets one owned character's upgrade levels and mastery outright, returning it.
     fn set_character_progress(
         &self,
@@ -4981,24 +4978,6 @@ pub struct AdminItemUpdate {
     pub quantity: Option<u32>,
     /// New durability, or `None` to leave it. `Some(None)` clears it.
     pub durability: Option<Option<u32>>,
-}
-
-/// An operator's replacement of an account's equipment selection.
-///
-/// Carries `expected_version` for exactly the reason the in-game path does: two writers must
-/// not silently overwrite each other, and a client holding a stale version must be told.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AdminEquipmentUpdate {
-    /// Owning account.
-    pub account_id: AccountId,
-    /// Selected owned character.
-    pub character_id: CharacterId,
-    /// Equipped owned club set, or `None` to clear.
-    pub club_item_id: Option<InventoryItemId>,
-    /// Equipped owned ball, or `None` to clear.
-    pub ball_item_id: Option<InventoryItemId>,
-    /// The version the operator read.
-    pub expected_version: u32,
 }
 
 /// An operator's exact setting of one owned character's upgrade levels and mastery.

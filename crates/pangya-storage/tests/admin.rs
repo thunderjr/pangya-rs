@@ -1067,68 +1067,6 @@ async fn granting_editing_and_deleting_inventory_respects_every_schema_shape(poo
     );
 }
 
-#[sqlx::test(migrator = "MIGRATOR")]
-async fn equipment_writes_are_version_checked_and_bump_the_counter(pool: PgPool) {
-    use pangya_domain::{
-        AdminEquipmentUpdate, AdminItemGrant, AdminMutationError, InventoryClass, ItemTypeId,
-    };
-
-    let repository = PgRepository::new(pool);
-    let aggregate = repository
-        .create_account(account("equipowner"))
-        .await
-        .expect("aggregate created");
-    let account_id = aggregate.account.id;
-    let character_id = aggregate.character.id;
-
-    let ball = repository
-        .grant_item(AdminItemGrant {
-            account_id,
-            item_type_id: ItemTypeId::new(0x1400_00c9),
-            class: InventoryClass::Ball,
-            quantity: 1,
-            durability: None,
-        })
-        .await
-        .expect("ball granted");
-
-    let before = aggregate.equipment.version;
-    let updated = repository
-        .set_equipment(AdminEquipmentUpdate {
-            account_id,
-            character_id,
-            club_item_id: None,
-            ball_item_id: Some(ball.id),
-            expected_version: before,
-        })
-        .await
-        .expect("equipment set");
-    assert_eq!(updated.ball_item_id, Some(ball.id));
-    // The bump is what keeps the player's next in-game equip from being rejected by a version
-    // they never saw.
-    assert_eq!(updated.version, before + 1);
-
-    // Replaying the same write with the now-stale version is refused, not merged.
-    assert_eq!(
-        repository
-            .set_equipment(AdminEquipmentUpdate {
-                account_id,
-                character_id,
-                club_item_id: None,
-                ball_item_id: None,
-                expected_version: before,
-            })
-            .await,
-        Err(AdminMutationError::VersionConflict)
-    );
-
-    // An equipped item cannot be deleted out from under the equipment set.
-    assert_eq!(
-        repository.delete_item(account_id, ball.id).await,
-        Err(AdminMutationError::Equipped)
-    );
-}
-
 /// Shop platform: currency, banners, listing and a sale window round-trip, the window decides
 /// whether the server sells, a Cookie row is not a Pang offer, and a backwards window is refused
 /// by the schema.
