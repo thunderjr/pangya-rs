@@ -2175,7 +2175,7 @@ impl PgRepository {
         change: RetailEquipmentChange,
     ) -> Result<EconomyCommit<RetailEquipmentState>, RepositoryError> {
         let request_payload = retail_equipment_request_payload(&change);
-        let result_character_parts = match change {
+        let mut result_character_parts = match change {
             RetailEquipmentChange::CharacterParts {
                 character_id,
                 type_ids,
@@ -2382,8 +2382,36 @@ impl PgRepository {
                         .map_err(repository_db_error)?;
                     }
                 }
+                let character_type_id = sqlx::query_scalar::<_, i64>(
+                    "SELECT item_type_id FROM characters WHERE account_id = $1 AND id = $2",
+                )
+                .bind(account_id.get())
+                .bind(character_id.get())
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(repository_db_error)?;
+                let character_type_id =
+                    u32::try_from(character_type_id).map_err(|_| RepositoryError::CorruptData)?;
+                // A slot with no owned row keeps only one of the character's own default parts.
+                // Anything else there (the retail client sends e.g. `0x0810_2000`, a slot number
+                // with no part behind it) is taken off rather than refusing the whole outfit, as
+                // SuperSS-Dev `player::checkCharacterEquipedPart` resets such a slot
+                // (`Game Server/SESSION/player.cpp:573-580` and its `findPart` fallback). The
+                // emptied slot is drawn with the character's default by the client.
+                let mut type_ids = type_ids;
+                for (type_id, inventory_id) in type_ids.iter_mut().zip(inventory_ids) {
+                    if *type_id != 0
+                        && inventory_id == 0
+                        && !is_default_character_part(character_type_id, *type_id)
+                    {
+                        *type_id = 0;
+                    }
+                }
+                if let Some((_, result_types, _, _)) = result_character_parts.as_mut() {
+                    *result_types = type_ids;
+                }
                 for (type_id, inventory_id) in type_ids.into_iter().zip(inventory_ids) {
-                    if (type_id == 0) != (inventory_id == 0) {
+                    if type_id == 0 && inventory_id != 0 {
                         return Err(RepositoryError::CorruptData);
                     }
                     if inventory_id != 0 {
@@ -2421,7 +2449,7 @@ impl PgRepository {
                     type_ids.into_iter().zip(inventory_ids).enumerate()
                 {
                     if type_id != 0 {
-                        sqlx::query!("INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) VALUES ($1, $2, $3, $4, $5)", account_id.get(), character_id.get(), i16::try_from(index).map_err(|_| RepositoryError::CorruptData)?, i64::from(inventory_id), i64::from(type_id))
+                        sqlx::query!("INSERT INTO character_part_slots (account_id, character_id, slot_index, inventory_item_id, item_type_id) VALUES ($1, $2, $3, $4, $5)", account_id.get(), character_id.get(), i16::try_from(index).map_err(|_| RepositoryError::CorruptData)?, (inventory_id != 0).then(|| i64::from(inventory_id)), i64::from(type_id))
                             .execute(&mut *transaction).await.map_err(repository_db_error)?;
                     }
                 }
@@ -2740,6 +2768,18 @@ async fn load_character_aux_parts_connection(
         *slot = u32::try_from(type_id).map_err(|_| RepositoryError::CorruptData)?;
     }
     Ok(slots)
+}
+
+/// Whether `type_id` is one of the character's own default parts, which the client wears with no
+/// owned row behind it (uid 0). SuperSS-Dev `player::checkCharacterEquipedPart`
+/// (`Game Server/SESSION/player.cpp:573-580`) accepts these: a `Part` (group 2) carrying the
+/// default-part bits `0x0800_0400` and the character's number at bits 18..26 (its mask
+/// `((part_number | character_type << 5) << 13) | 0x0800_0400`). The character is compared
+/// exactly here, where the reference's subset test lets character 0 wear anyone's defaults.
+fn is_default_character_part(character_type_id: u32, type_id: u32) -> bool {
+    type_id >> 26 == 2
+        && type_id & 0x0800_0400 == 0x0800_0400
+        && (type_id >> 18) & 0xff == character_type_id & 0xff
 }
 
 async fn ensure_owned_character(
@@ -5324,6 +5364,28 @@ pub const fn crate_boundary() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_character_parts_follow_the_superss_mask() {
+        // Character 4 (0x0400_0004): its defaults carry 0x0810_0400 plus the slot at bit 13.
+        assert!(super::is_default_character_part(0x0400_0004, 0x0810_0400));
+        assert!(super::is_default_character_part(0x0400_0004, 0x0812_8400));
+        // Bought parts from the same account's live outfit are not defaults.
+        assert!(!super::is_default_character_part(0x0400_0004, 0x0810_0022));
+        assert!(!super::is_default_character_part(0x0400_0004, 0x0812_8800));
+        // Another character's default, either way round, and a non-part are refused.
+        assert!(!super::is_default_character_part(
+            0x0400_0004,
+            0x0800_0400 | (1 << 18)
+        ));
+        assert!(!super::is_default_character_part(
+            0x0400_0004,
+            0x0800_0400 | (5 << 18)
+        ));
+        assert!(!super::is_default_character_part(0x0400_0000, 0x0810_0400));
+        assert!(super::is_default_character_part(0x0400_0000, 0x0800_2400));
+        assert!(!super::is_default_character_part(0x0400_0004, 0x1010_0400));
+    }
+
     use std::num::NonZeroU32;
 
     use super::*;

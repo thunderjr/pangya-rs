@@ -18354,6 +18354,149 @@ async fn game_retail_owned_rings_persist_in_the_aux_slots(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+/// A character block (`0x0020` subtype 0) names slots with no owned row (uid 0): the character's
+/// own default parts, and bare slot markers such as the `0x0810_2000` the homelab client sent on
+/// 2026-12-20. SuperSS-Dev `player::checkCharacterEquipedPart` keeps the defaults and resets the
+/// rest; refusing them refused the client's whole outfit, owned and admin-equipped parts included,
+/// so every in-game outfit change failed with a status-1 `0x006b`.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_character_block_keeps_default_parts_beside_owned_ones(pool: PgPool) {
+    // Character 0 (0x0400_0000): its default parts carry 0x0800_0400 plus the slot at bit 13.
+    const DEFAULT_SLOT_1: u32 = 0x0800_0400 | (1 << 13);
+    const OWNED_SLOT_0: u32 = 0x0800_0022;
+    const FOREIGN_DEFAULT: u32 = 0x0800_0400 | (4 << 18);
+    // The shape of the client's slot-1 marker, for character 0 and slot 2: no part, no default bit.
+    const SLOT_MARKER_2: u32 = 0x0800_0000 | (2 << 13);
+    let account = create_account(&pool, "DefaultParts", 0, 0x1000_0000).await;
+    let account_id = account.account.id.get();
+    let character_type: i64 = 0x0400_0000;
+    let character_id: i64 = sqlx::query_scalar(
+        "INSERT INTO characters (account_id, item_type_id, starter_key) \
+         VALUES ($1, $2, 'e2e.default.character') RETURNING id",
+    )
+    .bind(account_id)
+    .bind(character_type)
+    .fetch_one(&pool)
+    .await
+    .expect("character");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"DefaultParts".to_vec(),
+            user_id: u32::try_from(account_id).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    // Granted after the bootstrap: this synthetic catalog has no `Part.iff`, and the warehouse
+    // projection refuses a row it cannot classify.
+    let owned_part: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items \
+         (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, $2, 'e2e.default.owned', 1, 'character_part') RETURNING id",
+    )
+    .bind(account_id)
+    .bind(i64::from(OWNED_SLOT_0))
+    .fetch_one(&pool)
+    .await
+    .expect("owned part");
+
+    const TYPES: usize = 1 + 0x00c;
+    const UIDS: usize = 1 + 0x06c;
+    let mut block = vec![0_u8; 1 + 513];
+    block[1..5].copy_from_slice(&u32::try_from(character_type).expect("type").to_le_bytes());
+    block[5..9].copy_from_slice(&u32::try_from(character_id).expect("id").to_le_bytes());
+    block[TYPES..TYPES + 4].copy_from_slice(&OWNED_SLOT_0.to_le_bytes());
+    block[UIDS..UIDS + 4].copy_from_slice(&u32::try_from(owned_part).expect("uid").to_le_bytes());
+    block[TYPES + 4..TYPES + 8].copy_from_slice(&DEFAULT_SLOT_1.to_le_bytes());
+    block[TYPES + 8..TYPES + 12].copy_from_slice(&SLOT_MARKER_2.to_le_bytes());
+    send_packet(&mut stream, key, 3, 0x0020, &block).await;
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x006b);
+    assert_eq!(
+        &ack[0..2],
+        &[4, 0],
+        "the outfit with a default part is accepted"
+    );
+    assert_eq!(
+        &ack[1 + TYPES..1 + TYPES + 12],
+        &[
+            OWNED_SLOT_0.to_le_bytes(),
+            DEFAULT_SLOT_1.to_le_bytes(),
+            [0; 4]
+        ]
+        .concat(),
+        "the owned and default parts come back; the bare marker is taken off"
+    );
+    assert_eq!(
+        &ack[1 + UIDS..1 + UIDS + 8],
+        &[
+            u32::try_from(owned_part).expect("uid").to_le_bytes(),
+            [0; 4]
+        ]
+        .concat(),
+        "the default part has no owned row"
+    );
+    let worn: Vec<(i16, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT slot_index, item_type_id, inventory_item_id FROM character_part_slots \
+         WHERE account_id = $1 AND character_id = $2 ORDER BY slot_index",
+    )
+    .bind(account_id)
+    .bind(character_id)
+    .fetch_all(&pool)
+    .await
+    .expect("part slots");
+    assert_eq!(
+        worn,
+        vec![
+            (0, i64::from(OWNED_SLOT_0), Some(owned_part)),
+            (1, i64::from(DEFAULT_SLOT_1), None),
+        ]
+    );
+
+    // Another character's default part is not this character's to wear without a row: it is
+    // taken off, and the rest of the outfit still applies.
+    let mut foreign = block.clone();
+    foreign[TYPES + 4..TYPES + 8].copy_from_slice(&FOREIGN_DEFAULT.to_le_bytes());
+    send_packet(&mut stream, key, 4, 0x0020, &foreign).await;
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, &ack[0..2]), (0x006b, &[4_u8, 0][..]));
+    assert_eq!(
+        &ack[1 + TYPES..1 + TYPES + 8],
+        &[OWNED_SLOT_0.to_le_bytes(), [0; 4]].concat()
+    );
+
+    // An owned part still needs its own row: a uid naming nothing the player owns is refused.
+    let mut unowned = block.clone();
+    unowned[UIDS..UIDS + 4].copy_from_slice(&999_999_u32.to_le_bytes());
+    send_packet(&mut stream, key, 5, 0x0020, &unowned).await;
+    assert_eq!(receive_packet(&mut stream, key).await, (0x006b, vec![1, 0]));
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 /// Issue #25: ring effects in a two-player match. A ring the host owns and wears in an aux slot
 /// is announced to both players by account uid (`0x015D` → `0x0237`), as are a two-ring terrain
 /// effect (`0x0181` → `0x0266`) and a glove activation naming a worn ring (`0x0180` → `0x0265`).
