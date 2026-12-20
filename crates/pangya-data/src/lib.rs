@@ -1462,6 +1462,28 @@ impl Catalog {
         (active != 0 && days > 0).then_some(days)
     }
 
+    /// A caddie part's prices for 1, 7, 15 and 30 days (`CaddieItem.iff` `price[0..4]`).
+    ///
+    /// SuperSS-Dev `IFF::CaddieItem` ends `price[5]:u16, unit_power_guage_start:u16`
+    /// (`Projeto IOCP/TYPE/data_iff.h:629-641`) and prices a purchase of 1, 7, 15 or 30 days with
+    /// the first four (`GAME/item_manager.cpp:493-526`). Measured on the U.S. tables (244- and
+    /// 260-byte records): "Scribble Papel" (`0x20002001`) is 250, 750, 0 and 2,000.
+    #[must_use]
+    pub fn caddie_part_prices(&self, type_id: ItemTypeId) -> Option<[u16; 4]> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::CaddieItem, type_id)?;
+        let width = record_width(record);
+        let start = width.checked_sub(12 + CLIENT_TYPE_ID_OFFSET + 4)?;
+        let bytes = record.opaque.get(start..start + 8)?;
+        let mut prices = [0_u16; 4];
+        for (index, price) in prices.iter_mut().enumerate() {
+            *price = u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]);
+        }
+        Some(prices)
+    }
+
     /// Returns what kind of card `type_id` is, its rarity and the book it belongs to.
     ///
     /// Both `Card.iff` generations are read (issue #162): the U.S. base table's 336-byte records

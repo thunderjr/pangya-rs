@@ -56,12 +56,12 @@ pub(crate) fn retail_caddie(caddie: &OwnedCaddie, now: SystemTime) -> RetailCadd
     RetailCaddie {
         uid: u32::try_from(caddie.id.get()).unwrap_or(0),
         iff_id: caddie.type_id,
-        parts_iff_id: 0,
+        parts_iff_id: caddie.parts_type_id(now),
         level: caddie.level,
         experience: caddie.experience,
         rent_flag: if caddie.monthly { 2 } else { 1 },
         days_left: caddie.days_left(now),
-        parts_days_left: 0,
+        parts_days_left: caddie.parts_hours_left(now),
         purchased: true,
         holiday_notice: caddie.holiday_notice,
     }

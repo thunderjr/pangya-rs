@@ -1346,7 +1346,9 @@ pub struct RetailCaddie {
     /// Whole days until the holiday, at least one while any time is left, zero once it began
     /// (`CaddieInfoEx::updateEndDate`, `pangya_game_st.h:1116-1125`).
     pub days_left: u16,
-    /// Days left on the equipped part.
+    /// Time left on the worn part. SuperSS-Dev counts it in hours, at least one while any time
+    /// remains (`CaddieInfoEx::updatePartsEndDate`, `pangya_game_st.h:1095-1115`); K4T calls it
+    /// days. The name is kept from that earlier reading.
     pub parts_days_left: u16,
     /// Bought rather than granted.
     pub purchased: bool,

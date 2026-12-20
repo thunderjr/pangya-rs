@@ -85,7 +85,10 @@ use pangya_domain::{
     StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
     StrokeRosterOrder,
 };
-use pangya_domain::{BoxOpen, MailAttachment, RentalChange, RentalChangeKind, RentalChanged};
+use pangya_domain::{
+    BoxOpen, CaddiePartOutcome, CaddiePartPurchase, MailAttachment, RentalChange, RentalChangeKind,
+    RentalChanged,
+};
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
@@ -209,7 +212,8 @@ use pangya_protocol::{
     RETAIL_GRAND_PRIX_LEAVE_ROOM, RetailGrandPrixBots, RetailGrandPrixClearUpdated,
     RetailGrandPrixEnterRoom, RetailGrandPrixLobbyJoined, RetailGrandPrixLobbyLeft,
     RetailGrandPrixPodium, RetailGrandPrixPodiumEntry, RetailGrandPrixRoomLeft,
-    RetailGrandPrixRoomRefused, grand_prix_average_score,
+    RetailGrandPrixRoomRefused, RetailGrandPrixTrophy, RetailGrandPrixTrophyList,
+    RetailGrandPrixTrophyWon, grand_prix_average_score,
 };
 use pangya_protocol::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
@@ -832,6 +836,11 @@ pub struct GameRuntimeConfig {
     /// Settles retail matches under the `retail-v1` reward (Pang and experience as SuperSS
     /// pays them) instead of the synthetic contracts. `None` keeps the synthetic contracts.
     pub retail_rewards: Option<RetailRewardConfig>,
+    /// Lets the master of a tournament room start it alone with the room chat command
+    /// `!start`. The retail client keeps Start disabled for a lone tournament master; SuperSS
+    /// works around it by showing a visual bot in the roster (`GAME/room.cpp:1331-1440`,
+    /// `:3559-3563`, `:5941-5943`). Off by default.
+    pub allow_solo_tourney: bool,
 }
 
 impl Default for GameRuntimeConfig {
@@ -847,6 +856,7 @@ impl Default for GameRuntimeConfig {
             login_bonus: None,
             retail_bootstrap: false,
             retail_rewards: None,
+            allow_solo_tourney: false,
         }
     }
 }
@@ -2881,7 +2891,13 @@ where
                                 let chat = decode_packet_payload::<GameChat>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if chat.nickname != established.nickname.display().as_bytes() { break Err(GameRuntimeError::Protocol); }
                                 if !chats.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
-                                self.social.chat(connection_id, chat.nickname, chat.message);
+                                let solo_start = state == GameState::InRoom
+                                    && self.config.allow_solo_tourney
+                                    && chat.message.trim_ascii() == SOLO_TOURNEY_COMMAND
+                                    && self.start_solo_tourney(established).await?;
+                                if !solo_start {
+                                    self.social.chat(connection_id, chat.nickname, chat.message);
+                                }
                             } else if self.config.retail_bootstrap && frame.opcode == <Whisper as DecodePacket>::OPCODE {
                                 let whisper = decode_packet_payload::<Whisper>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if !whispers.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
@@ -5743,10 +5759,42 @@ where
                     players.push(*player);
                 }
             }
+            if let Some(paid) = players.last() {
+                self.grant_retail_caddie_experience(
+                    result.match_id(),
+                    account_id,
+                    paid.experience_reward()
+                        .saturating_add(paid.card_experience_bonus()),
+                )
+                .await;
+            }
         }
         match pangya_domain::StrokeSeats::from_slice(&players) {
             Ok(players) => StrokeMatchResult::new(result.match_id(), result.result_key(), players),
             Err(_) => result,
+        }
+    }
+
+    /// Adds a settled match's experience to the player's equipped caddie (SuperSS-Dev
+    /// `player::addCaddieExp`, `SESSION/player.cpp:210-251`, called with the match's final
+    /// experience from every mode but practice, e.g. `GAME/versus.cpp:495-503`,
+    /// `GAME/tourney.cpp:1301-1309`; `GAME/practice.cpp:430-436` leaves it out). The client
+    /// reads the caddie's level from its next roster, as in SuperSS.
+    async fn grant_retail_caddie_experience(
+        &self,
+        match_id: MatchId,
+        account_id: AccountId,
+        experience: u64,
+    ) {
+        if experience == 0 {
+            return;
+        }
+        if let Err(error) = self
+            .repository
+            .grant_caddie_experience(match_id, account_id, experience)
+            .await
+        {
+            tracing::warn!(?error, "caddie experience not granted");
         }
     }
 
@@ -6289,11 +6337,19 @@ where
                         },
                     )
                     .await?;
+                    // The current season (`5`) holds every trophy this server has awarded; it
+                    // has no earlier seasons (`0`) (SuperSS `game_server.cpp:2542`).
+                    let trophies = if request_type == 5 {
+                        self.retail_grand_prix_trophies(i64::from(user_id)).await
+                    } else {
+                        Vec::new()
+                    };
                     self.send(
                         framed,
                         &UserGrandPrixTrophiesInfoResponse {
                             request_type,
                             user_id,
+                            trophies,
                         },
                     )
                     .await?;
@@ -7766,11 +7822,16 @@ where
         // Every finisher gets the event's rewards; the rank's follow when its row exists, the
         // table holding one per paid rank, best first (`grand_prix.cpp:1733-1820`).
         let rank_rewards = self.catalog.grand_prix_rank_rewards(field.event.link);
-        let rank_items = usize::try_from(position - 1)
+        let rank_reward = usize::try_from(position - 1)
             .ok()
-            .and_then(|index| rank_rewards.get(index))
+            .and_then(|index| rank_rewards.get(index));
+        let rank_items = rank_reward
             .map(|reward| reward.items.clone())
             .unwrap_or_default();
+        // The rank's trophy (`GrandPrix::sendTrofel`, `grand_prix.cpp:1623-1716`).
+        let trophy = rank_reward
+            .map(|reward| reward.trophy)
+            .filter(|trophy| *trophy != 0);
         let rewards = field
             .event
             .rewards
@@ -7792,6 +7853,7 @@ where
                 event_link: field.event.link,
                 position,
                 rewards,
+                trophy,
             })
             .await
         {
@@ -7807,6 +7869,30 @@ where
             rewards = recorded.granted.len(),
             "retail Grand Prix finished"
         );
+        // The trophy comes before the rewards, as SuperSS sends it (`grand_prix.cpp:1574-1578`):
+        // `0x025C` names it and a `0x0216` shows the count.
+        if let Some(won) = recorded.trophy {
+            self.send(
+                framed,
+                &RetailGrandPrixTrophyWon {
+                    trophy_type_id: won.trophy.type_id,
+                },
+            )
+            .await?;
+            self.send(
+                framed,
+                &RetailClubItemsUpdate {
+                    unix_time: unix_seconds(self.clock.now()),
+                    entries: vec![RetailClubItemEntry::Item {
+                        type_id: won.trophy.type_id,
+                        id: u32::try_from(won.trophy.id).unwrap_or(0),
+                        before: won.quantity_before,
+                        after: won.trophy.quantity,
+                    }],
+                },
+            )
+            .await?;
+        }
         if !recorded.granted.is_empty() {
             self.send(
                 framed,
@@ -7837,6 +7923,25 @@ where
             .await?;
         }
         Ok(())
+    }
+
+    /// A player's Grand Prix trophies as the client lists them; none when unreadable.
+    async fn retail_grand_prix_trophies(&self, account_id: i64) -> Vec<RetailGrandPrixTrophy> {
+        let Ok(account_id) = AccountId::new(account_id) else {
+            return Vec::new();
+        };
+        self.repository
+            .load_grand_prix_trophies(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .take(pangya_protocol::MAX_GRAND_PRIX_TROPHIES)
+            .map(|trophy| RetailGrandPrixTrophy {
+                id: u32::try_from(trophy.id).unwrap_or(0),
+                type_id: trophy.type_id,
+                quantity: trophy.quantity,
+            })
+            .collect()
     }
 
     /// The Grand Prix the connection's room runs, if it is one.
@@ -9657,6 +9762,17 @@ where
                         idle_deadline,
                     )
                     .await?;
+                // A tournament or Grand Prix card trains the caddie; practice does not.
+                if match_context.tourney.is_some() || match_context.grand_prix.is_some() {
+                    self.grant_retail_caddie_experience(
+                        committed.match_id(),
+                        identity.account_id,
+                        committed
+                            .experience_reward()
+                            .saturating_add(committed.card_experience_bonus()),
+                    )
+                    .await;
+                }
                 if let Some(card) = match_context.tourney.as_mut() {
                     // A tournament card waits for the rest of the field: the results, balance
                     // and achievements follow the room's ranking (`send_tourney_results`).
@@ -12153,6 +12269,31 @@ where
                 purchase_sequence,
                 line_index,
             );
+            if definition.kind == ItemKind::CaddieItem {
+                match self
+                    .buy_retail_caddie_part(account_id, operation_id, item, &definition)
+                    .await?
+                {
+                    Ok((row, pang)) => {
+                        pang_balance = Some(pang);
+                        granted.push(row);
+                        continue;
+                    }
+                    Err(status) => {
+                        let (pang, points) = self.retail_balances(account_id).await?;
+                        return self
+                            .send(
+                                framed,
+                                &RetailPurchaseResponse {
+                                    status,
+                                    pang,
+                                    points,
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
             // The single-row inventory purchase covers the four kinds it was built for, at a
             // price; every other kind, and every free row, is granted through the bundle path.
             let single_row = matches!(
@@ -12419,6 +12560,87 @@ where
             },
         )
         .await
+    }
+
+    /// Buys days of a part for the player's caddie it belongs to.
+    ///
+    /// SuperSS prices 1, 7, 15 or 30 days with `CaddieItem.iff` `price[0..4]`, in the row's
+    /// currency (`GAME/item_manager.cpp:493-526`), refuses with `11` when the player has no such
+    /// caddie (`GAME/channel.cpp:5970-5978`), and files the part as the `0x00aa` row
+    /// `{part, caddie id, hours, flag 2}` (`PACKET/packet_func_sv.cpp:5165-5195`). The answer is
+    /// the slot row and the Pang balance after, or the `0x0068` status to refuse with.
+    async fn buy_retail_caddie_part(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        item: &RetailPurchaseItem,
+        definition: &ItemDefinition,
+    ) -> Result<Result<(RetailSlotAssignItem, u64), u32>, GameRuntimeError> {
+        let refused = RetailPurchaseResponse::REFUSED;
+        let Some(economy) = self.config.economy else {
+            return Ok(Err(refused));
+        };
+        let Some(prices) = self.catalog.caddie_part_prices(definition.type_id) else {
+            return Ok(Err(refused));
+        };
+        let price = match item.days {
+            1 => prices[0],
+            7 => prices[1],
+            15 => prices[2],
+            30 => prices[3],
+            _ => 0,
+        };
+        let Some((currency, _)) = definition.price() else {
+            return Ok(Err(refused));
+        };
+        if price == 0 {
+            tracing::debug!(
+                days = item.days,
+                "caddie part refused: no price for those days"
+            );
+            return Ok(Err(refused));
+        }
+        let outcome = timeout(
+            economy.command_timeout,
+            self.repository.buy_caddie_part(CaddiePartPurchase {
+                account_id,
+                operation_id,
+                caddie_type_id: pangya_domain::caddie_of_part(definition.type_id.get()),
+                parts_type_id: definition.type_id.get(),
+                days: item.days,
+                currency,
+                cost: u64::from(price),
+            }),
+        )
+        .await
+        .map_err(|_| GameRuntimeError::Timeout)?
+        .map_err(|_| GameRuntimeError::EconomyPersistence)?;
+        Ok(match outcome {
+            CaddiePartOutcome::Bought {
+                caddie_id,
+                parts_until,
+                pang_balance,
+                ..
+            } => {
+                let now = self.clock.now();
+                let hours = parts_until
+                    .duration_since(now)
+                    .map_or(0, |left| left.as_secs().div_ceil(3_600));
+                Ok((
+                    RetailSlotAssignItem {
+                        item_type_id: definition.type_id.get(),
+                        inventory_slot: u32::try_from(caddie_id.get()).unwrap_or(0),
+                        quantity_after: 1,
+                        rental_days: u16::try_from(hours).unwrap_or(u16::MAX),
+                        time_flag: 2,
+                        ends_at: Some(i64::from(unix_seconds(parts_until))),
+                    },
+                    pang_balance,
+                ))
+            }
+            CaddiePartOutcome::NoCaddie => Err(RetailPurchaseResponse::NO_CADDIE),
+            CaddiePartOutcome::Insufficient => Err(refused),
+        })
     }
 
     /// What a bundle purchase grants: a set's contents from `SetItem.iff` at their catalog
@@ -16710,7 +16932,24 @@ where
                 points: snapshot.profile.points,
             },
         )
-        .await
+        .await?;
+        // The player's own Grand Prix trophies (`0x025D`), after the balances, as SuperSS sends
+        // them (`login_task.cpp:182-198`). Every trophy this server awards belongs to the
+        // current season; a player with none is sent nothing.
+        let trophies = self
+            .retail_grand_prix_trophies(snapshot.account.id.get())
+            .await;
+        if !trophies.is_empty() {
+            self.send(
+                framed,
+                &RetailGrandPrixTrophyList {
+                    season: 5,
+                    trophies,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Sends one rostered container as its chunk sequence.
@@ -18048,6 +18287,8 @@ const RETAIL_C2S_REJOIN_INVITED: u16 = 0x00b4;
 /// Cosmetic lounge/avatar action sent by clicks in the room's character stage.
 const RETAIL_C2S_LOUNGE_ACTION: u16 = 0x0063;
 const RETAIL_C2S_START_MATCH: u16 = 0x000e;
+/// Room chat that starts a tournament for its lone master (`[game] allow_solo_tourney`).
+const SOLO_TOURNEY_COMMAND: &[u8] = b"!start";
 const RETAIL_C2S_HOLE_LOAD_FINISHED: u16 = 0x0011;
 const RETAIL_C2S_SHOT_COMMIT: u16 = 0x0012;
 /// Shot and game timers a retail solo hole shows. Nothing enforces them: a practice hole has
@@ -18816,6 +19057,7 @@ mod tests {
     fn retail_purchase_operation_id_scopes_replays_and_distinct_lines() {
         let account = AccountId::new(7).unwrap_or_else(|_| unreachable!());
         let item = RetailPurchaseItem {
+            days: 0,
             item_type_id: 0x1400_00c9,
             quantity: 50,
             claimed_cost_pang: 77,
