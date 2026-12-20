@@ -54,6 +54,7 @@ const SHIPPED_TABLES: &[(&str, &str)] = &[
     ("GrandPrixSpecialHole.iff", "grand_prix_special_hole"),
     ("GrandPrixAIOptionalData.sff", "grand_prix_ai_optional_data"),
     ("LevelUpPrizeItem.iff", "level_up_prize"),
+    ("TimeLimitItem.iff", "time_limit_item"),
 ];
 
 fn archive_path() -> Option<PathBuf> {
@@ -131,6 +132,11 @@ fn the_shipped_client_tables_load() {
     for (filename, kind) in SHIPPED_TABLES {
         let bytes = zip_member(&archive, filename).unwrap_or_else(|| panic!("{filename} missing"));
         let count = u16_at(&bytes, 0);
+        // The U.S. PAK ships `TimeLimitItem.iff` empty; the publish leaves an empty optional
+        // table out of the manifest (`OPTIONAL_SERVER_TABLES` in `author-client-iff.py`).
+        if count == 0 && *filename == "TimeLimitItem.iff" {
+            continue;
+        }
         let binding = u16_at(&bytes, 2);
         let version = u32_at(&bytes, 4);
         let record_size = (bytes.len() - 8) / count;
@@ -430,6 +436,24 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // Item buffs (#26): the Sweet Yam adds 5 % experience for two hours, the Golden one 50 %,
+    // when the archive carries the buff rows (the stock PAK's table is empty).
+    if let Some(sweet) = catalog.time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b3)) {
+        assert_eq!(
+            sweet,
+            pangya_data::TimeLimitItem {
+                kind: 1,
+                percent: 5,
+                minutes: 120
+            }
+        );
+        assert_eq!(
+            catalog
+                .time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b4))
+                .map(|row| row.percent),
+            Some(50)
+        );
+    }
     // Caddie parts (#19): prices for 1, 7, 15 and 30 days.
     assert_eq!(
         catalog.caddie_part_prices(pangya_domain::ItemTypeId::new(0x2000_2001)),

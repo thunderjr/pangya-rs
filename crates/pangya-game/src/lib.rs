@@ -86,8 +86,8 @@ use pangya_domain::{
     StrokeRosterOrder,
 };
 use pangya_domain::{
-    BoxOpen, CaddiePartOutcome, CaddiePartPurchase, MailAttachment, RentalChange, RentalChangeKind,
-    RentalChanged,
+    ActiveItemBuff, BoxOpen, CaddiePartOutcome, CaddiePartPurchase, ItemBuffUse, MailAttachment,
+    RentalChange, RentalChangeKind, RentalChanged,
 };
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
@@ -216,9 +216,12 @@ use pangya_protocol::{
     RetailGrandPrixTrophyWon, grand_prix_average_score,
 };
 use pangya_protocol::{
-    RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
-    RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
-    RetailRentalDelete, RetailRentalExtend, RetailRentalResult,
+    RETAIL_ITEM_BUFF_DEPLETED, RETAIL_ITEM_BUFF_NO_ITEM, RETAIL_ITEM_BUFF_NO_TABLE,
+    RETAIL_ITEM_BUFF_NOT_AN_ITEM, RETAIL_ITEM_BUFF_NOT_OWNED, RETAIL_ITEM_BUFF_REMOVE_FAILED,
+    RETAIL_ITEM_BUFF_SYSTEM, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuff,
+    RetailItemBuffList, RetailItemBuffRefusal, RetailItemBuffStarted, RetailItemBuffUse,
+    RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction, RetailRentalDelete,
+    RetailRentalExtend, RetailRentalResult,
 };
 use pangya_protocol::{RETAIL_MASTERY_EXPAND_FAILED, RetailClubItemEntry, RetailClubItemsUpdate};
 use pangya_protocol::{
@@ -5722,6 +5725,25 @@ where
                 match card.effect {
                     2 => pang += u64::from(card.amount),
                     3 => experience += u64::from(card.amount),
+                    _ => {}
+                }
+            }
+        }
+        // Item buffs add to the same rates (SuperSS `Game::requestInitItemUsedGame`,
+        // `GAME/game.cpp:1972-2000`): type 1 experience by its percent; 2 and 3 both by their
+        // percent, or 100 without one; 4 experience and 5 Pang by 100.
+        if let Ok(buffs) = self.repository.active_item_buffs(account_id).await {
+            for buff in buffs {
+                let percent = u64::from(buff.percent);
+                match buff.kind {
+                    1 => experience += percent,
+                    2 | 3 => {
+                        let percent = if percent > 0 { percent } else { 100 };
+                        pang += percent;
+                        experience += percent;
+                    }
+                    4 => experience += 100,
+                    5 => pang += 100,
                     _ => {}
                 }
             }
@@ -15104,17 +15126,21 @@ where
                 .await
             }
             <RetailItemBuffUse as DecodePacket>::OPCODE => {
-                // A buff needs its `TimeLimitItem.iff` row and durable active-buff state, neither
-                // of which exists yet; SuperSS-Dev refuses with this code when the row is absent
-                // (`channel.cpp:13365-13366`) and the item stays in the inventory.
-                tracing::debug!("retail item buff refused: no buff table");
-                self.send(
-                    framed,
-                    &RetailItemBuffRefusal {
-                        status: RETAIL_ITEM_BUFF_NO_TABLE,
-                    },
-                )
-                .await
+                let answer = match decode_packet_payload::<RetailItemBuffUse>(
+                    payload,
+                    profile,
+                    ServiceKind::Game,
+                ) {
+                    Ok(request) => {
+                        self.use_retail_item_buff(account_id, operation_id, request.item_type_id)
+                            .await
+                    }
+                    Err(_) => Err(RETAIL_ITEM_BUFF_NO_ITEM),
+                };
+                match answer {
+                    Ok(buff) => self.send(framed, &RetailItemBuffStarted(buff)).await,
+                    Err(status) => self.send(framed, &RetailItemBuffRefusal { status }).await,
+                }
             }
             _ => {
                 // A refill adds balls to a stack, but a ball is one unique row here (a retail
@@ -15122,6 +15148,73 @@ where
                 // count to raise. SuperSS-Dev's refusal (`channel.cpp:13596-13600`).
                 tracing::debug!("retail comet refill refused: balls are not stacked");
                 self.send(framed, &RetailCometRefillRefusal).await
+            }
+        }
+    }
+
+    /// Uses one item to start or extend its `TimeLimitItem.iff` buff.
+    ///
+    /// SuperSS-Dev `channel::requestUseItemBuff` (`GAME/channel.cpp:13327-13480`) checks, in
+    /// order: an item is named, owned, left, an `Item.iff` row, and has a `TimeLimitItem.iff`
+    /// row; each failure has its own code. The answer carries the whole run as `tempo`.
+    async fn use_retail_item_buff(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        item_type_id: u32,
+    ) -> Result<RetailItemBuff, u32> {
+        if item_type_id == 0 {
+            return Err(RETAIL_ITEM_BUFF_NO_ITEM);
+        }
+        let economy = self.config.economy.ok_or(RETAIL_ITEM_BUFF_SYSTEM)?;
+        let type_id = ItemTypeId::new(item_type_id);
+        let snapshot = self
+            .repository
+            .load_player_snapshot(account_id)
+            .await
+            .map_err(|_| RETAIL_ITEM_BUFF_SYSTEM)?;
+        let owned = snapshot
+            .inventory
+            .iter()
+            .find(|item| item.item_type_id == type_id)
+            .ok_or(RETAIL_ITEM_BUFF_NOT_OWNED)?;
+        if owned.quantity < 1 {
+            return Err(RETAIL_ITEM_BUFF_DEPLETED);
+        }
+        if self
+            .catalog
+            .item_definition(type_id)
+            .is_none_or(|definition| definition.kind != ItemKind::Consumable)
+        {
+            return Err(RETAIL_ITEM_BUFF_NOT_AN_ITEM);
+        }
+        let row = self
+            .catalog
+            .time_limit_item(type_id)
+            .filter(|row| row.minutes > 0)
+            .ok_or(RETAIL_ITEM_BUFF_NO_TABLE)?;
+        let used = timeout(
+            economy.command_timeout,
+            self.repository.use_item_buff(ItemBuffUse {
+                account_id,
+                operation_id,
+                item_type_id: type_id,
+                kind: row.kind,
+                percent: row.percent,
+                minutes: row.minutes,
+            }),
+        )
+        .await
+        .map_err(|_| RETAIL_ITEM_BUFF_SYSTEM)?;
+        match used {
+            Ok(EconomyCommit::Committed(used) | EconomyCommit::Replayed(used)) => {
+                Ok(retail_item_buff(used.buff, used.buff.started_at))
+            }
+            Err(EconomyError::NotOwned) => Err(RETAIL_ITEM_BUFF_NOT_OWNED),
+            Err(EconomyError::Depleted) => Err(RETAIL_ITEM_BUFF_DEPLETED),
+            Err(error) => {
+                tracing::debug!(%error, "retail item buff refused");
+                Err(RETAIL_ITEM_BUFF_REMOVE_FAILED)
             }
         }
     }
@@ -16917,6 +17010,27 @@ where
             },
         )
         .await?;
+        // Running item buffs, which SuperSS lists after the cards (`GAME/login_task.cpp:176-177`).
+        // It sends the list even when empty; an account with none is sent nothing, which leaves
+        // the client exactly as an empty list would.
+        let buffs = self
+            .repository
+            .active_item_buffs(snapshot.account.id)
+            .await
+            .unwrap_or_default();
+        if !buffs.is_empty() {
+            let now = i64::from(unix_seconds(self.clock.now()));
+            self.send(
+                framed,
+                &RetailItemBuffList {
+                    buffs: buffs
+                        .into_iter()
+                        .map(|buff| retail_item_buff(buff, now))
+                        .collect(),
+                },
+            )
+            .await?;
+        }
         self.send(
             framed,
             &RetailPointBalance {
@@ -17793,6 +17907,17 @@ fn retail_item_slot_operation_id(use_operation: EconomyOperationId) -> EconomyOp
 ///
 /// A use is identified by match, account, type and how many of that type this connection had
 /// already used, so a replayed debit for the same use cannot consume a second item.
+/// One running buff as `0x0181` carries it, with `tempo` counted from `from`: its start right
+/// after a use, now in the login list.
+fn retail_item_buff(buff: ActiveItemBuff, from: i64) -> RetailItemBuff {
+    RetailItemBuff {
+        item_type_id: buff.item_type_id.get(),
+        kind: buff.kind,
+        started_at: buff.started_at,
+        seconds: u32::try_from(buff.expires_at.saturating_sub(from).max(0)).unwrap_or(u32::MAX),
+    }
+}
+
 fn retail_item_use_operation_id(
     account_id: AccountId,
     match_id: MatchId,

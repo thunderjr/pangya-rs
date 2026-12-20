@@ -207,9 +207,13 @@ pub use us852_grand_prix::{
     grand_prix_average_score,
 };
 pub use us852_inventory::{
-    RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
-    RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult, RetailRentalAction,
-    RetailRentalDelete, RetailRentalExtend, RetailRentalRequest, RetailRentalResult,
+    RETAIL_ITEM_BUFF_BYTES, RETAIL_ITEM_BUFF_DEPLETED, RETAIL_ITEM_BUFF_NO_ITEM,
+    RETAIL_ITEM_BUFF_NO_TABLE, RETAIL_ITEM_BUFF_NOT_AN_ITEM, RETAIL_ITEM_BUFF_NOT_OWNED,
+    RETAIL_ITEM_BUFF_REMOVE_FAILED, RETAIL_ITEM_BUFF_SYSTEM, RetailCometRefill,
+    RetailCometRefillRefusal, RetailItemBuff, RetailItemBuffList, RetailItemBuffRefusal,
+    RetailItemBuffStarted, RetailItemBuffUse, RetailItemDiscard, RetailItemDiscardResult,
+    RetailRentalAction, RetailRentalDelete, RetailRentalExtend, RetailRentalRequest,
+    RetailRentalResult,
 };
 pub use us852_locker::{
     LOCKER_ITEM_BYTES, LOCKER_MAX_ITEMS_PER_MOVE, LOCKER_PASSWORD_MAX, LOCKER_TRADE_ITEM_BYTES,
