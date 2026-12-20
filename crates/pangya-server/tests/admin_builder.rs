@@ -773,6 +773,11 @@ async fn a_preview_derives_an_unsaved_build_and_writes_nothing(pool: PgPool) {
     assert_eq!(derived["extra_power"]["mascot"], 2);
     // Nuri card -1, Pippin +3.
     assert_eq!(derived["extra_power"]["card"], 2);
+    // 1W: 230 + 2 * (24 - 15) + mascot 2 + cards 2; a power shot adds 10, two add 20.
+    assert_eq!(
+        derived["club_ranges"][0],
+        json!({"club": "1W", "no_power_shot": 252, "one_power_shot": 262, "two_power_shot": 272})
+    );
     assert!(harness.audited().await.is_empty());
     assert_eq!(harness.builder().await["characters"], before["characters"]);
 }
@@ -958,4 +963,131 @@ async fn the_equipment_endpoint_moves_the_selected_character(pool: PgPool) {
         )
         .await;
     assert_eq!((status, &body["error"]), (409, &json!("not_owned")));
+}
+
+/// The third caddie slot opens only with a worn part that opens it, as the game decides it; the
+/// builder, its preview and its save all apply that rule.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn slot_seven_opens_only_with_a_part_that_opens_it(pool: PgPool) {
+    let harness = harness(pool).await;
+    let id = harness.player.get();
+    let before = harness.builder().await;
+    let character = character_id(&before);
+    let slot =
+        |builder: &Value, slot: usize| builder["characters"][0]["card_slots"][slot - 1].clone();
+    assert_eq!(slot(&before, 7)["open"], false);
+    assert_eq!(slot(&before, 5)["open"], true);
+    assert_eq!(slot(&before, 8)["needs_patcher"], true);
+
+    let path = format!("/accounts/{id}/builder/characters/{character}");
+    let build = |parts: Value, version: u64| {
+        json!({
+            "expected_version": version,
+            "stats": [0, 0, 0, 0, 0],
+            "mastery": 0,
+            "parts": parts,
+            "cards": cards(&[(7, PIPPIN_CARD)]),
+            "grant_missing": true,
+        })
+    };
+    let (status, body) = harness
+        .send("PUT", &path, Some(build(json!([GLOVE]), version(&before))))
+        .await;
+    assert_eq!((status, &body["error"]), (400, &json!("card_slot_locked")));
+
+    // The preview shows the slot open as soon as the draft wears the tee.
+    let preview = |parts: Value| json!({"character_type_id": NURI, "parts": parts, "cards": cards(&[(7, PIPPIN_CARD)])});
+    let (status, closed) = harness
+        .send(
+            "POST",
+            &format!("/accounts/{id}/builder/preview"),
+            Some(preview(json!([GLOVE]))),
+        )
+        .await;
+    assert_eq!(status, 200, "{closed}");
+    assert_eq!(closed["card_slots"][6]["open"], false);
+    let (_, open) = harness
+        .send(
+            "POST",
+            &format!("/accounts/{id}/builder/preview"),
+            Some(preview(json!([TEE]))),
+        )
+        .await;
+    assert_eq!(open["card_slots"][6]["open"], true);
+    assert_eq!(open["card_slots"][6]["opened_by"], json!([TEE]));
+    assert!(
+        open["power_slot"].is_number(),
+        "the totals are still there: {open}"
+    );
+
+    let (status, saved) = harness
+        .send("PUT", &path, Some(build(json!([TEE]), version(&before))))
+        .await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(slot(&saved, 7)["open"], true);
+    assert_eq!(slot(&saved, 7)["opened_by"], json!([TEE]));
+    assert_eq!(saved["characters"][0]["cards"][6], PIPPIN_CARD);
+
+    // Taking the tee off closes the slot but leaves the card, as the game does.
+    let mut keep = build(json!([GLOVE]), version(&saved));
+    keep["cards"] = json!(cards(&[(7, PIPPIN_CARD)]));
+    let (status, kept) = harness.send("PUT", &path, Some(keep)).await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(slot(&kept, 7)["open"], false);
+    assert_eq!(kept["characters"][0]["cards"][6], PIPPIN_CARD);
+}
+
+/// Catalog rows carry what each item adds, from the same readers as the loadout totals.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn catalog_rows_carry_item_stats_and_slots(pool: PgPool) {
+    let harness = harness(pool).await;
+    let ids = [TEE, AIR_KNIGHT, EMBER, POWER_RING, PIPPIN_CADDIE, BALL]
+        .map(|id| id.to_string())
+        .join(",");
+    let (status, rows) = harness
+        .send("GET", &format!("/catalog?ids={ids}"), None)
+        .await;
+    assert_eq!(status, 200, "{rows}");
+    let details = |type_id: u32| {
+        rows.as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["type_id"] == type_id)
+            .map(|row| row["details"].clone())
+            .expect("row")
+    };
+    assert_eq!(
+        details(TEE),
+        json!({"stats": [1, 0, 0, 0, 0], "stat_slots": [2, 0, 0, 0, 0],
+               "card_slots": {"character": 0, "caddie": 1, "npc": 0}})
+    );
+    assert_eq!(
+        details(AIR_KNIGHT),
+        json!({"stats": [6, 6, 4, 3, 3], "stat_slots": [8, 9, 8, 3, 3],
+               "upgrade_room": [2, 3, 4, 0, 0]})
+    );
+    assert_eq!(details(EMBER)["drive"], 2);
+    assert_eq!(details(POWER_RING)["drive"], 4);
+    assert_eq!(details(POWER_RING)["stats"], json!([1, 0, 0, 0, 0]));
+    assert_eq!(details(PIPPIN_CADDIE)["stats"], json!([2, 0, 0, 0, 0]));
+    // A ball adds nothing to the totals, so it carries no details.
+    assert_eq!(details(BALL), Value::Null);
+
+    // A pending card slot override shows next to the table's own counts.
+    let (status, _) = harness
+        .send(
+            "PUT",
+            &format!("/card-slots/{TEE}"),
+            Some(json!({"character": 1, "caddie": 1, "npc": 0})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (_, rows) = harness
+        .send("GET", &format!("/catalog?ids={TEE}"), None)
+        .await;
+    assert_eq!(
+        rows[0]["details"]["card_slots_override"],
+        json!({"character": 1, "caddie": 1, "npc": 0})
+    );
+    assert_eq!(rows[0]["details"]["card_slots"]["character"], 0);
 }

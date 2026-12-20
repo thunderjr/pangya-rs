@@ -60,6 +60,9 @@ struct CatalogItem {
     /// The Cookie price the client's tables carry for a cash row, `null` otherwise.
     client_cookie: Option<u64>,
     max_stack: Option<u32>,
+    /// Stats, slots and drive bonus, for families that add to a loadout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<crate::item_details::ItemDetails>,
 }
 
 #[derive(Serialize)]
@@ -93,6 +96,7 @@ pub(crate) async fn list(
         .filter(|value| !value.is_empty());
     let ids = query.ids.as_deref().map(parse_ids).transpose()?;
     let limit = query.limit.unwrap_or(100).clamp(1, MAX_ITEMS);
+    let overrides = state.repository.list_part_card_slots().await?;
     let offset = query.offset.unwrap_or(0);
 
     let items = catalog
@@ -142,6 +146,12 @@ pub(crate) async fn list(
                     ItemStacking::Stackable { max_stack } => Some(max_stack),
                     ItemStacking::Unique => None,
                 }),
+                details: crate::item_details::item_details(
+                    catalog,
+                    family,
+                    record.type_id,
+                    &overrides,
+                ),
             }
         })
         .collect::<Vec<_>>();
