@@ -240,15 +240,15 @@ pub use us852_mail::{
     RetailMailboxPage, RetailMailboxRequest, RetailUnreadMail,
 };
 pub use us852_match::{
-    MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES, RetailAimRotate,
-    RetailCourseTreasurePoints, RetailFinishHole, RetailHole, RetailHoleWeather, RetailHoleWind,
-    RetailLoadProgress, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen,
-    RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
-    RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailRateTable, RetailShotCommitRelay,
-    RetailShotSync, RetailStanding, RetailTeamHoleFinish, RetailTeamMatchDecided,
-    RetailTeamMatchFinish, RetailTeamStanding, RetailTreasureDraw, RetailTreasureDrawn,
-    RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd,
-    RetailTurnStart, RetailWeather, SHOT_DISPLAY_CLEAR_BONUS, SHOT_DISPLAY_HOLED,
+    MAX_MATCH_HOLES, MAX_MATCH_STANDINGS, RATE_TABLE_BYTES, RETAIL_STANDING_BYTES,
+    RetailActiveBooster, RetailAimRotate, RetailCourseTreasurePoints, RetailFinishHole, RetailHole,
+    RetailHoleWeather, RetailHoleWind, RetailLoadProgress, RetailMascotSeed, RetailMatchFinish,
+    RetailMatchInfo, RetailMatchOpen, RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart,
+    RetailPangRate, RetailPlayerStartHole, RetailPracticeShotSync, RetailPracticeShotSyncRequest,
+    RetailRateTable, RetailShotCommitRelay, RetailShotSync, RetailStanding, RetailTeamHoleFinish,
+    RetailTeamMatchDecided, RetailTeamMatchFinish, RetailTeamStanding, RetailTreasureDraw,
+    RetailTreasureDrawn, RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon,
+    RetailTurnEnd, RetailTurnStart, RetailWeather, SHOT_DISPLAY_CLEAR_BONUS, SHOT_DISPLAY_HOLED,
 };
 pub use us852_match_relay::{
     RETAIL_MAX_CLUB_INDEX, RetailAimRotateRequest, RetailClubChangeAnnounce,

@@ -116,9 +116,9 @@ use pangya_protocol::{
     RETAIL_RECENT_PLAYERS, RETAIL_SPECIAL_CARD_FAILED, RETAIL_SPECIAL_CARD_NOT_OWNED,
     RETAIL_SPECIAL_CARD_NOT_SPECIAL, RETAIL_SPECIAL_CARD_UNKNOWN,
     RETAIL_SPECIAL_CARD_UNKNOWN_EFFECT, RETAIL_SPECIAL_CARD_ZERO, RepairCommitted, RepairRequest,
-    RetailAimRotate, RetailAimRotateRequest, RetailBigPapelPlay, RetailBigPapelPlayed,
-    RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,
-    RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
+    RetailActiveBooster, RetailAimRotate, RetailAimRotateRequest, RetailBigPapelPlay,
+    RetailBigPapelPlayed, RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent,
+    RetailBoxSpentItems, RetailCaddie, RetailCard, RetailCardExchange, RetailCardExchangeRarity,
     RetailCardExchangeResult, RetailCardInventory, RetailCardItemChange, RetailCardItemsUpdate,
     RetailCardMarker, RetailCardPackOpen, RetailCardPackOpened, RetailCardPatcherEquip,
     RetailCardPatcherEquipResult, RetailCardRemove, RetailCardRemoveResult, RetailCardSlotRequest,
@@ -3771,6 +3771,26 @@ where
                                         &mut framed,
                                         established.account_id,
                                         frame.opcode,
+                                        &frame.payload,
+                                    )
+                                    .await
+                                {
+                                    break Err(error);
+                                }
+                            } else if self.config.retail_bootstrap
+                                && frame.opcode == RETAIL_C2S_ACTIVE_BOOSTER
+                                && matches!(
+                                    state,
+                                    GameState::InMatch | GameState::InStrokeMatch
+                                )
+                            {
+                                let Some(established) = identity.as_ref() else {
+                                    break Err(GameRuntimeError::Protocol);
+                                };
+                                if let Err(error) = self
+                                    .handle_retail_active_booster(
+                                        &mut framed,
+                                        established,
                                         &frame.payload,
                                     )
                                     .await
@@ -9788,6 +9808,16 @@ where
                     &CompatibilityProfile::US_852,
                     ServiceKind::Game,
                 ) {
+                    // Where the solo ball stopped, as the stroke path records it.
+                    if u64::from(report.connection_id) == identity.connection_id.get() {
+                        let [x, y, z] = report.position;
+                        self.live_board.ball_moved(
+                            identity.account_id,
+                            self.clock.now(),
+                            pangya_domain::LivePoint { x, y: Some(y), z },
+                            Some(report.state),
+                        );
+                    }
                     self.live_shot_synced(identity.account_id, &report);
                 }
                 let announce = RetailPracticeShotSync {
@@ -10011,6 +10041,27 @@ where
                 .await?;
             }
             return Ok(Some(state));
+        }
+        // A solo card (practice, tournament, a lone match) has no stroke aggregate to route
+        // the client's hole information to, but the live board still needs its hole number,
+        // par, tee and pin: without them the calculator gets no distance, height or terrain.
+        if matches!(state, GameState::InMatchLoading | GameState::InMatch)
+            && opcode == <RetailHoleInfo as DecodePacket>::OPCODE
+            && let Ok(info) = decode_packet_payload::<RetailHoleInfo>(
+                payload,
+                &CompatibilityProfile::US_852,
+                ServiceKind::Game,
+            )
+        {
+            let live_point = |[x, z]: [f32; 2]| pangya_domain::LivePoint { x, y: None, z };
+            self.live_board.hole_info(
+                identity.account_id,
+                self.clock.now(),
+                info.hole,
+                info.par,
+                live_point(info.tee),
+                live_point(info.pin),
+            );
         }
         if is_retail_accepted_match_opcode(opcode)
             && !(state == GameState::InRoom && opcode == RetailPracticeStart::OPCODE)
@@ -11098,6 +11149,58 @@ where
     /// `requestUseActiveItem` checks the item is owned and equipped and answers `0x005A` with a
     /// failure seed (`Game Server/GAME/tourney_base.cpp:688-765`). A use that is refused, or a
     /// body that does not decode, is dropped without a reply, as in a stroke match.
+    /// The client's Time Booster (`0x0065`, one `f32` speed). SuperSS
+    /// `VersusBase`/`TourneyBase::requestActiveBooster` (`GAME/versus_base.cpp:2069-2120`,
+    /// `GAME/tourney_base.cpp:864-915`) checks the player holds a Time Booster
+    /// (`TIME_BOOSTER_TYPEID` `0x1a000011`) and answers `0x00c7 {f32 speed, u32 player}`; the
+    /// booster is a passive item and is not debited here. A request this player cannot back is
+    /// logged and left unanswered, as SuperSS's catch does.
+    async fn handle_retail_active_booster(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        identity: &RoomIdentity,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        let Some(speed) = payload
+            .get(..4)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(f32::from_le_bytes)
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+        else {
+            tracing::warn!(payload = %hex_bytes(payload), "time booster request did not decode");
+            return Ok(());
+        };
+        let owned = match self
+            .repository
+            .load_player_snapshot(identity.account_id)
+            .await
+        {
+            Ok(snapshot) => snapshot
+                .inventory
+                .iter()
+                .any(|item| item.item_type_id.get() == TIME_BOOSTER_TYPE_ID && item.quantity > 0),
+            Err(error) => {
+                tracing::warn!(?error, "time booster: inventory unavailable");
+                return Ok(());
+            }
+        };
+        if !owned {
+            tracing::info!(
+                account = identity.account_id.get(),
+                "time booster requested without one in the inventory"
+            );
+            return Ok(());
+        }
+        self.send(
+            framed,
+            &RetailActiveBooster {
+                speed,
+                connection_id: u32::try_from(identity.connection_id.get()).unwrap_or_default(),
+            },
+        )
+        .await
+    }
+
     async fn handle_solo_item_use(
         &self,
         framed: &mut Framed<TcpStream, FrameCodec>,
@@ -18703,6 +18806,10 @@ const RETAIL_C2S_HOLE_LOAD_FINISHED: u16 = 0x0011;
 const RETAIL_C2S_SHOT_COMMIT: u16 = 0x0012;
 /// Shot and game timers a retail solo hole shows. Nothing enforces them: a practice hole has
 /// no turn arbitration, and these are the client's own defaults.
+/// Client Time Booster activation (SuperSS `packet065` → `requestActiveBooster`).
+const RETAIL_C2S_ACTIVE_BOOSTER: u16 = 0x0065;
+/// SuperSS `TIME_BOOSTER_TYPEID` (`TYPE/game_type.hpp:25`).
+const TIME_BOOSTER_TYPE_ID: u32 = 0x1a00_0011;
 const RETAIL_SOLO_SHOT_TIMER: Duration = Duration::from_secs(30);
 const RETAIL_SOLO_GAME_TIMER: Duration = Duration::from_secs(600);
 

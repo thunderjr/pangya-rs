@@ -716,8 +716,8 @@ pub const RETAIL_ACCEPTED_SESSION_OPCODES: &[u16] = &[
     0x0055, // whisper accept state (decoded by GameService)
     0x0066, // ticker notice
     0x0067, // ticker cookie check
-    // 0x0065 is deliberately inert: PacketDoc says item_id, while SuperSS/K4T 852 sources
-    // disagree with f32 velocity. No economy mutation or guessed 0x00c7 body is safe yet.
+    // 0x0065 (Time Booster) is handled by GameService during a match, SuperSS's f32-speed
+    // layout; outside a match it stays inert.
     0x0065, 0x0069, // chat macro set (decoded and persisted by GameService)
     0x0088, // unclassified / keep-alive reply collision
     0x008b, // messenger list request

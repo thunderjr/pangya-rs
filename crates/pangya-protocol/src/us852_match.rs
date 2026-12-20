@@ -262,6 +262,31 @@ pub struct RetailMatchInfo {
     pub random_seed: u32,
 }
 
+/// Server `0x00c7`: a Time Booster took effect. SuperSS `requestActiveBooster` echoes the
+/// client's speed and names the player (`GAME/versus_base.cpp`, `GAME/tourney_base.cpp`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailActiveBooster {
+    /// The speed the client asked for in its `0x0065`.
+    pub speed: f32,
+    /// The player whose booster is active.
+    pub connection_id: u32,
+}
+
+impl EncodePacket for RetailActiveBooster {
+    const OPCODE: u16 = 0x00c7;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.f32_le(self.speed);
+        writer.u32_le(self.connection_id);
+        Ok(())
+    }
+}
+
 impl EncodePacket for RetailMatchInfo {
     const OPCODE: u16 = 0x0052;
 
