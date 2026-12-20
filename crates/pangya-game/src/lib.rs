@@ -2237,6 +2237,9 @@ where
         // replay reuses its commit, while a later intentional purchase (new salt) is a new command.
         let retail_purchase_scope = uuid::Uuid::new_v4();
         let mut retail_purchase_replays = RetailWireReplayWindow::new();
+        // Equipment changes get their own window: an exact encrypted retry (same salt and body)
+        // reuses its commit, while the same body sent again later is a new change (#172).
+        let mut retail_equipment_replays = RetailWireReplayWindow::new();
         // Social state updates are also replay-keyed by the frame salt and digest. This keeps a
         // transport retry from repeating a durable write while the bounded windows still allow
         // intentional later updates.
@@ -2856,11 +2859,15 @@ where
                                 let Some(established) = identity.as_mut() else {
                                     break Err(GameRuntimeError::Protocol);
                                 };
+                                let payload_digest: [u8; 32] = Sha256::digest(&frame.payload).into();
+                                let equipment_sequence = retail_equipment_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
                                 match self
                                     .handle_retail_equipment_update(
                                         &mut framed,
                                         established.account_id,
                                         &frame.payload,
+                                        (retail_purchase_scope, equipment_sequence),
                                     )
                                     .await
                                 {
@@ -11804,6 +11811,7 @@ where
         framed: &mut Framed<TcpStream, FrameCodec>,
         account_id: AccountId,
         payload: &[u8],
+        replay: (uuid::Uuid, u64),
     ) -> Result<Option<MemberCard>, GameRuntimeError> {
         let profile = &CompatibilityProfile::US_852;
         let request =
@@ -11814,7 +11822,7 @@ where
             requested = ?request.requested,
             "retail equipment update decoded"
         );
-        let operation_id = retail_equipment_update_operation_id(account_id, payload);
+        let operation_id = retail_equipment_update_operation_id(account_id, payload, replay);
         // Every non-minimum slot goes through one ownership-checked transaction. The returned
         // projection is the acknowledgement, never the packet's untrusted values.
         let persisted = match request.requested {
@@ -17817,13 +17825,21 @@ impl RetailWireReplayWindow {
 ///
 /// The packet has no application operation identifier, so the authenticated account and complete
 /// wire payload form its durable identity. This intentionally does not include connection state.
+/// The operation key of one `0x0020` equipment change: the account and body, scoped to this
+/// connection's replay window. An exact encrypted retry (same salt and body) maps to the same
+/// sequence and so reuses its commit; the same body sent again as a new request gets a new
+/// sequence and applies again. Keyed by the body alone, equipping A, then B, then A replayed the
+/// first A and left the stored equipment on B (#172).
 fn retail_equipment_update_operation_id(
     account_id: AccountId,
     payload: &[u8],
+    (scope, sequence): (uuid::Uuid, u64),
 ) -> EconomyOperationId {
     let mut hasher = Sha256::new();
-    hasher.update(b"retail-equipment-update-v1");
+    hasher.update(b"retail-equipment-update-v2");
     hasher.update(account_id.get().to_le_bytes());
+    hasher.update(scope.as_bytes());
+    hasher.update(sequence.to_le_bytes());
     hasher.update(payload);
     let digest = hasher.finalize();
     let mut bytes = [0_u8; 16];
@@ -19219,23 +19235,31 @@ mod tests {
     }
 
     #[test]
-    fn retail_equipment_operation_id_is_restart_stable_and_payload_bound() {
+    fn retail_equipment_operation_id_dedupes_a_retry_but_not_a_new_request() {
         let account = AccountId::new(7).unwrap_or_else(|_| unreachable!());
         let payload = [RetailEquipmentSlot::Consumables.tag(), 1, 2, 3];
-        let same = retail_equipment_update_operation_id(account, &payload);
+        let scope = uuid::Uuid::from_u128(9);
+        let same = retail_equipment_update_operation_id(account, &payload, (scope, 1));
         assert_eq!(
             same,
-            retail_equipment_update_operation_id(account, &payload)
+            retail_equipment_update_operation_id(account, &payload, (scope, 1)),
+            "an exact retry keeps its key"
         );
         assert_ne!(
             same,
-            retail_equipment_update_operation_id(account, &[payload[0], 1, 2, 4])
+            retail_equipment_update_operation_id(account, &payload, (scope, 2)),
+            "the same body sent again later is a new change (#172)"
+        );
+        assert_ne!(
+            same,
+            retail_equipment_update_operation_id(account, &[payload[0], 1, 2, 4], (scope, 1))
         );
         assert_ne!(
             same,
             retail_equipment_update_operation_id(
                 AccountId::new(8).unwrap_or_else(|_| unreachable!()),
-                &payload
+                &payload,
+                (scope, 1)
             )
         );
     }
