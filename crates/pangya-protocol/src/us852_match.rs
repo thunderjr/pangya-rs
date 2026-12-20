@@ -1032,6 +1032,123 @@ impl EncodePacket for RetailMatchFinish {
     }
 }
 
+/// One player's line on a team match's results screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailTeamStanding {
+    /// Whose line this is.
+    pub connection_id: u32,
+    /// One-based finishing place.
+    pub place: u8,
+    /// The player's strokes over the whole card.
+    pub strokes: i8,
+    /// Experience awarded.
+    pub experience: u16,
+    /// Pang awarded for play.
+    pub pang: u64,
+    /// Bonus Pang awarded.
+    pub bonus_pang: u64,
+}
+
+/// A team match's results, server opcode `0x0091`, sent instead of `0x0066`: one 33-byte line
+/// per player, then Red's and Blue's holes won and the winner (Red `0`, Blue `1`, draw `2`).
+///
+/// # Provenance
+///
+/// SuperSS `Match::sendPlacar` (`Game Server/GAME/match.cpp:1294-1325`): per player `u32 oid,
+/// u8 place, i8 score (always 0x7F), i8 total strokes, u16 exp, u64 pang, u64 bonus pang,
+/// u64 0`, then `u8 red points, u8 blue points, u8 team_win`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetailTeamMatchFinish {
+    /// Every player's line.
+    pub standings: Vec<RetailTeamStanding>,
+    /// Holes won by Red and Blue.
+    pub points: [u8; 2],
+    /// Red `0`, Blue `1`, or `2` for a draw.
+    pub winner: u8,
+}
+
+/// The score byte SuperSS writes on every team line (`match.cpp:1305`).
+const TEAM_STANDING_SCORE: i8 = 0x7f;
+
+impl EncodePacket for RetailTeamMatchFinish {
+    const OPCODE: u16 = 0x0091;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        let count = u8::try_from(self.standings.len())
+            .ok()
+            .filter(|count| usize::from(*count) <= MAX_MATCH_STANDINGS)
+            .ok_or(PacketEncodeError::Limit {
+                field: "team match standings",
+                actual: self.standings.len(),
+                maximum: MAX_MATCH_STANDINGS,
+            })?;
+        writer.u8(count);
+        for standing in &self.standings {
+            writer.u32_le(standing.connection_id);
+            writer.u8(standing.place);
+            writer.i8(TEAM_STANDING_SCORE);
+            writer.i8(standing.strokes);
+            writer.u16_le(standing.experience);
+            writer.u64_le(standing.pang);
+            writer.u64_le(standing.bonus_pang);
+            writer.u64_le(0);
+        }
+        writer.u8(self.points[0]);
+        writer.u8(self.points[1]);
+        writer.u8(self.winner);
+        Ok(())
+    }
+}
+
+/// A team match is decided, server opcode `0x0199`, with no body: sent to everyone before the
+/// results, on the last hole or once a team cannot be caught (SuperSS `Match::changeHole`,
+/// `Game Server/GAME/match.cpp:394-399`; PacketDoc `server/0199.ksy`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RetailTeamMatchDecided;
+
+impl EncodePacket for RetailTeamMatchDecided {
+    const OPCODE: u16 = 0x0199;
+
+    fn encode(
+        &self,
+        _writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        Ok(())
+    }
+}
+
+/// A team's hole finish, client opcode `0x0035`: `9` holed with a putt, `10` chipped in.
+/// SuperSS stores it and answers nothing (`Match::requestTeamFinishHole`,
+/// `Game Server/GAME/match.cpp:483-503`); this server decides holes from the hole-out instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailTeamHoleFinish {
+    /// How the hole was finished.
+    pub state: u16,
+}
+
+impl crate::DecodePacket for RetailTeamHoleFinish {
+    const OPCODE: u16 = 0x0035;
+
+    fn decode(
+        reader: &mut crate::PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, crate::PacketDecodeError> {
+        profile
+            .require_us852()
+            .map_err(|error| reader.invalid(error.to_string()))?;
+        Ok(Self {
+            state: reader.u16_le()?,
+        })
+    }
+}
+
 /// Hole complete, server opcode `0x0065`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RetailFinishHole;
@@ -1052,6 +1169,45 @@ impl EncodePacket for RetailFinishHole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_results_follow_supers_placar_layout() {
+        let finish = RetailTeamMatchFinish {
+            standings: vec![RetailTeamStanding {
+                connection_id: 7,
+                place: 1,
+                strokes: 9,
+                experience: 40,
+                pang: 300,
+                bonus_pang: 20,
+            }],
+            points: [2, 1],
+            winner: 0,
+        };
+        let bytes = crate::encode_packet_payload(&finish, &crate::CompatibilityProfile::US_852)
+            .expect("0x0091");
+        let mut expected = vec![1, 7, 0, 0, 0, 1, 0x7f, 9, 40, 0];
+        expected.extend_from_slice(&300_u64.to_le_bytes());
+        expected.extend_from_slice(&20_u64.to_le_bytes());
+        expected.extend_from_slice(&0_u64.to_le_bytes());
+        expected.extend_from_slice(&[2, 1, 0]);
+        assert_eq!(bytes.as_slice(), expected.as_slice());
+        assert!(
+            crate::encode_packet_payload(
+                &RetailTeamMatchDecided,
+                &crate::CompatibilityProfile::US_852
+            )
+            .expect("0x0199")
+            .is_empty()
+        );
+        let finish = crate::decode_packet_payload::<RetailTeamHoleFinish>(
+            &[10, 0],
+            &crate::CompatibilityProfile::US_852,
+            crate::ServiceKind::Game,
+        )
+        .expect("0x0035");
+        assert_eq!(finish.state, 10);
+    }
     use crate::{ServiceKind, decode_packet_payload, encode_packet_payload};
 
     fn profile() -> CompatibilityProfile {

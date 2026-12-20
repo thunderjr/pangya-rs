@@ -30,9 +30,10 @@ use unicode_normalization::is_nfc;
 
 mod equipment_stats;
 pub use equipment_stats::{
-    AuxPartStats, CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_EFFECT_OFFSET,
-    CLIENT_PAK_CARD_RECORD_BYTES, CLIENT_PAK_CHARACTER_RECORD_BYTES,
-    CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, MascotStats, StatArray,
+    ABILITY_SWITCH_TWO_EFFECT, AuxPartStats, CLIENT_ABILITY_RECORD_BYTES,
+    CLIENT_PAK_AUX_PART_RECORD_BYTES, CLIENT_PAK_CARD_EFFECT_OFFSET, CLIENT_PAK_CARD_RECORD_BYTES,
+    CLIENT_PAK_CHARACTER_RECORD_BYTES, CLIENT_PAK_MASCOT_RECORD_BYTES, CardStats, ItemAbility,
+    MascotStats, StatArray,
 };
 
 /// Original M3-M6 manifest schema version (kept byte/fingerprint compatible).
@@ -751,6 +752,11 @@ pub enum CatalogKind {
     /// The items mailed for reaching each level (`LevelUpPrizeItem.iff`, issue #125). Keyed by
     /// level, not by type id, so kept by position.
     LevelUpPrize,
+    /// Ring and part ability rows (`Ability.iff`): which effects an item adds when worn, such as
+    /// a ring whose drive bonus only applies while its switch effect is set to yards. Its rows
+    /// start with the item's type id rather than the shared record header, so it is kept by
+    /// position. Optional; without it a ring's drive bonus cannot be resolved.
+    Ability,
 }
 
 /// One manifest file's check: its path, kind, and record count or first error.
@@ -2446,7 +2452,8 @@ fn client_definition(
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => return Ok(None),
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability => return Ok(None),
         CatalogKind::ClubSet => ItemKind::ClubSet,
         CatalogKind::Ball => ItemKind::Ball,
         CatalogKind::Consumable => ItemKind::Consumable,
@@ -2584,6 +2591,7 @@ impl CatalogKind {
                 | Self::GrandPrixSpecialHole
                 | Self::GrandPrixAiOptionalData
                 | Self::LevelUpPrize
+                | Self::Ability
         )
     }
 
@@ -2620,7 +2628,8 @@ impl CatalogKind {
             | Self::GrandPrixRankReward
             | Self::GrandPrixSpecialHole
             | Self::GrandPrixAiOptionalData
-            | Self::LevelUpPrize => None,
+            | Self::LevelUpPrize
+            | Self::Ability => None,
             Self::ClubSet => Some("ClubSet.iff"),
             Self::Ball => Some("Ball.iff"),
             Self::Consumable => Some("Item.iff"),
@@ -2686,7 +2695,8 @@ const fn client_family_tags(kind: CatalogKind) -> &'static [u8] {
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => &[],
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability => &[],
         CatalogKind::Skin => &[0x38, 0x39],
         CatalogKind::HairStyle => &[0x3c, 0x3e],
         CatalogKind::Mascot => &[0x40],
@@ -2851,7 +2861,8 @@ fn parse_iff_bytes_for_schema(
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => return Err(CatalogError::Manifest),
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability => return Err(CatalogError::Manifest),
     };
     if entry.record_size != exact_size {
         return Err(CatalogError::Manifest);
@@ -2933,7 +2944,8 @@ fn parse_v2_definition(
         | CatalogKind::GrandPrixRankReward
         | CatalogKind::GrandPrixSpecialHole
         | CatalogKind::GrandPrixAiOptionalData
-        | CatalogKind::LevelUpPrize => return Err(CatalogError::Manifest),
+        | CatalogKind::LevelUpPrize
+        | CatalogKind::Ability => return Err(CatalogError::Manifest),
         CatalogKind::ClubSet => {
             let sale = parse_sale(record[4], le_u64(record, 5)?)?;
             let max = le_u32(record, 13)?;
@@ -3164,6 +3176,7 @@ const fn catalog_kind_tag(kind: CatalogKind) -> u8 {
         CatalogKind::GrandPrixSpecialHole => 31,
         CatalogKind::GrandPrixAiOptionalData => 32,
         CatalogKind::LevelUpPrize => 33,
+        CatalogKind::Ability => 34,
     }
 }
 
