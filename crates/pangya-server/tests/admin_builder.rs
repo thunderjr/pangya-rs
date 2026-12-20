@@ -113,7 +113,15 @@ fn catalog() -> Catalog {
         "character_part",
         544,
         &[
-            row(TEE, 544, &[(0x1cc, le(&[1, 0, 0, 0, 0, 2, 0, 0, 0, 0]))]),
+            // Retail: one caddie card slot (`flag_caddie_card_slot` at 0x212).
+            row(
+                TEE,
+                544,
+                &[
+                    (0x1cc, le(&[1, 0, 0, 0, 0, 2, 0, 0, 0, 0])),
+                    (0x210, le(&[0, 1, 0])),
+                ],
+            ),
             row(GLOVE, 544, &[]),
             row(FOREIGN_PART, 544, &[]),
         ],
@@ -380,6 +388,10 @@ async fn every_builder_route_needs_a_session(pool: PgPool) {
         ("PUT", format!("/accounts/{id}/builder/equipment")),
         ("PUT", format!("/accounts/{id}/builder/characters/1")),
         ("PUT", format!("/accounts/{id}/builder/clubs/1")),
+        ("GET", "/card-slots".to_owned()),
+        ("GET", format!("/card-slots/{TEE}")),
+        ("PUT", format!("/card-slots/{TEE}")),
+        ("DELETE", format!("/card-slots/{TEE}")),
     ] {
         let (status, _) = send(harness.address, method, &path, None, Some(json!({}))).await;
         assert_eq!(status, 401, "{method} {path}");
@@ -755,4 +767,111 @@ async fn a_preview_derives_an_unsaved_build_and_writes_nothing(pool: PgPool) {
     assert_eq!(derived["extra_power"]["card"], 2);
     assert!(harness.audited().await.is_empty());
     assert_eq!(harness.builder().await["characters"], before["characters"]);
+}
+
+/// Card slots an operator authors into a part: stored, audited, and rendered into the shop
+/// document the client data publish authors from.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn card_slot_overrides_are_audited_and_published(pool: PgPool) {
+    let harness = harness(pool).await;
+    let path = format!("/card-slots/{TEE}");
+    let shop_audit = || async {
+        harness
+            .repository
+            .list_admin_audit(AdminPage::new(200, 0).expect("page"))
+            .await
+            .expect("audit")
+            .into_iter()
+            .filter(|row| row.action.starts_with("shop.card_slots"))
+            .map(|row| {
+                (
+                    row.action,
+                    serde_json::from_str::<Value>(&row.detail).expect("detail"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let (status, read) = harness.send("GET", &path, None).await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        read["retail"],
+        json!({"character": 0, "caddie": 1, "npc": 0})
+    );
+    assert_eq!(read["override"], Value::Null);
+
+    let (status, body) = harness
+        .send(
+            "PUT",
+            &path,
+            Some(json!({"character": 5, "caddie": 0, "npc": 0})),
+        )
+        .await;
+    assert_eq!(
+        (status, &body["error"]),
+        (400, &json!("card_slots_out_of_range"))
+    );
+    let (status, body) = harness
+        .send(
+            "PUT",
+            &format!("/card-slots/{BALL}"),
+            Some(json!({"character": 1, "caddie": 0, "npc": 0})),
+        )
+        .await;
+    assert_eq!((status, &body["error"]), (400, &json!("not_a_part")));
+    assert!(shop_audit().await.is_empty(), "a refusal writes nothing");
+
+    let (status, saved) = harness
+        .send(
+            "PUT",
+            &path,
+            Some(json!({"character": 2, "caddie": 1, "npc": 1})),
+        )
+        .await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(
+        saved["override"],
+        json!({"character": 2, "caddie": 1, "npc": 1})
+    );
+    let audited = shop_audit().await;
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0].0, "shop.card_slots.set");
+    assert_eq!(audited[0].1["type_id"], json!(format!("0x{TEE:08x}")));
+    assert_eq!(audited[0].1["before"], Value::Null);
+
+    let (status, list) = harness.send("GET", "/card-slots", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(list.as_array().map(Vec::len), Some(1));
+    assert_eq!(list[0]["retail"]["caddie"], 1);
+
+    // The document the publish worker authors from carries it.
+    let (status, document) = harness
+        .send("GET", "/shop/publish/document?download=true", None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        document["card_slots"],
+        json!([{"type_id": format!("0x{TEE:08x}"), "character": 2, "caddie": 1, "npc": 1}])
+    );
+    let (status, publish) = harness.send("GET", "/shop/publish", None).await;
+    assert_eq!(status, 200, "{publish}");
+    assert_eq!(publish["card_slot_count"], 1);
+    assert_eq!(publish["client_behind"], true);
+
+    let (status, _) = harness.send("DELETE", &path, None).await;
+    assert_eq!(status, 204);
+    let (status, _) = harness.send("DELETE", &path, None).await;
+    assert_eq!(status, 404);
+    let audited = shop_audit().await;
+    assert_eq!(
+        audited
+            .iter()
+            .map(|(action, _)| action.as_str())
+            .collect::<Vec<_>>(),
+        ["shop.card_slots.clear", "shop.card_slots.set"]
+    );
+    let (_, document) = harness
+        .send("GET", "/shop/publish/document?download=true", None)
+        .await;
+    assert!(document.get("card_slots").is_none(), "{document}");
 }

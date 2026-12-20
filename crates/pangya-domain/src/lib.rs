@@ -4702,6 +4702,24 @@ pub trait AdminRepository: Send + Sync {
         item_type_id: ItemTypeId,
     ) -> RepositoryFuture<'_, Result<i64, RepositoryError>>;
 
+    /// Returns every part card slot override, by type id.
+    fn list_part_card_slots(
+        &self,
+    ) -> RepositoryFuture<'_, Result<Vec<PartCardSlotOverride>, RepositoryError>>;
+
+    /// Creates or replaces one part's card slot override.
+    fn set_part_card_slots(
+        &self,
+        actor: AccountId,
+        entry: PartCardSlotOverride,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>>;
+
+    /// Removes one part's card slot override, returning whether there was one.
+    fn clear_part_card_slots(
+        &self,
+        item_type_id: ItemTypeId,
+    ) -> RepositoryFuture<'_, Result<bool, RepositoryError>>;
+
     /// Enqueues a request to re-author the client's shop tables from `document`.
     ///
     /// Refuses with [`RepositoryError::ShopPublishInFlight`] when a request is already
@@ -5096,6 +5114,28 @@ pub struct AuthoredOffer {
     pub is_hot: Option<bool>,
     /// The sale window, `None` keeping the row's own.
     pub sale_window: Option<(SystemTime, SystemTime)>,
+}
+
+/// The card slots an operator authors into one `Part.iff` row: how many character, caddie and
+/// NPC card slots the part opens while worn, each 0-4.
+///
+/// It reaches players through the client data publish (`card_slots` in the shop document), not
+/// live: the client and the server both read the counts from the authored table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartCardSlotOverride {
+    /// The part's catalog type.
+    pub item_type_id: ItemTypeId,
+    /// Character card slots.
+    pub character: u8,
+    /// Caddie card slots.
+    pub caddie: u8,
+    /// NPC card slots.
+    pub npc: u8,
+}
+
+impl PartCardSlotOverride {
+    /// The most of each kind the authoring script accepts.
+    pub const MAX_SLOTS: u8 = 4;
 }
 
 /// One operator override layered on top of the immutable catalog.
