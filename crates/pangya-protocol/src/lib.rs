@@ -239,9 +239,10 @@ pub use us852_match::{
     RetailLoadProgress, RetailMascotSeed, RetailMatchFinish, RetailMatchInfo, RetailMatchOpen,
     RetailMatchOpenAck, RetailMatchPlayer, RetailMatchStart, RetailPangRate, RetailPlayerStartHole,
     RetailPracticeShotSync, RetailPracticeShotSyncRequest, RetailRateTable, RetailShotCommitRelay,
-    RetailShotSync, RetailStanding, RetailTreasureDraw, RetailTreasureDrawn, RetailTreasurePoints,
-    RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd, RetailTurnStart, RetailWeather,
-    SHOT_DISPLAY_CLEAR_BONUS, SHOT_DISPLAY_HOLED,
+    RetailShotSync, RetailStanding, RetailTeamHoleFinish, RetailTeamMatchDecided,
+    RetailTeamMatchFinish, RetailTeamStanding, RetailTreasureDraw, RetailTreasureDrawn,
+    RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd,
+    RetailTurnStart, RetailWeather, SHOT_DISPLAY_CLEAR_BONUS, SHOT_DISPLAY_HOLED,
 };
 pub use us852_match_relay::{
     RETAIL_MAX_CLUB_INDEX, RetailAimRotateRequest, RetailClubChangeAnnounce,
