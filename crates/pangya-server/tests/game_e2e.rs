@@ -9345,6 +9345,189 @@ async fn game_retail_practice_item_use_is_debited_announced_and_reaches_the_live
 }
 
 #[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_practice_exit_to_lobby_mid_hole_keeps_the_session(pool: PgPool) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 3, 0)
+        .expect("three-hole course");
+    let account = create_account(&pool, "PracticeExit", 1, 0x1000_0000).await;
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(2),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: None,
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: None,
+                allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail match service"),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"PracticeExit".to_vec(),
+            user_id: u32::try_from(account.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    // Retail sends the one-byte sub-server ID for channel entry, and gets two frames back.
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    let (character_id, clubset_id, ball_type_id): (i64, i64, i64) = sqlx::query_as(
+        "SELECT character_id, COALESCE(club_item_id, 0), 0::bigint \
+         FROM equipment_sets WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("equipped practice items");
+
+    // Create a one-player Practice room, then start it with the TC_ALL equipment submission the
+    // retail Practice UI sends instead of enabling the ordinary Start button.
+    let mut writer = pangya_protocol::PacketWriter::default();
+    writer.u8(0);
+    writer.u32_le(30_000);
+    writer.u32_le(600_000);
+    writer.u8(1);
+    writer.u8(0x13);
+    writer.u8(3);
+    writer.u8(1);
+    writer.bytes(&[0; 5]);
+    writer.pstring(b"Three Holes", 64).expect("name");
+    writer.pstring(b"", 64).expect("password");
+    send_packet(&mut stream, key, 3, 0x0008, &writer.into_inner()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0049,
+        "room created"
+    );
+    let _census = receive_packet(&mut stream, key).await;
+
+    // Start match: the client receives the pre-match framing, then the roster and the plan.
+    // Weather and wind are not among them; upstream withholds both until every player has
+    // reported its hole loaded, and a retail client crashes mid-load when told early.
+    let mut practice_start = pangya_protocol::PacketWriter::default();
+    practice_start.u8(7);
+    practice_start.u32_le(u32::try_from(character_id).expect("character id"));
+    practice_start.u32_le(0);
+    practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
+    practice_start.u32_le(u32::try_from(ball_type_id).expect("ball type id"));
+    send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
+    for expected in [0x0230_u16, 0x0231, 0x0077] {
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            expected,
+            "match framing"
+        );
+    }
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0076,
+        "match start"
+    );
+    // The player's own statistics, which both reference servers send between the roster and
+    // the plan and which the client waits on before it finishes building the hole.
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0045,
+        "player statistics"
+    );
+    let (opcode, info) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0052, "match plan");
+    // Four header bytes, three u32 fields, eighteen holes, the seed, then eighteen collectible
+    // counts. Both eighteens are fixed-width: the client reads each array by its own size, not
+    // by how many holes the match actually has.
+    assert_eq!(info.len(), 4 + 12 + 18 * 7 + 4 + 18);
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x016a,
+        "mascot seed"
+    );
+    // The census modification that closes the start sequence.
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0048,
+        "start-of-match census update"
+    );
+
+    // Loading finished releases the withheld weather and wind, moves the hole into play, and
+    // hands the player the turn.
+    send_packet(&mut stream, key, 5, 0x0011, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
+    let (opcode, wind) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x005b, "wind");
+    // The strength byte is zero-based, shown as `strength + 1` metres, and a default room
+    // draws `0..=8` (SuperSS-Dev `GAME/course.cpp:35`, `:128-151`; `versus_base.cpp:360`).
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
+    let (opcode, _hole_intro) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0053, "hole intro");
+    // The hole's rate tables follow the intro.
+    let _ = drain_available(&mut stream, key, Duration::from_millis(400)).await;
+    // "Exit to Lobby" mid-hole sends the room leave (`0x000f`). It gives the card up and
+    // returns the player to the lobby, as SuperSS's `room::leave` does; it is not a
+    // protocol error.
+    send_packet(&mut stream, key, 6, 0x000f, &[]).await;
+    let frames = receive_frames_until(&mut stream, key, |frames| {
+        frames.iter().any(|(opcode, _)| *opcode == 0x004c)
+    })
+    .await;
+    assert!(
+        frames.iter().any(|(opcode, _)| *opcode == 0x004c),
+        "the room leave reply: {:04x?}",
+        frames.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>()
+    );
+    // Still connected: a lobby request is answered.
+    send_packet(&mut stream, key, 7, 0x0081, &[]).await;
+    let after = receive_frames_until(&mut stream, key, |frames| !frames.is_empty()).await;
+    assert!(!after.is_empty(), "the session stays up");
+
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+#[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(pool: PgPool) {
     let catalog = economy_catalog();
     let course = catalog

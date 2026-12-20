@@ -552,3 +552,54 @@ async fn game_retail_solo_tournament_start_is_off_by_default(pool: PgPool) {
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_tournament_seats_a_bot_for_the_lone_master(pool: PgPool) {
+    let (address, shutdown, task) = start_service(tourney_service_with(
+        &pool,
+        true,
+        Some(pangya_game::RetailRewardConfig::default()),
+    ))
+    .await;
+    let mut players = join_players(&pool, address, &["BotCup"]).await;
+    let player = &mut players[0];
+    create_solo_room(player).await;
+    send_room_chat(player, b"NBotCup", b"!bot").await;
+    // SuperSS's visual bot (`room::addBotVisual`): one census list of short records, the
+    // player and the bot, and no chat echo.
+    let frames = receive_frames_until(&mut player.stream, player.key, |frames| {
+        frames.iter().any(|(opcode, _)| *opcode == 0x0048)
+    })
+    .await;
+    assert!(
+        !frames.iter().any(|(opcode, _)| *opcode == 0x0040),
+        "the command is not echoed as chat"
+    );
+    let census = frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0048)
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    assert_eq!(census.len(), 1 + 2 + 1 + 2 * 341 + 1, "two short records");
+    assert_eq!(&census[..4], &[0, 0xff, 0xff, 2]);
+    let bot = &census[4 + 341..4 + 2 * 341];
+    assert_eq!(&bot[4..9], b"\\1Bot", "the bot's nickname");
+    // With the bot seated, the client's own Start button (`0x000e`) starts the tournament.
+    send_packet(
+        &mut player.stream,
+        player.key,
+        4,
+        0x000e,
+        &0_u32.to_le_bytes(),
+    )
+    .await;
+    open_tourney_card(player).await;
+    let opcodes = receive_opcodes_with(&mut player.stream, player.key, &[0x0076, 0x0052]).await;
+    assert!(
+        opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
+        "the card is introduced: {opcodes:04x?}"
+    );
+
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}

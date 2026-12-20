@@ -2651,6 +2651,12 @@ impl EncodePacket for RetailRoomInformationResponse {
 pub enum RetailRoomCensus {
     /// Full roster replacing whatever the client holds.
     List(Vec<RetailRoomPlayer>),
+    /// Full roster of identities only, without the character blocks: the short record a
+    /// tournament or practice room carries (SuperSS `pacote048` with `option | 0x100`,
+    /// `PACKET/packet_func_sv.cpp:4683-4735`, chosen by `room::sendCharacter`,
+    /// `GAME/room.cpp:5149`), and the one SuperSS sends its lone-player visual bot in
+    /// (`room::addBotVisual`, `GAME/room.cpp:6091-6146`).
+    ListIdentities(Vec<RetailRoomPlayer>),
     /// One player joined.
     Add(Box<RetailRoomPlayer>),
     /// One player left, addressed by connection id.
@@ -2680,6 +2686,20 @@ impl EncodePacket for RetailRoomCensus {
                 writer.u8(count);
                 for player in players {
                     player.encode_body(writer)?;
+                }
+                writer.u8(0);
+            }
+            Self::ListIdentities(players) => {
+                let count = u8::try_from(players.len()).map_err(|_| PacketEncodeError::Limit {
+                    field: "room players",
+                    actual: players.len(),
+                    maximum: usize::from(MAX_ROOM_PLAYERS),
+                })?;
+                writer.u8(RoomCensusKind::List as u8);
+                writer.u16_le(0xffff);
+                writer.u8(count);
+                for player in players {
+                    player.encode_identity(writer)?;
                 }
                 writer.u8(0);
             }

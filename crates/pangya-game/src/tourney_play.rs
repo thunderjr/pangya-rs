@@ -12,6 +12,9 @@ use pangya_protocol::{
     RetailTourneyPlayerState, RetailTourneyWinnings,
 };
 
+/// The visual bot's character, Nuri (SuperSS `room::addBotVisual`, `GAME/room.cpp:6127`).
+const TOURNEY_BOT_CHARACTER: u32 = 0x0400_0000;
+
 /// This connection's card in a running tournament, from the start until the results.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TourneyCard {
@@ -75,6 +78,52 @@ where
             "tournament started alone from room chat"
         );
         self.start_retail_tourney(identity, profile).await?;
+        Ok(true)
+    }
+
+    /// Seats SuperSS's visual bot beside a tournament room's lone master
+    /// (`room::addBotVisual`, `GAME/room.cpp:6091-6146`). The client will not play a
+    /// tournament it is alone in: SuperSS seats this bot for a player who starts one alone,
+    /// even when the server starts the room itself (`GAME/room_bot_gm_event.cpp:203-205`,
+    /// "cria um Bot para o player poder jogar"). The bot is only a census record: the
+    /// player's own oid and uid, seat 0, ready, Nuri (`0x04000000`). Returns whether it was
+    /// such a room.
+    pub(crate) async fn show_tourney_bot(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        identity: &RoomIdentity,
+    ) -> Result<bool, GameRuntimeError> {
+        let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(identity.connection_id, LobbyRoomCommand::GetState)
+            .await
+        else {
+            return Ok(false);
+        };
+        let [member] = snapshot.members() else {
+            return Ok(false);
+        };
+        if snapshot.summary().profile().mode != tourney::TOURNEY_MODE
+            || member.connection_id() != identity.connection_id
+            || !member.is_owner()
+        {
+            return Ok(false);
+        }
+        let own = retail_room_player(1, member);
+        let bot = RetailRoomPlayer {
+            nickname: b"\\1Bot".to_vec(),
+            slot: 0,
+            character_iff_id: TOURNEY_BOT_CHARACTER,
+            flags: RoomPlayerFlags::new(false, true),
+            sale_shop: None,
+            ..own.clone()
+        };
+        tracing::info!(
+            account = identity.account_id.get(),
+            "tournament bot seated beside the lone master"
+        );
+        self.send(framed, &RetailRoomCensus::ListIdentities(vec![own, bot]))
+            .await?;
         Ok(true)
     }
 
@@ -341,6 +390,15 @@ where
         own: PlayerConnectionId,
         standings: &[crate::tourney::TourneyStanding],
     ) -> Result<RoomEventEffect, GameRuntimeError> {
+        // The bot leaves with the card: the room's real roster goes back (SuperSS
+        // `room.cpp:6028-6045`).
+        if std::mem::take(&mut match_context.tourney_bot)
+            && let Ok(LobbyRouteResult::Snapshot(snapshot)) =
+                self.lobby.route(own, LobbyRoomCommand::GetState).await
+        {
+            self.send(framed, &retail_census_from_snapshot(&snapshot))
+                .await?;
+        }
         let Some((pang_balance, pending)) =
             match_context.tourney.take().and_then(|card| card.settled)
         else {
