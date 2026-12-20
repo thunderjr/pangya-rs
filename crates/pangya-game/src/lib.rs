@@ -2831,6 +2831,15 @@ where
                                 {
                                     break Err(GameRuntimeError::Protocol);
                                 }
+                                // Scoped to this connection like 0x0020: a body alone would
+                                // map one character change to the same durable operation
+                                // forever and replay a stale ledger row on a later session.
+                                let mut lobby_key = Vec::with_capacity(2 + frame.payload.len());
+                                lobby_key.extend_from_slice(&frame.opcode.to_le_bytes());
+                                lobby_key.extend_from_slice(&frame.payload);
+                                let lobby_digest: [u8; 32] = Sha256::digest(&lobby_key).into();
+                                let lobby_sequence = retail_equipment_replays
+                                    .sequence(frame.metadata.salt, lobby_digest);
                                 let changed = match self
                                     .handle_retail_room_equipment_update(
                                         &mut framed,
@@ -2838,6 +2847,7 @@ where
                                         established,
                                         frame.opcode,
                                         &frame.payload,
+                                        (retail_purchase_scope, lobby_sequence),
                                     )
                                     .await
                                 {
@@ -11652,6 +11662,7 @@ where
         identity: &RoomIdentity,
         opcode: u16,
         payload: &[u8],
+        (connection_scope, connection_sequence): (uuid::Uuid, u64),
     ) -> Result<bool, GameRuntimeError> {
         let profile = &CompatibilityProfile::US_852;
         let update = if opcode == RETAIL_C2S_EQUIPMENT_LOBBY {
@@ -11682,7 +11693,9 @@ where
         // The exact authenticated frame includes its opcode. Without it, identical lobby and
         // room bodies (for example `0x000b` and `0x000c` character changes) would alias one
         // durable operation and incorrectly suppress the room mutation as a replay.
-        let mut operation_scope = Vec::with_capacity(2 + payload.len());
+        let mut operation_scope = Vec::with_capacity(16 + 8 + 2 + payload.len());
+        operation_scope.extend_from_slice(connection_scope.as_bytes());
+        operation_scope.extend_from_slice(&connection_sequence.to_le_bytes());
         operation_scope.extend_from_slice(&opcode.to_le_bytes());
         operation_scope.extend_from_slice(payload);
         let mut scope_bytes = [0_u8; 16];
