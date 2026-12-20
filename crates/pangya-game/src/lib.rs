@@ -85,7 +85,10 @@ use pangya_domain::{
     StrokeCompletion as DomainStrokeCompletion, StrokeMatchResult, StrokeParticipant,
     StrokeRosterOrder,
 };
-use pangya_domain::{BoxOpen, MailAttachment, RentalChange, RentalChangeKind, RentalChanged};
+use pangya_domain::{
+    BoxOpen, CaddiePartOutcome, CaddiePartPurchase, MailAttachment, RentalChange, RentalChangeKind,
+    RentalChanged,
+};
 use pangya_domain::{GrandPrixFinish, PlayerLevel, SaleShopPurchase};
 use pangya_domain::{InventoryRemoval, InventoryRemovalKind, InventoryRemovalResult};
 use pangya_domain::{LockerItemDirection, LockerItemMove, LockerPangMove};
@@ -5755,10 +5758,42 @@ where
                     players.push(*player);
                 }
             }
+            if let Some(paid) = players.last() {
+                self.grant_retail_caddie_experience(
+                    result.match_id(),
+                    account_id,
+                    paid.experience_reward()
+                        .saturating_add(paid.card_experience_bonus()),
+                )
+                .await;
+            }
         }
         match pangya_domain::StrokeSeats::from_slice(&players) {
             Ok(players) => StrokeMatchResult::new(result.match_id(), result.result_key(), players),
             Err(_) => result,
+        }
+    }
+
+    /// Adds a settled match's experience to the player's equipped caddie (SuperSS-Dev
+    /// `player::addCaddieExp`, `SESSION/player.cpp:210-251`, called with the match's final
+    /// experience from every mode but practice, e.g. `GAME/versus.cpp:495-503`,
+    /// `GAME/tourney.cpp:1301-1309`; `GAME/practice.cpp:430-436` leaves it out). The client
+    /// reads the caddie's level from its next roster, as in SuperSS.
+    async fn grant_retail_caddie_experience(
+        &self,
+        match_id: MatchId,
+        account_id: AccountId,
+        experience: u64,
+    ) {
+        if experience == 0 {
+            return;
+        }
+        if let Err(error) = self
+            .repository
+            .grant_caddie_experience(match_id, account_id, experience)
+            .await
+        {
+            tracing::warn!(?error, "caddie experience not granted");
         }
     }
 
@@ -9669,6 +9704,17 @@ where
                         idle_deadline,
                     )
                     .await?;
+                // A tournament or Grand Prix card trains the caddie; practice does not.
+                if match_context.tourney.is_some() || match_context.grand_prix.is_some() {
+                    self.grant_retail_caddie_experience(
+                        committed.match_id(),
+                        identity.account_id,
+                        committed
+                            .experience_reward()
+                            .saturating_add(committed.card_experience_bonus()),
+                    )
+                    .await;
+                }
                 if let Some(card) = match_context.tourney.as_mut() {
                     // A tournament card waits for the rest of the field: the results, balance
                     // and achievements follow the room's ranking (`send_tourney_results`).
@@ -12165,6 +12211,31 @@ where
                 purchase_sequence,
                 line_index,
             );
+            if definition.kind == ItemKind::CaddieItem {
+                match self
+                    .buy_retail_caddie_part(account_id, operation_id, item, &definition)
+                    .await?
+                {
+                    Ok((row, pang)) => {
+                        pang_balance = Some(pang);
+                        granted.push(row);
+                        continue;
+                    }
+                    Err(status) => {
+                        let (pang, points) = self.retail_balances(account_id).await?;
+                        return self
+                            .send(
+                                framed,
+                                &RetailPurchaseResponse {
+                                    status,
+                                    pang,
+                                    points,
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
             // The single-row inventory purchase covers the four kinds it was built for, at a
             // price; every other kind, and every free row, is granted through the bundle path.
             let single_row = matches!(
@@ -12431,6 +12502,87 @@ where
             },
         )
         .await
+    }
+
+    /// Buys days of a part for the player's caddie it belongs to.
+    ///
+    /// SuperSS prices 1, 7, 15 or 30 days with `CaddieItem.iff` `price[0..4]`, in the row's
+    /// currency (`GAME/item_manager.cpp:493-526`), refuses with `11` when the player has no such
+    /// caddie (`GAME/channel.cpp:5970-5978`), and files the part as the `0x00aa` row
+    /// `{part, caddie id, hours, flag 2}` (`PACKET/packet_func_sv.cpp:5165-5195`). The answer is
+    /// the slot row and the Pang balance after, or the `0x0068` status to refuse with.
+    async fn buy_retail_caddie_part(
+        &self,
+        account_id: AccountId,
+        operation_id: EconomyOperationId,
+        item: &RetailPurchaseItem,
+        definition: &ItemDefinition,
+    ) -> Result<Result<(RetailSlotAssignItem, u64), u32>, GameRuntimeError> {
+        let refused = RetailPurchaseResponse::REFUSED;
+        let Some(economy) = self.config.economy else {
+            return Ok(Err(refused));
+        };
+        let Some(prices) = self.catalog.caddie_part_prices(definition.type_id) else {
+            return Ok(Err(refused));
+        };
+        let price = match item.days {
+            1 => prices[0],
+            7 => prices[1],
+            15 => prices[2],
+            30 => prices[3],
+            _ => 0,
+        };
+        let Some((currency, _)) = definition.price() else {
+            return Ok(Err(refused));
+        };
+        if price == 0 {
+            tracing::debug!(
+                days = item.days,
+                "caddie part refused: no price for those days"
+            );
+            return Ok(Err(refused));
+        }
+        let outcome = timeout(
+            economy.command_timeout,
+            self.repository.buy_caddie_part(CaddiePartPurchase {
+                account_id,
+                operation_id,
+                caddie_type_id: pangya_domain::caddie_of_part(definition.type_id.get()),
+                parts_type_id: definition.type_id.get(),
+                days: item.days,
+                currency,
+                cost: u64::from(price),
+            }),
+        )
+        .await
+        .map_err(|_| GameRuntimeError::Timeout)?
+        .map_err(|_| GameRuntimeError::EconomyPersistence)?;
+        Ok(match outcome {
+            CaddiePartOutcome::Bought {
+                caddie_id,
+                parts_until,
+                pang_balance,
+                ..
+            } => {
+                let now = self.clock.now();
+                let hours = parts_until
+                    .duration_since(now)
+                    .map_or(0, |left| left.as_secs().div_ceil(3_600));
+                Ok((
+                    RetailSlotAssignItem {
+                        item_type_id: definition.type_id.get(),
+                        inventory_slot: u32::try_from(caddie_id.get()).unwrap_or(0),
+                        quantity_after: 1,
+                        rental_days: u16::try_from(hours).unwrap_or(u16::MAX),
+                        time_flag: 2,
+                        ends_at: Some(i64::from(unix_seconds(parts_until))),
+                    },
+                    pang_balance,
+                ))
+            }
+            CaddiePartOutcome::NoCaddie => Err(RetailPurchaseResponse::NO_CADDIE),
+            CaddiePartOutcome::Insufficient => Err(refused),
+        })
     }
 
     /// What a bundle purchase grants: a set's contents from `SetItem.iff` at their catalog
@@ -18820,6 +18972,7 @@ mod tests {
     fn retail_purchase_operation_id_scopes_replays_and_distinct_lines() {
         let account = AccountId::new(7).unwrap_or_else(|_| unreachable!());
         let item = RetailPurchaseItem {
+            days: 0,
             item_type_id: 0x1400_00c9,
             quantity: 50,
             claimed_cost_pang: 77,

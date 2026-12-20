@@ -6268,9 +6268,122 @@ pub struct OwnedCaddie {
     pub level: u8,
     /// Experience.
     pub experience: u32,
+    /// The part it wears (`CaddieItem.iff` id) and when that part's time runs out.
+    pub parts: Option<(u32, SystemTime)>,
+}
+
+/// The `Caddie.iff` id a caddie part belongs to: SuperSS-Dev `sIff::getItemCharIdentify` for a
+/// `CAD_ITEM` (`Projeto IOCP/UTIL/iff.cpp:551-553`), e.g. `0x22000002` belongs to `0x1C000010`.
+#[must_use]
+pub const fn caddie_of_part(parts_type_id: u32) -> u32 {
+    (7 << 26) | (((parts_type_id & 0x0fff_0000) >> 21) + ((parts_type_id & 0x000f_0000) >> 16))
+}
+
+/// Highest caddie level (SuperSS-Dev `LIMIT_LEVEL_CADDIE`, `SESSION/player.cpp:210-251`).
+pub const CADDIE_MAX_LEVEL: u8 = 3;
+
+/// Experience a caddie needs to leave `level`: `520 + 160 * level` (SuperSS-Dev
+/// `player::addCaddieExp`, `SESSION/player.cpp:210-251`).
+#[must_use]
+pub const fn caddie_level_cost(level: u8) -> u32 {
+    520 + 160 * level as u32
+}
+
+/// A caddie's level and experience after earning `gained`. Leftover experience carries across
+/// level-ups; at [`CADDIE_MAX_LEVEL`] nothing more is added (SuperSS-Dev
+/// `SESSION/player.cpp:210-251`).
+#[must_use]
+pub fn add_caddie_experience(level: u8, experience: u32, gained: u64) -> (u8, u32) {
+    if level >= CADDIE_MAX_LEVEL {
+        return (level, experience);
+    }
+    let mut level = level;
+    let mut experience = u64::from(experience).saturating_add(gained);
+    while level < CADDIE_MAX_LEVEL && experience >= u64::from(caddie_level_cost(level)) {
+        experience -= u64::from(caddie_level_cost(level));
+        level += 1;
+    }
+    if level >= CADDIE_MAX_LEVEL {
+        experience = 0;
+    }
+    (level, u32::try_from(experience).unwrap_or(u32::MAX))
+}
+
+/// Buy days of a part for a caddie the player owns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaddiePartPurchase {
+    /// Authenticated account.
+    pub account_id: AccountId,
+    /// Durable operation key derived from the authenticated frame.
+    pub operation_id: EconomyOperationId,
+    /// The `Caddie.iff` id the part belongs to.
+    pub caddie_type_id: u32,
+    /// The part (`CaddieItem.iff` id).
+    pub parts_type_id: u32,
+    /// Days bought.
+    pub days: u16,
+    /// What it is paid in.
+    pub currency: ShopCurrency,
+    /// What it costs.
+    pub cost: u64,
+}
+
+/// What a caddie part purchase did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaddiePartOutcome {
+    /// The caddie wears the part until `parts_until`.
+    Bought {
+        /// The caddie's inventory row.
+        caddie_id: InventoryItemId,
+        /// When the part's time runs out.
+        parts_until: SystemTime,
+        /// Pang afterwards.
+        pang_balance: u64,
+        /// Cookies afterwards.
+        points_balance: u64,
+    },
+    /// The player owns no such caddie (SuperSS answers `0x0068 {11}`,
+    /// `GAME/channel.cpp:5970-5978`).
+    NoCaddie,
+    /// Not enough of the currency.
+    Insufficient,
+}
+
+/// What the caddie earned from one match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaddieExperienceGranted {
+    /// The caddie's inventory row.
+    pub caddie_id: InventoryItemId,
+    /// Level afterwards.
+    pub level: u8,
+    /// Experience afterwards.
+    pub experience: u32,
 }
 
 impl OwnedCaddie {
+    /// The part it wears at `now`, or zero once its time ran out.
+    #[must_use]
+    pub fn parts_type_id(&self, now: SystemTime) -> u32 {
+        self.parts
+            .filter(|(_, until)| *until > now)
+            .map_or(0, |(type_id, _)| type_id)
+    }
+
+    /// Whole hours its part has left at `now`, at least one while any time remains (SuperSS-Dev
+    /// `CaddieInfoEx::updatePartsEndDate`, `Game Server/TYPE/pangya_game_st.h:1095-1115`).
+    #[must_use]
+    pub fn parts_hours_left(&self, now: SystemTime) -> u16 {
+        let Some((_, until)) = self.parts else {
+            return 0;
+        };
+        match until.duration_since(now) {
+            Ok(left) if !left.is_zero() => {
+                u16::try_from((left.as_secs() / 3_600).max(1)).unwrap_or(u16::MAX)
+            }
+            _ => 0,
+        }
+    }
+
     /// Whole days of employment left at `now`: zero once the holiday began, at least one while
     /// any time remains (SuperSS-Dev `CaddieInfoEx::updateEndDate`,
     /// `Game Server/TYPE/pangya_game_st.h:1116-1125`).
@@ -6952,6 +7065,26 @@ pub trait PlayerRepository: Send + Sync {
         _notice: bool,
     ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Puts a part on an owned caddie for the days bought, or adds them to the same part, and
+    /// charges for it; replays the stored result for the same operation key.
+    fn buy_caddie_part(
+        &self,
+        _request: CaddiePartPurchase,
+    ) -> RepositoryFuture<'_, Result<CaddiePartOutcome, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(CaddiePartOutcome::NoCaddie)))
+    }
+
+    /// Adds one match's experience to the account's equipped caddie, once per match. `None`
+    /// when no caddie is equipped.
+    fn grant_caddie_experience(
+        &self,
+        _match_id: MatchId,
+        _account_id: AccountId,
+        _experience: u64,
+    ) -> RepositoryFuture<'_, Result<Option<CaddieExperienceGranted>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// Consumes a Magic Box exchange's ingredients and grants its item in one transaction
@@ -8074,6 +8207,23 @@ mod card_rate_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn caddie_parts_belong_to_their_caddie() {
+        assert_eq!(super::caddie_of_part(0x2000_2001), 0x1c00_0000);
+        assert_eq!(super::caddie_of_part(0x2200_0002), 0x1c00_0010);
+        assert_eq!(super::caddie_of_part(0x2240_2005), 0x1c00_0012);
+    }
+
+    #[test]
+    fn caddie_experience_levels_up_carries_over_and_stops_at_the_cap() {
+        assert_eq!(super::add_caddie_experience(0, 0, 519), (0, 519));
+        assert_eq!(super::add_caddie_experience(0, 500, 30), (1, 10));
+        // 520 + 680 = 1,200 reaches level 2 with 100 left.
+        assert_eq!(super::add_caddie_experience(0, 0, 1_300), (2, 100));
+        assert_eq!(super::add_caddie_experience(0, 0, 10_000), (3, 0));
+        assert_eq!(super::add_caddie_experience(3, 0, 500), (3, 0));
+    }
+
     use super::*;
 
     #[test]

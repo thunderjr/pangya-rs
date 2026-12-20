@@ -430,6 +430,11 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // Caddie parts (#19): prices for 1, 7, 15 and 30 days.
+    assert_eq!(
+        catalog.caddie_part_prices(pangya_domain::ItemTypeId::new(0x2000_2001)),
+        Some([250, 750, 0, 2_000])
+    );
     // Rentals (#26): a part's seven-day rental price, zero for one that cannot be rented.
     assert_eq!(
         catalog.part_rental_price(pangya_domain::ItemTypeId::new(0x0800_0802)),
