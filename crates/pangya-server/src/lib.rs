@@ -667,6 +667,11 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
         }
         None => None,
     };
+    // The admin character builder refuses to edit a player this service has connected.
+    let presence = game.as_ref().map(|game| {
+        let game = Arc::clone(game);
+        Arc::new(move |account| game.is_online(account)) as pangya_admin::Presence
+    });
     let game_bind = if config.game_enabled {
         Some(config.game_bind.ok_or(ServerError::Bind)?)
     } else {
@@ -873,24 +878,26 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                 config.credential_operation_timeout,
             )
             .map_err(|_| ServerError::Credential)?;
-            Some(pangya_admin::router(
-                pangya_admin::AdminState::new(
-                    Arc::clone(&repository) as Arc<dyn pangya_admin::AdminSurface>,
-                    Arc::new(executor),
-                    admin_catalog,
-                    shop_overlay.clone(),
-                    Some(Arc::clone(&health)),
-                    Some(Arc::clone(&metrics)),
-                    pangya_admin::AdminApiConfig {
-                        session_lifetime: settings.session_lifetime,
-                        logins_per_window: settings.logins_per_window,
-                        rate_window: settings.rate_window,
-                        reader_token: settings.reader_token,
-                    },
-                )
-                .with_live_board(live_board.clone())
-                .with_players(Arc::clone(&repository) as Arc<dyn pangya_admin::LoadoutRepository>),
-            ))
+            let state = pangya_admin::AdminState::new(
+                Arc::clone(&repository) as Arc<dyn pangya_admin::AdminSurface>,
+                Arc::new(executor),
+                admin_catalog,
+                shop_overlay.clone(),
+                Some(Arc::clone(&health)),
+                Some(Arc::clone(&metrics)),
+                pangya_admin::AdminApiConfig {
+                    session_lifetime: settings.session_lifetime,
+                    logins_per_window: settings.logins_per_window,
+                    rate_window: settings.rate_window,
+                    reader_token: settings.reader_token,
+                },
+            )
+            .with_live_board(live_board.clone())
+            .with_players(Arc::clone(&repository) as Arc<dyn pangya_admin::LoadoutRepository>);
+            Some(pangya_admin::router(match presence {
+                Some(presence) => state.with_presence(presence),
+                None => state,
+            }))
         }
         None => None,
     };

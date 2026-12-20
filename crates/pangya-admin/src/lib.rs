@@ -50,6 +50,7 @@ use subtle::ConstantTimeEq as _;
 mod accounts;
 mod audit;
 mod auth;
+mod builder;
 mod catalog;
 mod inventory;
 mod live;
@@ -151,7 +152,15 @@ pub struct AdminState {
     live_board: Option<pangya_domain::LiveBoard>,
     /// Player state for the read-only loadout. Absent when `[game]` is off.
     players: Option<Arc<dyn LoadoutRepository>>,
+    /// Whether an account has a game connection. Absent when `[game]` is off.
+    presence: Option<Presence>,
 }
+
+/// Answers whether an account is connected to the game service right now.
+///
+/// The character builder refuses to edit a connected player: the game holds that player's
+/// equipment in its session and would overwrite or ignore the change.
+pub type Presence = Arc<dyn Fn(AccountId) -> bool + Send + Sync>;
 
 impl AdminState {
     /// Builds shared state from composed dependencies.
@@ -181,6 +190,7 @@ impl AdminState {
             logins,
             live_board: None,
             players: None,
+            presence: None,
         }
     }
 
@@ -188,6 +198,13 @@ impl AdminState {
     #[must_use]
     pub fn with_players(mut self, players: Arc<dyn LoadoutRepository>) -> Self {
         self.players = Some(players);
+        self
+    }
+
+    /// Tells the character builder which players are connected.
+    #[must_use]
+    pub fn with_presence(mut self, presence: Presence) -> Self {
+        self.presence = Some(presence);
         self
     }
 
@@ -251,6 +268,20 @@ pub fn router(state: AdminState) -> Router {
             post(inventory::grant_character),
         )
         .route("/accounts/{id}/equipment", put(inventory::set_equipment))
+        .route("/accounts/{id}/builder", get(builder::read))
+        .route("/accounts/{id}/builder/preview", post(builder::preview))
+        .route(
+            "/accounts/{id}/builder/equipment",
+            put(builder::set_equipment),
+        )
+        .route(
+            "/accounts/{id}/builder/characters/{character_id}",
+            put(builder::set_character),
+        )
+        .route(
+            "/accounts/{id}/builder/clubs/{inventory_id}",
+            put(builder::set_club),
+        )
         .route("/server/status", get(server_status::status))
         .route("/leaderboard", get(server_status::leaderboard))
         .route_layer(middleware::from_fn_with_state(
