@@ -938,6 +938,9 @@ struct ConnectionMatchContext {
     /// A tournament hole's weather, wind and elapsed time went out when its client reported
     /// the hole (`0x001a`), so its load-finished `0x0011` only starts it.
     tourney_hole_told: bool,
+    /// This connection was shown a tournament room's visual bot, which the real roster
+    /// replaces once the card is over.
+    tourney_bot: bool,
     /// Weather and wind for the hole being loaded, withheld until the room actor hands out
     /// the first turn.
     ///
@@ -2995,9 +2998,38 @@ where
                                     continue;
                                 }
                                 if !chats.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
+                                let command = chat.message.trim_ascii();
+                                if state == GameState::InRoom
+                                    && self.config.allow_solo_tourney
+                                    && command == SOLO_TOURNEY_BOT_COMMAND
+                                {
+                                    match self.show_tourney_bot(&mut framed, established).await {
+                                        Ok(true) => {
+                                            match_context.tourney_bot = true;
+                                            continue;
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            tracing::warn!(?error, "!bot failed; the room stays as it was");
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if state == GameState::InRoom
+                                    && self.config.allow_solo_tourney
+                                    && command == SOLO_TOURNEY_COMMAND
+                                    && !match_context.tourney_bot
+                                {
+                                    match self.show_tourney_bot(&mut framed, established).await {
+                                        Ok(shown) => match_context.tourney_bot = shown,
+                                        Err(error) => {
+                                            tracing::warn!(?error, "tournament bot not shown");
+                                        }
+                                    }
+                                }
                                 let solo_start = state == GameState::InRoom
                                     && self.config.allow_solo_tourney
-                                    && chat.message.trim_ascii() == SOLO_TOURNEY_COMMAND
+                                    && command == SOLO_TOURNEY_COMMAND
                                     && match self.start_solo_tourney(established).await {
                                         Ok(started) => started,
                                         Err(error) => {
@@ -3895,11 +3927,18 @@ where
                                 }
                             } else if self.config.retail_bootstrap
                                 && frame.opcode == RETAIL_C2S_ROOM_LEAVE
-                                && (matches!(state, GameState::InStrokeLoading | GameState::InStrokeMatch)
-                                    || (match_context.tourney.is_some()
-                                        && matches!(state, GameState::InMatchLoading | GameState::InMatch)))
+                                && matches!(
+                                    state,
+                                    GameState::InStrokeLoading
+                                        | GameState::InStrokeMatch
+                                        | GameState::InMatchLoading
+                                        | GameState::InMatch
+                                )
                             {
-                                // Leaving a match in progress is a quit, not a protocol error.
+                                // Leaving a match in progress is a quit, not a protocol error:
+                                // versus, tournament and solo cards alike (practice's "Exit to
+                                // Lobby" sends this mid-hole; SuperSS's `room::leave` gives the
+                                // game up for any mode).
                                 // pangbox removes the player and answers with the room-leave
                                 // reply while the others play on (`game/room/room.go:952-968`);
                                 // SuperSS's `Versus::deletePlayer` settles the quit the same way a
@@ -19035,6 +19074,9 @@ const RETAIL_C2S_LOUNGE_ACTION: u16 = 0x0063;
 const RETAIL_C2S_START_MATCH: u16 = 0x000e;
 /// Room chat that starts a tournament for its lone master (`[game] allow_solo_tourney`).
 const SOLO_TOURNEY_COMMAND: &[u8] = b"!start";
+/// Room chat that only seats the lone tournament master's visual bot, so the client's own
+/// Start button can start the room (`[game] allow_solo_tourney`).
+const SOLO_TOURNEY_BOT_COMMAND: &[u8] = b"!bot";
 const RETAIL_C2S_HOLE_LOAD_FINISHED: u16 = 0x0011;
 const RETAIL_C2S_SHOT_COMMIT: u16 = 0x0012;
 /// Shot and game timers a retail solo hole shows. Nothing enforces them: a practice hole has
