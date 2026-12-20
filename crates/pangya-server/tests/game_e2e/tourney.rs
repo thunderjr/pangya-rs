@@ -401,8 +401,24 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
     let player = &mut players[0];
     create_solo_room(player).await;
     send_room_chat(player, b"NSoloCup", b"!start").await;
-    let opcodes =
-        drain_available(&mut player.stream, player.key, Duration::from_millis(1500)).await;
+    let frames = receive_frames_until(&mut player.stream, player.key, |frames| {
+        frames.iter().any(|(opcode, _)| *opcode == 0x0052)
+    })
+    .await;
+    let opcodes: Vec<u16> = frames.iter().map(|(opcode, _)| *opcode).collect();
+    // The game-start frame names a tournament (type 4, then 1 and the start time), not a
+    // versus roster, or the client stays on the room's standings screen.
+    let start = frames
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0076)
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    assert_eq!(start.len(), 21, "a bare start time: {start:02x?}");
+    assert_eq!(
+        &start[..5],
+        &[0x04, 1, 0, 0, 0],
+        "a tournament start: {start:02x?}"
+    );
     assert!(
         opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
         "the card is introduced: {opcodes:04x?}"

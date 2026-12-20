@@ -8448,7 +8448,22 @@ where
             .map(|(slot, member)| retail_match_player(slot, member))
             .collect();
         tracing::info!(players = seats.len(), "retail match roster");
-        self.send(framed, &RetailMatchStart::Roster(seats)).await?;
+        // The frame's first byte is the room's game type, and the client plays the hole as
+        // that type. A tournament announces itself with a bare start time and no roster
+        // (SuperSS `TourneyBase::sendInitialData`, `GAME/tourney_base.cpp:84-92`); a roster
+        // starts a versus game, which in a tournament room leaves the player on the
+        // standings screen instead of the course.
+        if room_ui_type == tourney::TOURNEY_MODE {
+            self.send(
+                framed,
+                &RetailMatchStart::TimeOnly {
+                    start_time: retail_now(),
+                },
+            )
+            .await?;
+        } else {
+            self.send(framed, &RetailMatchStart::Roster(seats)).await?;
+        }
         if let Some(field) = &grand_prix {
             // The AI field follows the roster (`grand_prix.cpp:197-212`).
             self.send(framed, field).await?;
