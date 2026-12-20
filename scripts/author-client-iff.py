@@ -32,6 +32,15 @@ An offer's ``price`` (``pang`` is the older name) is in its ``currency``, ``pang
 ``is_hot`` set its banners and keep the row's own when absent; ``sale_start``/``sale_end`` (UTC,
 both or neither) write its date block and keep the row's own window when absent.
 
+A top-level ``card_slots`` array sets the card slots a ``Part.iff`` row opens while worn, sold or
+not, and independent of ``managed_tables``::
+
+    "card_slots": [{"type_id": "0x081840e7", "character": 2, "caddie": 1, "npc": 1}]
+
+Each count is 0-4 and writes ``character_slot``, ``flag_caddie_card_slot`` and ``npc_slot``
+(SuperSS-Dev ``IFF::Part``, ``Projeto IOCP/TYPE/data_iff.h:364-366``). A row the array omits keeps
+its own counts. The server reads the same bytes from the authored tables.
+
 The selected row must already be a real client shop row. Its original non-zero shop flag is
 preserved; this tool deliberately cannot invent unknown client metadata for an unsold row.
 """
@@ -196,6 +205,15 @@ OPTIONAL_SERVER_TABLES = frozenset({"TimeLimitItem.iff"})
 DEFAULT_OVERLAY_TABLES = ("TimeLimitItem.iff",)
 
 
+# `Part.iff` card-slot counts: three u16 after `slot[5]`, `equippable_with[40]` and `sub_part[2]`
+# (SuperSS-Dev `IFF::Part`, `Projeto IOCP/TYPE/data_iff.h:361-366`). The offset depends on the
+# record width: 0x200 in the 524-byte base table, 0x210 in the 544-byte PAK table.
+PART_CARD_SLOT_OFFSETS = {524: 0x200, 544: 0x210}
+# Four slots of each kind in `CharacterInfo` (`Projeto IOCP/TYPE/pangya_st.h`).
+MAX_PART_CARD_SLOTS = 4
+CARD_SLOT_KINDS = ("character", "caddie", "npc")
+
+
 class AuthorError(ValueError):
     """A catalog or source archive is not safe to author."""
 
@@ -210,6 +228,82 @@ class Offer:
     is_new: bool | None = None
     is_hot: bool | None = None
     window: tuple[datetime.datetime, datetime.datetime] | None = None
+
+
+@dataclass(frozen=True)
+class CardSlots:
+    type_id: int
+    character: int
+    caddie: int
+    npc: int
+
+
+def load_card_slots(path: pathlib.Path) -> list[CardSlots]:
+    """Reads the catalog's optional ``card_slots`` array."""
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise AuthorError(f"cannot read catalog {path}: {error}") from error
+    raw_rows = value.get("card_slots", []) if isinstance(value, dict) else None
+    if not isinstance(raw_rows, list):
+        raise AuthorError("card_slots must be an array")
+    rows: list[CardSlots] = []
+    seen: set[int] = set()
+    for index, raw in enumerate(raw_rows):
+        if not isinstance(raw, dict):
+            raise AuthorError(f"card_slots {index} must be an object")
+        type_id = parse_type_id(raw.get("type_id"))
+        # `iff::PART`: the type id's top six bits are 2.
+        if type_id >> 26 != 2:
+            raise AuthorError(f"card_slots {index} type {type_id:#010x} is not a Part.iff row")
+        counts = []
+        for kind in CARD_SLOT_KINDS:
+            count = raw.get(kind, 0)
+            if (
+                isinstance(count, bool)
+                or not isinstance(count, int)
+                or not 0 <= count <= MAX_PART_CARD_SLOTS
+            ):
+                raise AuthorError(
+                    f"card_slots {index} {kind} must be an integer 0-{MAX_PART_CARD_SLOTS}"
+                )
+            counts.append(count)
+        if type_id in seen:
+            raise AuthorError(f"duplicate card_slots type {type_id:#010x}")
+        seen.add(type_id)
+        rows.append(CardSlots(type_id, *counts))
+    return rows
+
+
+def author_card_slots(
+    data: bytes, slots: list[CardSlots]
+) -> tuple[bytes, list[dict[str, object]]]:
+    """Writes each row's card-slot counts into ``Part.iff``."""
+    count, record_size = table_shape(data, "Part.iff", priced=False)
+    offset = PART_CARD_SLOT_OFFSETS.get(record_size)
+    if offset is None:
+        raise AuthorError(f"Part.iff has unmeasured {record_size}-byte records")
+    starts: dict[int, int] = {}
+    for index in range(count):
+        start = HEADER_BYTES + index * record_size
+        if struct.unpack_from("<I", data, start)[0] != 0:
+            starts[struct.unpack_from("<I", data, start + TYPE_ID_OFFSET)[0]] = start
+    output = bytearray(data)
+    report: list[dict[str, object]] = []
+    for row in slots:
+        start = starts.get(row.type_id)
+        if start is None:
+            raise AuthorError(f"Part.iff does not contain active type {row.type_id:#010x}")
+        original = struct.unpack_from("<3H", data, start + offset)
+        struct.pack_into("<3H", output, start + offset, row.character, row.caddie, row.npc)
+        report.append(
+            {
+                "type_id": f"0x{row.type_id:08x}",
+                "original": dict(zip(CARD_SLOT_KINDS, original)),
+                "card_slots": {"character": row.character, "caddie": row.caddie, "npc": row.npc},
+            }
+        )
+    return bytes(output), report
 
 
 def parse_time(value: object, index: int) -> datetime.datetime:
@@ -491,6 +585,8 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
     offers: list[Offer],
     invent: bool = False,
     overlays: dict[str, bytes] | None = None,
+    card_slots: list[CardSlots] | None = None,
+    card_slot_report: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Authors the managed tables' offers and swaps in each overlay table whole.
 
@@ -498,8 +594,12 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
     another copy of the client's data, for example the item buff rows the U.S. PAK ships empty.
     It must keep the base table's record width when the base has rows, so a swapped table can
     never change a layout the client reads.
+
+    ``card_slots`` then rewrites the named ``Part.iff`` rows' card-slot counts; what changed is
+    appended to ``card_slot_report``.
     """
     overlays = overlays or {}
+    card_slots = card_slots or []
     per_table = {table: [offer for offer in offers if offer.table == table] for table in managed}
     if any(not rows for rows in per_table.values()):
         empty = [table for table, rows in per_table.items() if not rows]
@@ -509,7 +609,8 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
         with zipfile.ZipFile(source, "r") as archive:
             infos = archive.infolist()
             names = [info.filename for info in infos]
-            missing = sorted((set(managed) | set(overlays)) - set(names))
+            wanted = set(managed) | set(overlays) | ({"Part.iff"} if card_slots else set())
+            missing = sorted(wanted - set(names))
             if missing:
                 raise AuthorError(f"base archive is missing: {', '.join(missing)}")
             if set(managed) & set(overlays):
@@ -532,6 +633,10 @@ def author_archive(  # noqa: PLR0913 - one more flag than ideal; splitting it hi
                         data, info.filename, per_table[info.filename], invent
                     )
                     report.extend(authored)
+                if info.filename == "Part.iff" and card_slots:
+                    data, slotted = author_card_slots(data, card_slots)
+                    if card_slot_report is not None:
+                        card_slot_report.extend(slotted)
                 output.writestr(info, data)
         os.replace(temporary, destination)
     except BaseException:
@@ -921,6 +1026,8 @@ def main() -> int:
         if (args.replace_in_pak is None) != (args.out_client_pak is None):
             raise AuthorError("--replace-in-pak and --out-client-pak must be provided together")
         managed, offers, invent = load_catalog(args.catalog)
+        card_slots = load_card_slots(args.catalog)
+        card_slot_report: list[dict[str, object]] = []
         overlays: dict[str, bytes] = {}
         if args.overlay_archive is not None:
             overlays = load_overlays(
@@ -929,7 +1036,14 @@ def main() -> int:
         elif args.overlay_table:
             raise AuthorError("--overlay-table needs --overlay-archive")
         authored = author_archive(
-            args.base_archive, args.out_archive, managed, offers, invent, overlays
+            args.base_archive,
+            args.out_archive,
+            managed,
+            offers,
+            invent,
+            overlays,
+            card_slots,
+            card_slot_report,
         )
         authored_bytes = args.out_archive.read_bytes()
         if args.out_pak is not None:
@@ -979,6 +1093,7 @@ def main() -> int:
                 for table, data in sorted(overlays.items())
             ],
             "offers": authored,
+            "card_slots": card_slot_report,
         }
         rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
         if args.report is not None:
