@@ -18,6 +18,17 @@ pub(crate) struct TourneyCard {
     /// The settled card, kept until the results: the Pang balance after it and its
     /// achievement inputs.
     pub(crate) settled: Option<(u64, PendingAchievements)>,
+    /// When this player's tournament began, for the elapsed time `0x008d` reports.
+    pub(crate) started_at: Option<std::time::Instant>,
+}
+
+impl TourneyCard {
+    /// Milliseconds since this card began, as SuperSS's `sendRemainTime` reports them.
+    pub(crate) fn elapsed_ms(&self) -> u32 {
+        self.started_at
+            .map(|at| u32::try_from(at.elapsed().as_millis()).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    }
 }
 
 impl<R> GameService<R>
@@ -165,7 +176,10 @@ where
                 return Ok(RoomEventEffect::Remain);
             }
         };
-        match_context.tourney = Some(TourneyCard::default());
+        match_context.tourney = Some(TourneyCard {
+            started_at: Some(std::time::Instant::now()),
+            ..TourneyCard::default()
+        });
         // The room answers the confirmed begin with `SoloStarted`, which introduces the course
         // exactly as it does for a practice card.
         self.persist_and_confirm_begin(identity.connection_id, begin, shutdown, idle_deadline)

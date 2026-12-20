@@ -106,10 +106,12 @@ async fn start_tourney(players: &mut [Player]) {
     }
     for player in players.iter_mut() {
         send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
-        let intro = receive_opcodes(&mut player.stream, player.key, 6).await;
+        // Weather, wind, the tournament's elapsed time (`0x008d`, SuperSS `sendRemainTime`),
+        // then the shooter and the rate tables.
+        let intro = receive_opcodes(&mut player.stream, player.key, 7).await;
         assert_eq!(
             intro,
-            [0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115],
+            [0x009e, 0x005b, 0x008d, 0x0053, 0x0115, 0x0115, 0x0115],
             "each card's own hole intro"
         );
     }
@@ -411,7 +413,10 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
     );
     send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
     let intro = drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
-    assert_eq!(intro, [0x009e, 0x005b, 0x0053, 0x0115, 0x0115, 0x0115]);
+    assert_eq!(
+        intro,
+        [0x009e, 0x005b, 0x008d, 0x0053, 0x0115, 0x0115, 0x0115]
+    );
 
     let frames = play_hole(player, 9).await;
     assert_eq!(
