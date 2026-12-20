@@ -175,10 +175,10 @@ use pangya_protocol::{
     RetailSlotAssignItem, RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding,
     RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
     RetailTeamChat, RetailTeamChatMessage, RetailTeamHoleFinish, RetailTeamMatchDecided,
-    RetailTeamMatchFinish, RetailTeamStanding, RetailTreasureDraw, RetailTreasureDrawn,
-    RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd,
-    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
-    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RetailTeamMatchFinish, RetailTeamStanding, RetailTourneyElapsed, RetailTreasureDraw,
+    RetailTreasureDrawn, RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon,
+    RetailTurnEnd, RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent,
+    RoomChatRequest, RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
     RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
     RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
     RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
@@ -6753,6 +6753,11 @@ where
                                 wind_card: cards::WindCard::None,
                                 shot_timer: RETAIL_SOLO_SHOT_TIMER,
                                 game_timer: RETAIL_SOLO_GAME_TIMER,
+                                room_ui_type: if match_context.tourney.is_some() {
+                                    tourney::TOURNEY_MODE
+                                } else {
+                                    0
+                                },
                                 grand_prix: match_context
                                     .grand_prix
                                     .as_ref()
@@ -6783,6 +6788,17 @@ where
                                 atmosphere,
                                 match_context.solo_hole,
                                 match_context.live,
+                            )
+                            .await?;
+                        }
+                        // A tournament hole also tells the player how long the tournament has run (SuperSS
+                        // `TourneyBase::requestInitHole` → `sendRemainTime`, `tourney_base.cpp:226-232`).
+                        if let Some(card) = match_context.tourney {
+                            self.send(
+                                framed,
+                                &RetailTourneyElapsed {
+                                    elapsed_ms: card.elapsed_ms(),
+                                },
                             )
                             .await?;
                         }
@@ -6899,6 +6915,7 @@ where
                                 wind_card: cards::WindCard::None,
                                 shot_timer: plan.turn_timeout(),
                                 game_timer: plan.game_timeout(),
+                                room_ui_type: 0,
                                 grand_prix: None,
                             },
                         )
@@ -8364,6 +8381,7 @@ where
             wind_card,
             shot_timer,
             game_timer,
+            room_ui_type,
             grand_prix,
         } = hole;
         let millis = |duration: Duration| {
@@ -8465,7 +8483,7 @@ where
             framed,
             &RetailMatchInfo {
                 course,
-                room_ui_type: 0,
+                room_ui_type,
                 hole_mode,
                 hole_count,
                 shot_timer_ms: millis(shot_timer)?,
@@ -9721,6 +9739,17 @@ where
                             atmosphere,
                             match_context.solo_hole,
                             match_context.live,
+                        )
+                        .await?;
+                    }
+                    // A tournament hole also tells the player how long the tournament has run (SuperSS
+                    // `TourneyBase::requestInitHole` → `sendRemainTime`, `tourney_base.cpp:226-232`).
+                    if let Some(card) = match_context.tourney {
+                        self.send(
+                            framed,
+                            &RetailTourneyElapsed {
+                                elapsed_ms: card.elapsed_ms(),
+                            },
                         )
                         .await?;
                     }
@@ -17888,6 +17917,10 @@ struct RetailHoleIntro {
     wind_card: cards::WindCard,
     shot_timer: Duration,
     game_timer: Duration,
+    /// `0x0052`'s room type (SuperSS `RoomInfo::tipo_show`, `GAME/game.cpp:178-183`): the
+    /// tournament type for a tournament card, which the client plays as a tournament; 0 for
+    /// the stroke and practice paths, as before.
+    room_ui_type: u8,
     /// The AI field when the room is a Grand Prix: its start opens with `0x0253 {0}` and its
     /// roster is followed by this field (`0x0256`).
     grand_prix: Option<RetailGrandPrixBots>,
