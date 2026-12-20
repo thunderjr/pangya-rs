@@ -142,6 +142,24 @@ pub const CLIENT_ITEM_PACK_QUANTITY_OFFSET: usize = 212;
 /// (K4T `IffManager/General/IFFCommon.cs`) and 544-byte records: see
 /// [`CLIENT_PAK_PART_STAT_SLOTS_OFFSET`]. The width of the loaded table selects which applies.
 pub const CLIENT_PART_STAT_SLOTS_OFFSET: usize = 0x1c6;
+/// Distance from a `Part.iff` record's `slot[5]` array to its three card-slot counts:
+/// `slot[5]` (10 bytes), `equippable_with[40]` and `sub_part[2]` (8 bytes) lie between them
+/// (SuperSS-Dev `Projeto IOCP/TYPE/data_iff.h:361-366`). That puts them at `0x200` in the 524-byte
+/// base table and `0x210` in the 544-byte PAK table.
+pub const CLIENT_PART_CARD_SLOTS_AFTER_STAT_SLOTS: usize = 10 + 40 + 8;
+
+/// Card slots one part opens while worn (`Part.iff` `character_slot`, `flag_caddie_card_slot`,
+/// `npc_slot`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PartCardSlots {
+    /// Character card slots.
+    pub character: u16,
+    /// Caddie card slots; non-zero opens the third caddie slot (slot 7).
+    pub caddie: u16,
+    /// NPC card slots.
+    pub npc: u16,
+}
+
 /// Record width of the older base `Part.iff`.
 pub const CLIENT_PART_RECORD_BYTES: usize = 524;
 /// Byte offset of `slot[5]` in the PAK `Part.iff`'s 544-byte records.
@@ -1465,6 +1483,41 @@ impl Catalog {
             *slot = u16::from_le_bytes([*bytes.get(2 * index)?, *bytes.get(2 * index + 1)?]);
         }
         Some(slots)
+    }
+
+    /// The card slots one worn part opens: character, caddie and NPC, in that order.
+    ///
+    /// SuperSS-Dev `IFF::Part` follows `sub_part[2]` with `character_slot`,
+    /// `flag_caddie_card_slot` ("third caddie card slot") and `npc_slot`, three `u16`
+    /// (`Projeto IOCP/TYPE/data_iff.h:364-366`; luismk's JP `Part.cs:49-53` names them bonus
+    /// character, caddie and NPC slots). They sit [`CLIENT_PART_CARD_SLOTS_AFTER_STAT_SLOTS`]
+    /// bytes after the stat-slot array in both client generations. Measured on the U.S. PAK
+    /// table: 180 "(N)" ear and headset parts open a caddie slot, and only Snow Black Hair Skirt
+    /// (Arin) `0x081840e7` (2, 1, 1), Snow Black Fur Hat (Arin) `0x0818e06e` and Cutie Twintail
+    /// (HR) `0x0831c801` (1, 0, 0) open character or NPC slots. An operator can author any part's
+    /// counts (`card_slots` in the shop catalog, `scripts/author-client-iff.py`), and both halves
+    /// read them from the same table. `None` for a synthetic catalog, an unknown part or an
+    /// unmeasured width.
+    #[must_use]
+    pub fn part_card_slots(&self, type_id: ItemTypeId) -> Option<PartCardSlots> {
+        if self.0.manifest_version != CLIENT_MANIFEST_VERSION {
+            return None;
+        }
+        let record = self.record(CatalogKind::CharacterPart, type_id)?;
+        let stat_slots = match record_width(record) {
+            CLIENT_PART_RECORD_BYTES => CLIENT_PART_STAT_SLOTS_OFFSET,
+            CLIENT_PAK_PART_RECORD_BYTES => CLIENT_PAK_PART_STAT_SLOTS_OFFSET,
+            _ => return None,
+        };
+        let start = (stat_slots + CLIENT_PART_CARD_SLOTS_AFTER_STAT_SLOTS)
+            .checked_sub(CLIENT_TYPE_ID_OFFSET + 4)?;
+        let bytes = record.opaque.get(start..start.checked_add(6)?)?;
+        let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        Some(PartCardSlots {
+            character: word(0),
+            caddie: word(2),
+            npc: word(4),
+        })
     }
 
     /// Pang one rental of a part costs, for seven days; `None` when the part is not rentable.

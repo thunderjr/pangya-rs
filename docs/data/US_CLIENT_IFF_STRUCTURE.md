@@ -181,6 +181,21 @@ Record sizes differ per family (`Part.iff` 544, `Ball.iff` 792, `ClubSet.iff` 23
 224, `HairStyle.iff` 172, …) because each appends its own family fields after this header. The
 header itself does not move.
 
+### `Part.iff` card slots
+
+Card slots come from `Part.iff` and from nothing else: `Character.iff` (396 bytes, exactly
+SuperSS-Dev `IFF::Character`), `Caddie.iff`, `CaddieItem.iff`, `AuxPart.iff` and `ClubSet.iff`
+carry no card-slot field. After `slot[5]`, `equippable_with[40]` and `sub_part[2]`, a part
+stores three `u16`: `character_slot`, `flag_caddie_card_slot` and `npc_slot` (SuperSS-Dev
+`Projeto IOCP/TYPE/data_iff.h:364-366`). They sit at `0x210` in the 544-byte PAK table and at
+`0x200` in the 524-byte base table. Of the 7,325 U.S. rows, 7,142 are all zero and 180 "(N)" ear
+and headset parts open a caddie slot. Only Snow Black Hair Skirt (Arin) `0x081840e7` (2, 1, 1),
+Snow Black Fur Hat (Arin) `0x0818e06e` and Cutie Twintail (HR) `0x0831c801` (1, 0, 0) open
+character or NPC slots. SuperSS refuses slot 7, the third caddie slot, unless a worn part's caddie
+count is non-zero (`pangya_st.h:638-648`, `channel.cpp:7783`). The shop catalog's `card_slots`
+array authors these counts for any part (`scripts/author-client-iff.py`), and the server reads
+the same bytes (`Catalog::part_card_slots`).
+
 ## Still unestablished
 
 Why the active word takes 2, 4, 5, or 101 rather than 1; the meaning of `ShopFlag` bits other
