@@ -50,6 +50,13 @@ where
             [member] if member.connection_id() == identity.connection_id && member.is_owner()
         );
         if profile.mode != tourney::TOURNEY_MODE || !alone_master {
+            tracing::info!(
+                account = identity.account_id.get(),
+                room_mode = profile.mode,
+                tourney_mode = tourney::TOURNEY_MODE,
+                alone_master,
+                "!start ignored: not a tournament room with its master alone"
+            );
             return Ok(false);
         }
         tracing::info!(

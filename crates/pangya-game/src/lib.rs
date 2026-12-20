@@ -130,18 +130,18 @@ use pangya_protocol::{
     RetailClubChangeAnnounce, RetailClubChangeRequest, RetailCometReliefAnnounce,
     RetailCometReliefRequest, RetailContinueAloneAnswer, RetailContinueAloneOffer,
     RetailCookieBalanceRequest, RetailCourseTreasurePoints, RetailDailyQuestRequest,
-    RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentRequested, RetailEquipmentSlot,
-    RetailEquipmentUpdate, RetailEquipmentUpdated, RetailEquippedCard, RetailEquippedCards,
-    RetailExperienceUpdate, RetailFinishHole, RetailFirstShotReady, RetailGameAuth,
-    RetailGiftPurchaseRequest, RetailGiftPurchaseResponse, RetailHole, RetailHoleInfo,
-    RetailHoleProgression, RetailHoleWeather, RetailHoleWind, RetailInventoryClass,
-    RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce, RetailItemUseRequest,
-    RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate, RetailLockerCombinationAttempt,
-    RetailLockerCombinationResponse, RetailLockerDeposit, RetailLockerDepositAccepted,
-    RetailLockerDeposited, RetailLockerEntryMode, RetailLockerEntryModeResult,
-    RetailLockerInventoryChange, RetailLockerInventoryRequest, RetailLockerInventoryResponse,
-    RetailLockerItem, RetailLockerPage, RetailLockerPageRequest, RetailLockerPang,
-    RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
+    RetailEquipment, RetailEquipmentAnnounce, RetailEquipmentAnnounceRefused,
+    RetailEquipmentRequested, RetailEquipmentSlot, RetailEquipmentUpdate, RetailEquipmentUpdated,
+    RetailEquippedCard, RetailEquippedCards, RetailExperienceUpdate, RetailFinishHole,
+    RetailFirstShotReady, RetailGameAuth, RetailGiftPurchaseRequest, RetailGiftPurchaseResponse,
+    RetailHole, RetailHoleInfo, RetailHoleProgression, RetailHoleWeather, RetailHoleWind,
+    RetailInventoryClass, RetailInventoryItem, RetailInventorySlotAssign, RetailItemUseAnnounce,
+    RetailItemUseRequest, RetailLevelUp, RetailLoadProgress, RetailLobbyEquipmentUpdate,
+    RetailLockerCombinationAttempt, RetailLockerCombinationResponse, RetailLockerDeposit,
+    RetailLockerDepositAccepted, RetailLockerDeposited, RetailLockerEntryMode,
+    RetailLockerEntryModeResult, RetailLockerInventoryChange, RetailLockerInventoryRequest,
+    RetailLockerInventoryResponse, RetailLockerItem, RetailLockerPage, RetailLockerPageRequest,
+    RetailLockerPang, RetailLockerPangMove, RetailLockerPangMoved, RetailLockerPangRequest,
     RetailLockerPasswordChange, RetailLockerPasswordChanged, RetailLockerPasswordCreate,
     RetailLockerPasswordCreated, RetailLockerTradeItem, RetailLockerWithdraw,
     RetailLockerWithdrawn, RetailLoginBonusClaimRequest, RetailLoginBonusClaimResponse,
@@ -2288,7 +2288,10 @@ where
         let mut social_events = self.social.subscribe();
         let mut next_rental_sweep = Instant::now() + self.config.limits.rental_sweep_interval;
 
-        let result = loop {
+        // Every exit from the frame loop, `?` included, must reach the room/lobby cleanup
+        // below; an early return used to leave the player's room dangling.
+        let result: Result<GameTermination, GameRuntimeError> = async {
+            loop {
             let deadline = if matches!(state, GameState::AwaitHandover | GameState::AwaitChannel) {
                 (started + self.config.limits.authentication_timeout).min(idle_deadline)
             } else {
@@ -2839,6 +2842,31 @@ where
                                     .await
                                 {
                                     Ok(changed) => changed,
+                                    // A refused or undecodable change is answered with SuperSS's
+                                    // error `0x004b` and the session stays up
+                                    // (`channel::requestChangePlayerItemChannel`'s catch). Only a
+                                    // snapshot or transport failure ends the connection.
+                                    Err(
+                                        error @ (GameRuntimeError::EconomyPersistence
+                                        | GameRuntimeError::Protocol),
+                                    ) => {
+                                        tracing::warn!(
+                                            ?error,
+                                            opcode = frame.opcode,
+                                            payload = %hex_bytes(&frame.payload),
+                                            "retail lobby/room equipment change refused"
+                                        );
+                                        if let Err(error) = self
+                                            .send(
+                                                &mut framed,
+                                                &RetailEquipmentAnnounceRefused { error: 1 },
+                                            )
+                                            .await
+                                        {
+                                            break Err(error);
+                                        }
+                                        false
+                                    }
                                     Err(error) => break Err(error),
                                 };
                                 if changed {
@@ -2915,13 +2943,32 @@ where
                                 }
                             } else if self.config.retail_bootstrap && frame.opcode == <GameChat as DecodePacket>::OPCODE {
                                 let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
-                                let chat = decode_packet_payload::<GameChat>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
-                                if chat.nickname != established.nickname.display().as_bytes() { break Err(GameRuntimeError::Protocol); }
+                                // A chat line that doesn't decode or names someone else is dropped,
+                                // not answered with a disconnect: losing one line beats crashing
+                                // the client, and the log keeps the body for diagnosis.
+                                let Ok(chat) = decode_packet_payload::<GameChat>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game) else {
+                                    tracing::warn!(payload = %hex_bytes(&frame.payload), "retail chat did not decode; dropped");
+                                    continue;
+                                };
+                                if !chat.nickname.eq_ignore_ascii_case(established.nickname.display().as_bytes()) {
+                                    tracing::warn!(
+                                        sent = %String::from_utf8_lossy(&chat.nickname),
+                                        expected = %established.nickname.display(),
+                                        "retail chat nickname mismatch; dropped"
+                                    );
+                                    continue;
+                                }
                                 if !chats.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
                                 let solo_start = state == GameState::InRoom
                                     && self.config.allow_solo_tourney
                                     && chat.message.trim_ascii() == SOLO_TOURNEY_COMMAND
-                                    && self.start_solo_tourney(established).await?;
+                                    && match self.start_solo_tourney(established).await {
+                                        Ok(started) => started,
+                                        Err(error) => {
+                                            tracing::warn!(?error, "!start failed; the room stays as it was");
+                                            false
+                                        }
+                                    };
                                 if !solo_start {
                                     self.social.chat(connection_id, chat.nickname, chat.message);
                                 }
@@ -3987,7 +4034,9 @@ where
                 }
                 () = &mut sleeper => break Err(GameRuntimeError::Timeout),
             }
-        };
+            }
+        }
+        .await;
 
         state = GameState::Closed;
         // Release any room terminal-delivery wait before asking the lobby actor to remove this
@@ -18606,6 +18655,17 @@ const GRAND_PRIX_TICKET_SPEND_FAILED: u32 = 0x0590_0203;
 const RETAIL_GRAND_PRIX_ROOM: u8 = 0x14;
 /// Client `0x0179`, enter a Grand Prix room.
 const RETAIL_GRAND_PRIX_ENTER_ROOM: u16 = <RetailGrandPrixEnterRoom as DecodePacket>::OPCODE;
+
+/// Lowercase hex of a small client body, for refusal logs.
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
 
 /// Retail match client opcodes.
 /// Retail room-ready client opcode. The client sends this before it will offer Start.

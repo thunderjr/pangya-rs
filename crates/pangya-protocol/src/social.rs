@@ -69,10 +69,39 @@ impl DecodePacket for GameChat {
         profile: &CompatibilityProfile,
     ) -> Result<Self, PacketDecodeError> {
         profile_decode(profile, reader)?;
-        reader.array::<4>()?;
-        let nickname = pstring(reader, MAX_NAME, "nickname")?;
-        let message = pstring(reader, MAX_TEXT, "message")?;
-        end(reader)?;
+        // PacketDoc (`gameservice/client/0003.ksy`) puts four padding bytes before the two
+        // strings; SuperSS `game_server::requestChat` reads the strings straight away and
+        // tolerates NUL-terminated and trailing bytes. A real client's chat must never be
+        // refused for its framing, so both layouts are accepted.
+        let body = reader.unknown_tail();
+        let parse = |at: usize| -> Option<(Vec<u8>, Vec<u8>, bool)> {
+            let mut offset = at;
+            let mut field = |maximum: usize| -> Option<Vec<u8>> {
+                let length = usize::from(u16::from_le_bytes(
+                    body.get(offset..offset + 2)?.try_into().ok()?,
+                ));
+                if length > maximum {
+                    return None;
+                }
+                let raw = body.get(offset + 2..offset + 2 + length)?;
+                offset += 2 + length;
+                let text = raw.split(|byte| *byte == 0).next().unwrap_or_default();
+                Some(text.to_vec())
+            };
+            let nickname = field(MAX_NAME)?;
+            let message = field(MAX_TEXT)?;
+            let exact = body[offset..].iter().all(|byte| *byte == 0);
+            (!nickname.is_empty()).then_some((nickname, message, exact))
+        };
+        // Prefer the layout that accounts for the whole body; otherwise take whichever parses.
+        let candidates = [parse(4), parse(0)];
+        let (nickname, message, _) = candidates
+            .iter()
+            .flatten()
+            .find(|(_, _, exact)| *exact)
+            .or_else(|| candidates.iter().flatten().next())
+            .cloned()
+            .ok_or_else(|| reader.invalid("chat body has no nickname and message".to_owned()))?;
         Ok(Self { nickname, message })
     }
 }
@@ -1024,5 +1053,48 @@ impl EncodePacket for UserInfoResponse {
         writer.u8(self.request_type);
         writer.u32_le(self.user_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod game_chat_layout_tests {
+    use super::*;
+    use crate::{CompatibilityProfile, DecodePacket, PacketReader, ServiceKind};
+
+    fn body(prefix: &[u8], nick: &[u8], message: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut out = prefix.to_vec();
+        out.extend_from_slice(&u16::try_from(nick.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(nick);
+        out.extend_from_slice(&u16::try_from(message.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(message);
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<GameChat> {
+        let mut reader = PacketReader::new(
+            bytes,
+            crate::Direction::ClientToServer,
+            ServiceKind::Game,
+            Some(0x0003),
+        );
+        GameChat::decode(&mut reader, &CompatibilityProfile::US_852).ok()
+    }
+
+    #[test]
+    fn chat_accepts_padding_no_padding_nul_and_tail() {
+        for bytes in [
+            body(&[0; 4], b"thunderjr", b"!start", &[]),
+            body(&[], b"thunderjr", b"!start", &[]),
+            body(&[0; 4], b"thunderjr", b"!start\0", &[]),
+            body(&[0; 4], b"thunderjr\0", b"!start", &[0, 0]),
+        ] {
+            let chat = decode(&bytes).expect("decodes");
+            assert_eq!(
+                (chat.nickname.as_slice(), chat.message.as_slice()),
+                (&b"thunderjr"[..], &b"!start"[..])
+            );
+        }
+        assert!(decode(&[0xff]).is_none());
     }
 }
