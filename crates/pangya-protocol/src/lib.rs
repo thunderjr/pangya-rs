@@ -150,12 +150,12 @@ pub use us852_bootstrap::{
     HISTORY_COURSES, HISTORY_SEASONS, HandoverControl, HandoverRejection, HandoverReply,
     IFF_CONTAINER_CHUNK_ENTRIES, IffContainerChunk, IffContainerKind, MAX_BOOTSTRAP_STRING_BYTES,
     MAX_SERVER_CHANNELS, PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES,
-    RETAIL_INVENTORY_ENTRY_BYTES, RETAIL_RENTAL_FLAG, RETAIL_TIMED_FLAG, RetailCaddie,
-    RetailChannel, RetailCharacter, RetailClubSetState, RetailCourseStatistics, RetailEquipment,
-    RetailGameAuth, RetailInventoryClass, RetailInventoryItem, RetailLevelUp, RetailPangBalance,
-    RetailPlayerData, RetailPlayerIdentity, RetailPlayerStatistics, RetailPlayerStatisticsReport,
-    RetailPointBalance, RetailYards, STATISTICS_COURSE_SLOTS, ServerChannelList,
-    US852_SERVER_VERSION, packed_system_time,
+    RETAIL_INVENTORY_ENTRY_BYTES, RETAIL_MASCOT_INFO_BYTES, RETAIL_RENTAL_FLAG, RETAIL_TIMED_FLAG,
+    RetailCaddie, RetailChannel, RetailCharacter, RetailClubSetState, RetailCourseStatistics,
+    RetailEquipment, RetailGameAuth, RetailInventoryClass, RetailInventoryItem, RetailLevelUp,
+    RetailMascotInfo, RetailMascotList, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
+    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
+    STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
 };
 pub use us852_box::{
     RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,

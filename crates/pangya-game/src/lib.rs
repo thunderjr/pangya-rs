@@ -241,6 +241,7 @@ use pangya_protocol::{
     RetailClubSetState, RetailClubStatRequest, RetailClubStatResult, RetailWorkshopLevelUp,
     RetailWorkshopRankUp,
 };
+use pangya_protocol::{RetailMascotInfo, RetailMascotList};
 use pangya_protocol::{
     RetailSaleShopBuy, RetailSaleShopCancelEdit, RetailSaleShopClose, RetailSaleShopClosed,
     RetailSaleShopContents, RetailSaleShopEarnings, RetailSaleShopEarningsRequest,
@@ -16811,7 +16812,46 @@ where
             .load_retail_equipment(snapshot.account.id)
             .await
             .map_err(|_| GameRuntimeError::Snapshot)?;
+        // Owned mascots go to the client in their own list (`0x00e1`), never the warehouse, as
+        // SuperSS-Dev keeps them (`GAME/login_task.cpp:129-140`). The equipped one is named by
+        // inventory id in the equipment block and described in full in the handover; without
+        // that the client echoes `0x0020` `Mascot(0)` after login and takes it off.
+        let mascot_message = match retail_state.mascot {
+            Some(_) => self
+                .repository
+                .load_my_room(snapshot.account.id)
+                .await
+                .map_err(|_| GameRuntimeError::Snapshot)?
+                .mascot_message
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let equipped_mascot = retail_state.mascot.map(|(id, _)| id);
+        let mut mascots = Vec::new();
+        for item in snapshot
+            .inventory
+            .iter()
+            .filter(|item| item.class == InventoryClass::Mascot)
+        {
+            mascots.push(RetailMascotInfo {
+                uid: narrow(item.id.get())?,
+                iff_id: item.item_type_id.get(),
+                message: if Some(item.id) == equipped_mascot {
+                    mascot_message.clone()
+                } else {
+                    Vec::new()
+                },
+                ends_at: item.expires_at.map(|ends| i64::from(unix_seconds(ends))),
+            });
+        }
+        let mascot = equipped_mascot
+            .and_then(|id| {
+                let uid = narrow(id.get()).ok()?;
+                mascots.iter().find(|mascot| mascot.uid == uid).cloned()
+            })
+            .unwrap_or_default();
         let equipment = RetailEquipment {
+            mascot_uid: mascot.uid,
             caddie_uid: retail_state
                 .caddie
                 .map(|(id, _)| narrow(id.get()))
@@ -16903,6 +16943,7 @@ where
                         )
                     })
                     .unwrap_or_default(),
+                mascot,
                 club_set_iff_id: club_set_iff_id(snapshot),
             },
             server_time: retail_now(),
@@ -16962,7 +17003,6 @@ where
             .collect();
         self.send_container(framed, IffContainerKind::CaddieRoster, roster)
             .await?;
-        self.send(framed, &equipment).await?;
 
         // Club sets carry their bought stats and workshop state in the entry (issue #18). A
         // storage failure shows them unupgraded rather than failing the login.
@@ -16976,6 +17016,9 @@ where
             });
         let mut inventory = Vec::with_capacity(snapshot.inventory.len());
         for item in &snapshot.inventory {
+            if item.class == InventoryClass::Mascot {
+                continue;
+            }
             let class = match self
                 .catalog
                 .item_definition(item.item_type_id)
@@ -17041,6 +17084,9 @@ where
         }
         self.send_container(framed, IffContainerKind::Inventory, inventory)
             .await?;
+        // The reference order: warehouse, mascots, then the equipment that names them.
+        self.send(framed, &RetailMascotList { mascots }).await?;
+        self.send(framed, &equipment).await?;
 
         self.send(
             framed,
@@ -17806,6 +17852,7 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 item_iff_ids: [0; EQUIPPED_ITEM_SLOTS],
                 decoration_slots: [0; 6],
                 decoration_iff_ids: [0; 6],
+                mascot_uid: 0,
                 furniture_ids: [0; 2],
             },
             character: RetailCharacter {
@@ -17820,6 +17867,7 @@ fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlaye
                 cards: card.character_progress.cards,
             },
             caddie: RetailCaddie::default(),
+            mascot: RetailMascotInfo::default(),
             club_set_iff_id: card.club_set_iff_id,
         },
         start_time,
