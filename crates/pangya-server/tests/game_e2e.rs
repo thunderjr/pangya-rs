@@ -7589,7 +7589,8 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
     );
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0048);
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0048);
-    send_packet(&mut host, host_key, 8, 0x000c, &room_change).await;
+    // The exact encrypted retry of that first change (same salt and body) replays it.
+    send_packet(&mut host, host_key, 5, 0x000c, &room_change).await;
     assert!(
         drain_frames(&mut host, host_key, Duration::from_millis(150))
             .await
@@ -8148,8 +8149,9 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
         );
     }
 
-    // Malformed payloads are rejected on the encrypted transport; neither client is left with a
-    // silent parser gap. A fresh pre-auth socket also proves social packets are out-of-state.
+    // A malformed chat is dropped without a fanout and without closing the session, as
+    // SuperSS-Dev's `requestChat` never disconnects on chat. A fresh pre-auth socket still proves
+    // social packets are out-of-state.
     send_packet(
         &mut first,
         first_key,
@@ -8158,7 +8160,19 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
         &[0],
     )
     .await;
-    assert_closed(&mut first).await;
+    assert!(
+        drain_available(&mut first, first_key, Duration::from_millis(250))
+            .await
+            .is_empty(),
+        "a malformed chat has no reply"
+    );
+    assert!(
+        drain_available(&mut second, second_key, Duration::from_millis(50))
+            .await
+            .is_empty(),
+        "and no fanout"
+    );
+    drop(first);
     let (mut pre_auth, pre_auth_key) = connect_game_retail(address).await;
     send_packet(
         &mut pre_auth,
@@ -18638,6 +18652,139 @@ async fn game_retail_character_block_keeps_default_parts_beside_owned_ones(pool:
     unowned[UIDS..UIDS + 4].copy_from_slice(&999_999_u32.to_le_bytes());
     send_packet(&mut stream, key, 5, 0x0020, &unowned).await;
     assert_eq!(receive_packet(&mut stream, key).await, (0x006b, vec![1, 0]));
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
+/// Homelab 2026-12-20, 06:25-06:26: a start-screen character change (`0x000b`) closed the
+/// session, and so did the first room chat (`0x0003`).
+///
+/// - `0x000b`/`0x000c` keyed their economy operation by account and frame body alone, so the
+///   same character change in a later session replayed the first session's ledger row. Once the
+///   ball had changed since, that replay was `IdempotencyDrift` and the connection closed. The
+///   key is now scoped to the transport, as `0x0020` is (#172), and a refused change keeps the
+///   session (SuperSS-Dev `requestChangePlayerItemChannel` only logs).
+/// - `0x0003` is read in either documented layout (PacketDoc's four padding bytes, or the bare
+///   pstrings SuperSS-Dev, pangbox and hsreina read), and an unreadable chat is dropped, not a
+///   disconnect.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_lobby_character_change_and_room_chat_keep_the_session(pool: PgPool) {
+    let account = create_account(&pool, "ReChanger", 0, 0x1000_0000).await;
+    let account_id = account.account.id.get();
+    let alternate: i64 = sqlx::query_scalar(
+        "INSERT INTO characters (account_id, item_type_id, starter_key) \
+         VALUES ($1, 67108864, 'e2e.rechange.alternate') RETURNING id",
+    )
+    .bind(account_id)
+    .fetch_one(&pool)
+    .await
+    .expect("alternate character");
+    let starter: i64 =
+        sqlx::query_scalar("SELECT character_id FROM equipment_sets WHERE account_id = $1")
+            .bind(account_id)
+            .fetch_one(&pool)
+            .await
+            .expect("starter");
+    let service = retail_economy_service(pool.clone(), Arc::new(M2Metrics::default()));
+    let (address, shutdown, task) = start_service(service).await;
+    let selected = async |pool: &PgPool, wanted: i64| {
+        for _ in 0..100 {
+            let current: i64 =
+                sqlx::query_scalar("SELECT character_id FROM equipment_sets WHERE account_id = $1")
+                    .bind(account_id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("selected");
+            if current == wanted {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    };
+    let change = |character: i64| {
+        let mut body = vec![4];
+        body.extend_from_slice(&u32::try_from(character).expect("id").to_le_bytes());
+        body
+    };
+
+    // The first session switches to the alternate character and back.
+    let (mut stream, key, _) =
+        retail_login_frames(&pool, address, account.account.id, "ReChanger").await;
+    send_packet(&mut stream, key, 3, 0x000b, &change(alternate)).await;
+    assert!(selected(&pool, alternate).await, "first change applies");
+    send_packet(&mut stream, key, 4, 0x000b, &change(starter)).await;
+    assert!(selected(&pool, starter).await, "change back applies");
+    drop(stream);
+
+    // Between sessions the ball comes off, as an admin edit or a later in-game change would do.
+    sqlx::query(
+        "UPDATE equipment_sets SET ball_item_id = NULL, version = version + 1 WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .execute(&pool)
+    .await
+    .expect("ball off");
+
+    // The same frame in a new session is a new change, not a replay of the old row.
+    let (mut stream, key, _) =
+        retail_login_frames(&pool, address, account.account.id, "ReChanger").await;
+    send_packet(&mut stream, key, 3, 0x000b, &change(alternate)).await;
+    assert!(
+        selected(&pool, alternate).await,
+        "a later session's identical change applies"
+    );
+    // A change the server refuses (a character the player does not own) keeps the session.
+    send_packet(&mut stream, key, 4, 0x000b, &change(999_999)).await;
+
+    // Chat in a fresh room, in both documented layouts, then one it cannot read.
+    let mut room = pangya_protocol::PacketWriter::default();
+    room.u8(0);
+    room.u32_le(30_000);
+    room.u32_le(600_000);
+    room.u8(4);
+    room.u8(0);
+    room.u8(3);
+    room.u8(1);
+    room.bytes(&[0; 5]);
+    room.pstring(b"Chat Room", 64).expect("name");
+    room.pstring(b"", 64).expect("password");
+    send_packet(&mut stream, key, 5, 0x0008, &room.into_inner()).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0049);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x0048);
+    let mut bare = pangya_protocol::PacketWriter::default();
+    bare.pstring(b"NReChanger", 64).expect("nickname");
+    bare.pstring(b"hello room", 128).expect("message");
+    let bare = bare.into_inner();
+    let mut padded = vec![0_u8; 4];
+    padded.extend_from_slice(&bare);
+    for (salt, body) in [(6_u8, &bare), (7, &padded)] {
+        send_packet(&mut stream, key, salt, 0x0003, body).await;
+        let (opcode, reply) = receive_packet(&mut stream, key).await;
+        assert_eq!(
+            opcode,
+            GameChatResponse::OPCODE,
+            "chat layout {salt} is delivered"
+        );
+        assert!(reply.windows(10).any(|window| window == b"hello room"));
+    }
+    let mut impostor = pangya_protocol::PacketWriter::default();
+    impostor.pstring(b"Someone", 64).expect("nickname");
+    impostor.pstring(b"hello room", 128).expect("message");
+    send_packet(&mut stream, key, 8, 0x0003, &impostor.into_inner()).await;
+    send_packet(&mut stream, key, 8, 0x0003, &[0xff, 0xff, 1]).await;
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(250))
+            .await
+            .iter()
+            .all(|opcode| *opcode != GameChatResponse::OPCODE),
+        "a chat under another nickname, and an unreadable one, are dropped"
+    );
+    // Still connected: a room resync answers.
+    send_packet(&mut stream, key, 9, 0x001c, &[0, 0]).await;
+    let resync = receive_frames_with(&mut stream, key, &[0x0048]).await;
+    assert!(resync.iter().any(|(opcode, _)| *opcode == 0x0048));
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());

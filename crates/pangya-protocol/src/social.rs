@@ -69,11 +69,36 @@ impl DecodePacket for GameChat {
         profile: &CompatibilityProfile,
     ) -> Result<Self, PacketDecodeError> {
         profile_decode(profile, reader)?;
-        reader.array::<4>()?;
-        let nickname = pstring(reader, MAX_NAME, "nickname")?;
-        let message = pstring(reader, MAX_TEXT, "message")?;
-        end(reader)?;
-        Ok(Self { nickname, message })
+        // PacketDoc `gameservice/client/0003.ksy` puts four padding bytes before the nickname;
+        // SuperSS-Dev (`game_server::requestChat`), pangbox (`ClientMessageSend`) and hsreina
+        // (`HandlePlayerSendMessage`) read the two pstrings directly. No real-client capture
+        // settles it, so either layout is accepted when it accounts for every byte.
+        let body = reader.unknown_tail();
+        [4, 0]
+            .into_iter()
+            .find_map(|skip| Self::parse(body, skip))
+            .ok_or_else(|| reader.invalid("chat matches neither documented layout"))
+    }
+}
+impl GameChat {
+    fn parse(body: &[u8], skip: usize) -> Option<Self> {
+        fn take<'b>(rest: &mut &'b [u8], maximum: usize) -> Option<&'b [u8]> {
+            let (length, tail) = rest.split_first_chunk::<2>()?;
+            let length = usize::from(u16::from_le_bytes(*length));
+            if length > maximum || tail.len() < length {
+                return None;
+            }
+            let (value, tail) = tail.split_at(length);
+            if value.contains(&0) {
+                return None;
+            }
+            *rest = tail;
+            Some(value)
+        }
+        let mut rest = body.get(skip..)?;
+        let nickname = take(&mut rest, MAX_NAME)?.to_vec();
+        let message = take(&mut rest, MAX_TEXT)?.to_vec();
+        rest.is_empty().then_some(Self { nickname, message })
     }
 }
 impl EncodePacket for GameChat {

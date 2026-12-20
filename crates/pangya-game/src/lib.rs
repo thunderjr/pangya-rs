@@ -2828,6 +2828,17 @@ where
                                 {
                                     break Err(GameRuntimeError::Protocol);
                                 }
+                                // Scoped to this transport like a `0x0020` change (#172):
+                                // only an exact encrypted retry replays its commit. Keyed by
+                                // frame body alone, the same character change in a later session
+                                // replayed a months-old ledger row whose ball no longer matched,
+                                // and that drift closed the connection.
+                                let mut keyed = Vec::with_capacity(2 + frame.payload.len());
+                                keyed.extend_from_slice(&frame.opcode.to_le_bytes());
+                                keyed.extend_from_slice(&frame.payload);
+                                let payload_digest: [u8; 32] = Sha256::digest(&keyed).into();
+                                let equipment_sequence = retail_equipment_replays
+                                    .sequence(frame.metadata.salt, payload_digest);
                                 let changed = match self
                                     .handle_retail_room_equipment_update(
                                         &mut framed,
@@ -2835,10 +2846,21 @@ where
                                         established,
                                         frame.opcode,
                                         &frame.payload,
+                                        (retail_purchase_scope, equipment_sequence),
                                     )
                                     .await
                                 {
                                     Ok(changed) => changed,
+                                    // A refused change keeps the session, as SuperSS-Dev's
+                                    // `requestChangePlayerItemChannel` only logs a refusal; the
+                                    // client keeps the selection the server last confirmed.
+                                    Err(GameRuntimeError::EconomyPersistence) => {
+                                        tracing::debug!(
+                                            opcode = frame.opcode,
+                                            "retail lobby/room equipment change refused"
+                                        );
+                                        false
+                                    }
                                     Err(error) => break Err(error),
                                 };
                                 if changed {
@@ -2915,8 +2937,17 @@ where
                                 }
                             } else if self.config.retail_bootstrap && frame.opcode == <GameChat as DecodePacket>::OPCODE {
                                 let Some(established) = identity.as_ref() else { break Err(GameRuntimeError::Protocol); };
-                                let chat = decode_packet_payload::<GameChat>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
-                                if chat.nickname != established.nickname.display().as_bytes() { break Err(GameRuntimeError::Protocol); }
+                                // An unreadable chat, or one naming another nickname, is dropped
+                                // rather than closing the session: SuperSS-Dev's `requestChat`
+                                // ignores the client's nickname and never disconnects on chat.
+                                let Ok(chat) = decode_packet_payload::<GameChat>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game) else {
+                                    tracing::debug!(bytes = frame.payload.len(), "retail chat refused: undecodable");
+                                    continue;
+                                };
+                                if chat.nickname != established.nickname.display().as_bytes() {
+                                    tracing::debug!("retail chat refused: nickname is not the sender's");
+                                    continue;
+                                }
                                 if !chats.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
                                 let solo_start = state == GameState::InRoom
                                     && self.config.allow_solo_tourney
@@ -11603,6 +11634,7 @@ where
         identity: &RoomIdentity,
         opcode: u16,
         payload: &[u8],
+        (transport_scope, sequence): (uuid::Uuid, u64),
     ) -> Result<bool, GameRuntimeError> {
         let profile = &CompatibilityProfile::US_852;
         let update = if opcode == RETAIL_C2S_EQUIPMENT_LOBBY {
@@ -11633,7 +11665,8 @@ where
         // The exact authenticated frame includes its opcode. Without it, identical lobby and
         // room bodies (for example `0x000b` and `0x000c` character changes) would alias one
         // durable operation and incorrectly suppress the room mutation as a replay.
-        let mut operation_scope = Vec::with_capacity(2 + payload.len());
+        let mut operation_scope = Vec::with_capacity(18 + payload.len());
+        operation_scope.extend_from_slice(transport_scope.as_bytes());
         operation_scope.extend_from_slice(&opcode.to_le_bytes());
         operation_scope.extend_from_slice(payload);
         let mut scope_bytes = [0_u8; 16];
@@ -11651,7 +11684,7 @@ where
                             item_id,
                             0,
                             scope,
-                            0,
+                            sequence,
                         ),
                         snapshot.equipment.version,
                         RetailEquipmentChange::Caddie(item_id),
@@ -11710,7 +11743,7 @@ where
                             ball_type_id,
                             0,
                             scope,
-                            0,
+                            sequence,
                         ),
                         catalog: self.catalog.fingerprint(),
                         expected_version: snapshot.equipment.version,
@@ -11772,7 +11805,7 @@ where
                             club_item_id,
                             club_type_id,
                             scope,
-                            0,
+                            sequence,
                         ),
                         catalog: self.catalog.fingerprint(),
                         expected_version: snapshot.equipment.version,
@@ -11839,7 +11872,7 @@ where
                             character_uid,
                             0,
                             scope,
-                            0,
+                            sequence,
                         ),
                         catalog: self.catalog.fingerprint(),
                         expected_version: snapshot.equipment.version,
