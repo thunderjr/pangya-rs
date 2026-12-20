@@ -436,6 +436,15 @@ fn the_shipped_client_tables_load() {
         ]
     );
     assert_eq!(catalog.level_up_prizes(13)[0].time, 4);
+    // A Magic Box random-box part lasts ten days; a plain part is not timed.
+    assert_eq!(
+        catalog.shop_time_days(pangya_domain::ItemTypeId::new(0x0801_0032)),
+        Some(10)
+    );
+    assert_eq!(
+        catalog.shop_time_days(pangya_domain::ItemTypeId::new(0x0800_081a)),
+        None
+    );
     // Item buffs (#26): the Sweet Yam adds 5 % experience for two hours, the Golden one 50 %,
     // when the archive carries the buff rows (the stock PAK's table is empty).
     if let Some(sweet) = catalog.time_limit_item(pangya_domain::ItemTypeId::new(0x1a00_00b3)) {

@@ -84,8 +84,10 @@ impl PgRepository {
                 }
                 let row = sqlx::query(
                     "INSERT INTO inventory_items \
-                     (account_id, item_type_id, starter_key, quantity, inventory_class, expires_at) \
-                     VALUES ($1, $2, $3, 1, 'character_part', now() + make_interval(days => $4)) \
+                     (account_id, item_type_id, starter_key, quantity, inventory_class, expires_at, \
+                      time_flag, timed_from) \
+                     VALUES ($1, $2, $3, 1, 'character_part', now() + make_interval(days => $4), \
+                             96, now()) \
                      RETURNING id, expires_at",
                 )
                 .bind(request.account_id.get())
@@ -104,7 +106,8 @@ impl PgRepository {
             RentalChangeKind::Extend(inventory_id) => {
                 let row = sqlx::query(
                     "UPDATE inventory_items \
-                     SET expires_at = now() + make_interval(days => $3), updated_at = now() \
+                     SET expires_at = now() + make_interval(days => $3), time_flag = 96, \
+                         timed_from = now(), updated_at = now() \
                      WHERE account_id = $1 AND id = $2 AND inventory_class = 'character_part' \
                        AND expires_at IS NOT NULL \
                      RETURNING item_type_id, expires_at",

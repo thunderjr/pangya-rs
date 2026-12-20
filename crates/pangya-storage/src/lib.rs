@@ -741,6 +741,27 @@ impl PgRepository {
             inventory,
             equipment,
         )?;
+        // Timed rows' flag and start (migration 0086), read beside the inventory.
+        let timed: Vec<(i64, i16, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, time_flag, timed_from FROM inventory_items \
+             WHERE account_id = $1 AND time_flag IS NOT NULL AND timed_from IS NOT NULL",
+        )
+        .bind(account_id.get())
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(repository_db_error)?;
+        for (id, flag, from) in timed {
+            if let Some(item) = snapshot
+                .inventory
+                .iter_mut()
+                .find(|item| item.id.get() == id)
+            {
+                item.timed = Some((
+                    u8::try_from(flag).map_err(|_| RepositoryError::CorruptData)?,
+                    from.into(),
+                ));
+            }
+        }
         for (character_id, slot, card_type_id) in card_slots {
             let character = snapshot
                 .characters
@@ -1950,8 +1971,8 @@ impl AccountRepository for PgRepository {
 
 impl PgRepository {
     /// Unequips every worn part whose rental has expired, as SuperSS-Dev does at login
-    /// (`Game Server/SESSION/player_manager.cpp:488-520`). The rows stay owned so the client can
-    /// renew (`0x00E6`) or delete (`0x00E7`) them.
+    /// (`Game Server/SESSION/player_manager.cpp:488-520`). Rental rows stay owned so the client
+    /// can renew (`0x00E6`) or delete (`0x00E7`) them; other timed rows are removed.
     async fn release_expired_parts_inner(
         &self,
         account_id: AccountId,
@@ -1966,7 +1987,19 @@ impl PgRepository {
         .execute(&self.pool)
         .await
         .map_err(repository_db_error)?;
-        Ok(released.rows_affected())
+        // A timed row that is not a rental is gone once over, as SuperSS's warehouse load drops
+        // it (`bk-squema-postgres.sql:14302`); a worn one came off above. Its other slots cascade.
+        let gone = sqlx::query(
+            "DELETE FROM inventory_items i WHERE i.account_id = $1 AND i.time_flag = 32 \
+               AND i.expires_at <= now() \
+               AND NOT EXISTS (SELECT 1 FROM character_part_slots s \
+                               WHERE s.account_id = i.account_id AND s.inventory_item_id = i.id)",
+        )
+        .bind(account_id.get())
+        .execute(&self.pool)
+        .await
+        .map_err(repository_db_error)?;
+        Ok(released.rows_affected() + gone.rows_affected())
     }
 
     async fn load_character_parts_inner(
@@ -5150,6 +5183,7 @@ fn inventory_row_into_domain(row: InventoryRow) -> Result<InventoryItem, Reposit
             None => InventoryDurability::Nondurable,
         },
         expires_at: row.expires_at.map(SystemTime::from),
+        timed: None,
     })
 }
 

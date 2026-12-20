@@ -788,6 +788,9 @@ pub struct InventoryItem {
     pub durability: InventoryDurability,
     /// Optional expiry instant; M7 does not create expiring purchases.
     pub expires_at: Option<SystemTime>,
+    /// For a timed row, SuperSS's flag (`0x60` rental, `0x20` gone once over) and when its
+    /// current run started.
+    pub timed: Option<(u8, SystemTime)>,
 }
 
 /// Closed catalog item family used by economy requests and validation.
@@ -6527,10 +6530,41 @@ pub struct MagicBoxExchange {
     pub exchanges: u32,
     /// Ingredients, at most four, each a distinct row.
     pub ingredients: Vec<MagicBoxIngredient>,
-    /// The item granted.
-    pub grant: ItemDefinition,
-    /// Quantity granted.
-    pub grant_quantity: u32,
+    /// The result's catalog id: the item, or the set whose parts [`Self::grants`] are.
+    pub result_type_id: u32,
+    /// What is granted: the item, or a set's parts.
+    pub grants: Vec<MagicBoxGrant>,
+}
+
+/// One item a Magic Box exchange grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MagicBoxGrant {
+    /// The item.
+    pub definition: ItemDefinition,
+    /// Quantity.
+    pub quantity: u32,
+    /// Days it lasts before it is gone; zero for a permanent item.
+    pub days: u16,
+}
+
+/// Why a Magic Box exchange was refused in storage, with nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagicBoxRefusal {
+    /// An ingredient is missing, short, equipped or of the wrong kind.
+    Ingredients,
+    /// A result cannot stack and is already owned.
+    AlreadyOwned,
+    /// A result does not fit: a full stack or a kind that is not inventory.
+    DoesNotFit,
+}
+
+/// One granted row of a Magic Box exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MagicBoxGranted {
+    /// The row's quantity change.
+    pub change: InventoryQuantityChange,
+    /// When it is gone, for a timed result.
+    pub expires_at: Option<SystemTime>,
 }
 
 /// One inventory row's quantity before and after a change.
@@ -6553,12 +6587,11 @@ pub enum MagicBoxOutcome {
     Exchanged {
         /// The ingredient rows.
         removed: Vec<InventoryQuantityChange>,
-        /// The granted row.
-        granted: InventoryQuantityChange,
+        /// The granted rows, in grant order.
+        granted: Vec<MagicBoxGranted>,
     },
-    /// An ingredient is missing, short, equipped or of the wrong kind, or the grant does not
-    /// fit; nothing changed.
-    Refused,
+    /// Nothing changed.
+    Refused(MagicBoxRefusal),
 }
 
 /// One item a shop bundle grants: a character, an item, or a set's content.
@@ -7188,7 +7221,9 @@ pub trait PlayerRepository: Send + Sync {
         _account_id: AccountId,
         _exchange: MagicBoxExchange,
     ) -> RepositoryFuture<'_, Result<MagicBoxOutcome, RepositoryError>> {
-        Box::pin(std::future::ready(Ok(MagicBoxOutcome::Refused)))
+        Box::pin(std::future::ready(Ok(MagicBoxOutcome::Refused(
+            MagicBoxRefusal::DoesNotFit,
+        ))))
     }
 
     /// Buys a character or a set: charges the price once and grants every bundle item in one

@@ -178,6 +178,9 @@ pub struct RetailStatusChange {
     pub after: u32,
     /// Signed change.
     pub delta: i32,
+    /// The item's `flag_time`: `2` for a timed item, whose `after` is then its end as Unix
+    /// seconds and `delta` its hours (SuperSS-Dev `item_manager.cpp:3334-3359`); zero otherwise.
+    pub flag_time: u32,
 }
 
 /// User status update, server opcode `0x0216`, carrying subtype-`0x02` changes only.
@@ -204,7 +207,7 @@ impl EncodePacket for RetailStatusUpdate {
             writer.u8(0x02);
             writer.u32_le(change.type_id);
             writer.u32_le(change.id);
-            writer.u32_le(0); // flag
+            writer.u32_le(change.flag_time);
             writer.u32_le(change.before);
             writer.u32_le(change.after);
             writer.u32_le(u32::from_le_bytes(change.delta.to_le_bytes()));
@@ -465,6 +468,7 @@ mod tests {
             &RetailStatusUpdate {
                 status_date_unix_time: 0x5677_6283,
                 changes: vec![RetailStatusChange {
+                    flag_time: 0,
                     type_id: 0x7800_0056,
                     id: 0x02e0_6fa2,
                     before: 0,

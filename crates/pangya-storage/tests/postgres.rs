@@ -7091,7 +7091,9 @@ async fn caddie_employment_expires_unequips_and_renews(pool: PgPool) {
 /// unique item already owned is refused with nothing changed.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn magic_box_exchange_is_atomic_and_refuses_unchanged(pool: PgPool) {
-    use pangya_domain::{MagicBoxExchange, MagicBoxIngredient, MagicBoxOutcome};
+    use pangya_domain::{
+        MagicBoxExchange, MagicBoxGrant, MagicBoxIngredient, MagicBoxOutcome, MagicBoxRefusal,
+    };
     let repository = PgRepository::new(pool.clone());
     let player = repository
         .create_operator_account(account("MagicBoxer", Some("MagicBoxer")))
@@ -7141,37 +7143,59 @@ async fn magic_box_exchange_is_atomic_and_refuses_unchanged(pool: PgPool) {
                     quantity,
                 })
                 .collect(),
-            grant,
-            grant_quantity: quantity,
+            result_type_id: grant.type_id.get(),
+            grants: vec![MagicBoxGrant {
+                definition: grant,
+                quantity,
+                days: 0,
+            }],
         }
     };
     let refusals = [
-        exchange(vec![(shards, 0x1800_000e, 6)], new_part, 1),
-        exchange(vec![(shards, 0x1800_000f, 1)], new_part, 1),
-        exchange(
-            vec![(shards, 0x1800_000e, 1), (shards, 0x1800_000e, 1)],
-            new_part,
-            1,
+        (
+            exchange(vec![(shards, 0x1800_000e, 6)], new_part, 1),
+            MagicBoxRefusal::Ingredients,
         ),
-        exchange(vec![(999_999, 0x1800_000e, 1)], new_part, 1),
-        exchange(
-            vec![(shards, 0x1800_000e, 1)],
-            definition(0x0800_0099, ItemKind::CharacterPart, ItemStacking::Unique),
-            1,
+        (
+            exchange(vec![(shards, 0x1800_000f, 1)], new_part, 1),
+            MagicBoxRefusal::Ingredients,
         ),
-        exchange(
-            vec![(shards, 0x1800_000e, 1)],
-            definition(0x2400_0001, ItemKind::SetItem, ItemStacking::Unique),
-            1,
+        (
+            exchange(
+                vec![(shards, 0x1800_000e, 1), (shards, 0x1800_000e, 1)],
+                new_part,
+                1,
+            ),
+            MagicBoxRefusal::Ingredients,
+        ),
+        (
+            exchange(vec![(999_999, 0x1800_000e, 1)], new_part, 1),
+            MagicBoxRefusal::Ingredients,
+        ),
+        (
+            exchange(
+                vec![(shards, 0x1800_000e, 1)],
+                definition(0x0800_0099, ItemKind::CharacterPart, ItemStacking::Unique),
+                1,
+            ),
+            MagicBoxRefusal::AlreadyOwned,
+        ),
+        (
+            exchange(
+                vec![(shards, 0x1800_000e, 1)],
+                definition(0x2400_0001, ItemKind::SetItem, ItemStacking::Unique),
+                1,
+            ),
+            MagicBoxRefusal::DoesNotFit,
         ),
     ];
-    for refused in refusals {
+    for (refused, reason) in refusals {
         assert_eq!(
             repository
                 .exchange_magic_box(account_id, refused)
                 .await
                 .expect("refusal"),
-            MagicBoxOutcome::Refused
+            MagicBoxOutcome::Refused(reason)
         );
     }
     let MagicBoxOutcome::Exchanged { removed, granted } = repository
@@ -7195,6 +7219,7 @@ async fn magic_box_exchange_is_atomic_and_refuses_unchanged(pool: PgPool) {
             .collect::<Vec<_>>(),
         vec![(1, 0), (5, 3)]
     );
+    let granted = granted[0].change;
     assert_eq!(
         (granted.type_id, granted.before, granted.after),
         (0x0800_0014, 0, 1)
@@ -7231,6 +7256,7 @@ async fn magic_box_exchange_is_atomic_and_refuses_unchanged(pool: PgPool) {
     else {
         panic!("the stack grows");
     };
+    let granted = granted[0].change;
     assert_eq!(
         (granted.inventory_id.get(), granted.before, granted.after),
         (shards, 3, 7)
@@ -8808,6 +8834,61 @@ async fn course_treasure_points_regrow_when_read_and_spend_one_per_game(pool: Pg
         repository.course_treasure_point(99).await.expect("absent"),
         1_000
     );
+}
+
+/// Magic Box timed results: once over, a timed row that is not a rental (flag `0x20`) is gone,
+/// as SuperSS's warehouse load drops it; an expired rental (flag `0x60`) stays to be renewed.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn expired_timed_rows_are_removed_but_rentals_kept(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("TimedGone", Some("TimedGone")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let timed = insert_item(
+        &pool,
+        account_id,
+        0x0801_0032,
+        1,
+        "character_part",
+        "test.timed",
+    )
+    .await;
+    let rental = insert_item(
+        &pool,
+        account_id,
+        0x0800_0002,
+        1,
+        "character_part",
+        "test.rent",
+    )
+    .await;
+    for (id, flag) in [(timed, 32_i16), (rental, 96)] {
+        sqlx::query(
+            "UPDATE inventory_items SET expires_at = now() - interval '1 hour', time_flag = $2, \
+             timed_from = now() - interval '10 days' WHERE id = $1",
+        )
+        .bind(id)
+        .bind(flag)
+        .execute(&pool)
+        .await
+        .expect("expire");
+    }
+    assert_eq!(
+        repository
+            .release_expired_parts(account_id)
+            .await
+            .expect("release"),
+        1
+    );
+    let left: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM inventory_items WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![timed, rental])
+            .fetch_all(&pool)
+            .await
+            .expect("rows");
+    assert_eq!(left, vec![rental]);
 }
 
 /// Issues #19/#90: the equipped caddie earns a match's experience once per match, levels up at

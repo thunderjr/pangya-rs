@@ -13595,24 +13595,70 @@ fn caddie_catalog() -> Catalog {
         consumable
     });
     manifest += &stat_client_table(&base, "item.bin", "consumable", 208, &consumables);
-    // Magic Box recipe 1: two 0x1a000001 make one 0x1a000002, at the real 140-byte width.
-    let mut recipe = vec![0_u8; pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES];
-    for (offset, value) in [
-        (0, 1_u32),
-        (4, 1),
-        (24, 0x1a00_0002),
-        (28, 1),
-        (32, 0x1a00_0001),
-        (48, 2),
-    ] {
-        recipe[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    // Magic Box recipes at the real 140-byte width, each taking 0x1a000001: 1 makes one
+    // 0x1a000002 from two; 2 does too, from level 10; 3 draws from random box 2; 4 makes the set
+    // 0x24000001.
+    let recipe = |sequence: u32, level: u32, receive: u32, quantity: u32, random_box: u32| {
+        let mut recipe = vec![0_u8; pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES];
+        for (offset, value) in [
+            (0, sequence),
+            (4, 1),
+            (16, level),
+            (24, receive),
+            (28, quantity),
+            (32, 0x1a00_0001),
+            (48, if sequence == 1 { 2 } else { 1 }),
+            (64, random_box),
+        ] {
+            recipe[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        recipe
+    };
     manifest += &stat_client_table(
         &base,
         "magic_box.bin",
         "caddie_magic_box",
         pangya_data::CLIENT_MAGIC_BOX_RECORD_BYTES,
-        &[recipe],
+        &[
+            recipe(1, 0, 0x1a00_0002, 1, 0),
+            recipe(2, 10, 0x1a00_0002, 1, 0),
+            recipe(3, 0, 0, 0, 2),
+            recipe(4, 0, 0x2400_0001, 1, 0),
+        ],
+    );
+    // Random box 2 holds one part, which its row times at ten days (`time_shop` at 0x6a/0x6b).
+    let mut draw = Vec::new();
+    for value in [2_u32, 0x0801_0032, 1, 100] {
+        draw.extend_from_slice(&value.to_le_bytes());
+    }
+    manifest += &stat_client_table(
+        &base,
+        "magic_box_random.bin",
+        "caddie_magic_box_random",
+        16,
+        &[draw],
+    );
+    let mut timed = record(0x0801_0032, 524);
+    timed[0x6a] = 1;
+    timed[0x6b] = 10;
+    manifest += &stat_client_table(
+        &base,
+        "part.bin",
+        "character_part",
+        524,
+        &[timed, record(0x0800_0001, 524), record(0x0800_0002, 524)],
+    );
+    // The set 0x24000001 holds the parts 0x08000001 and 0x08000002, at the PAK's width.
+    let mut set = record(0x2400_0001, pangya_data::CLIENT_PAK_SET_ITEM_RECORD_BYTES);
+    let at = pangya_data::CLIENT_PAK_SET_ITEM_CONTENTS_OFFSET;
+    set[at..at + 4].copy_from_slice(&0x0800_0001_u32.to_le_bytes());
+    set[at + 4..at + 8].copy_from_slice(&0x0800_0002_u32.to_le_bytes());
+    manifest += &stat_client_table(
+        &base,
+        "set_item.bin",
+        "set_item",
+        pangya_data::CLIENT_PAK_SET_ITEM_RECORD_BYTES,
+        &[set],
     );
     // One achievement whose single objective is one Magic Box exchange (counter 0x6C400082),
     // at the PAK's real QuestStuff and Achievement widths.
@@ -13697,6 +13743,8 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
                 unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
                 limits: GameRuntimeLimits {
                     packets_per_window: 200,
+                    // Caddie requests share the chat budget; this test sends more than ten.
+                    chat_messages_per_window: 50,
                     ..GameRuntimeLimits::default()
                 },
                 solo_practice: None,
@@ -13821,11 +13869,11 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
         body.extend_from_slice(&stack_id.to_le_bytes());
         body
     };
-    let failed = 5_200_450_u32.to_le_bytes().to_vec();
-    send_packet(&mut stream, key, 9, 0x0158, &magic(5)).await;
+    // No such recipe: SuperSS's 23108 (`channel.cpp:7004-7006`).
+    send_packet(&mut stream, key, 9, 0x0158, &magic(9)).await;
     assert_eq!(
         receive_packet(&mut stream, key).await,
-        (0x022f, failed.clone())
+        (0x022f, 23_108_u32.to_le_bytes().to_vec())
     );
     send_packet(&mut stream, key, 10, 0x0158, &magic(0)).await;
     let (opcode, update) = receive_packet(&mut stream, key).await;
@@ -13894,15 +13942,98 @@ async fn game_retail_caddie_roster_holiday_and_fee(pool: PgPool) {
         (1, 0x4c00_0001)
     );
     assert_eq!(le_u32_at(&update, 17), 4, "concluded");
-    // One left: the next exchange is short and changes nothing.
+    // One left: the next exchange is short and changes nothing (SuperSS's 23114,
+    // `channel.cpp:7038-7040`).
     send_packet(&mut stream, key, 11, 0x0158, &magic(0)).await;
-    assert_eq!(receive_packet(&mut stream, key).await, (0x022f, failed));
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022f, 23_114_u32.to_le_bytes().to_vec())
+    );
     let left: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
         .bind(stack)
         .fetch_one(&pool)
         .await
         .expect("left");
     assert_eq!(left, 1);
+
+    sqlx::query("UPDATE inventory_items SET quantity = 10 WHERE id = $1")
+        .bind(stack)
+        .execute(&pool)
+        .await
+        .expect("restock");
+    // Below the recipe's level: 23111 (`channel.cpp:7022-7024`).
+    send_packet(&mut stream, key, 12, 0x0158, &magic(1)).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022f, 23_111_u32.to_le_bytes().to_vec())
+    );
+    let by_opcode = |frames: &[(u16, Vec<u8>)], wanted: u16| {
+        frames
+            .iter()
+            .find(|(opcode, _)| *opcode == wanted)
+            .map(|(_, body)| body.clone())
+            .expect("frame")
+    };
+    // A random box's timed part: ten days, shown as `flag_time` 2 with its end and its hours.
+    send_packet(&mut stream, key, 13, 0x0158, &magic(2)).await;
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let update = by_opcode(&frames, 0x0216);
+    assert_eq!(le_u32_at(&update, 59), 0x0801_0032);
+    assert_eq!(le_u32_at(&update, 67), 2, "flag_time 2");
+    assert_eq!(le_u32_at(&update, 79), 240, "240 hours");
+    let ends = le_u32_at(&update, 75);
+    let result = by_opcode(&frames, 0x022f);
+    assert_eq!(
+        (
+            le_u32_at(&result, 12),
+            le_u32_at(&result, 20),
+            le_u32_at(&result, 24),
+            le_u32_at(&result, 28)
+        ),
+        (0x0801_0032, 1, ends, 2)
+    );
+    let (flag, days): (Option<i16>, f64) = sqlx::query_as(
+        "SELECT time_flag, EXTRACT(EPOCH FROM expires_at - now())::float8 / 86400 \
+         FROM inventory_items WHERE account_id = $1 AND item_type_id = 134283314",
+    )
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("timed part");
+    assert_eq!(flag, Some(0x20));
+    assert!((9.9..=10.0).contains(&days), "ten days: {days}");
+    // A set is granted as its parts, shown as the set with its first part's id.
+    send_packet(&mut stream, key, 14, 0x0158, &magic(3)).await;
+    let frames = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let update = by_opcode(&frames, 0x0216);
+    assert_eq!(le_u32_at(&update, 4), 3, "the ingredient and two parts");
+    assert_eq!(
+        (le_u32_at(&update, 59), le_u32_at(&update, 109)),
+        (0x0800_0001, 0x0800_0002)
+    );
+    let first_part = le_u32_at(&update, 63);
+    let result = by_opcode(&frames, 0x022f);
+    assert_eq!(
+        (
+            le_u32_at(&result, 12),
+            le_u32_at(&result, 16),
+            le_u32_at(&result, 20),
+            le_u32_at(&result, 24)
+        ),
+        (0x2400_0001, first_part, 1, 1)
+    );
+    // Owned now: the set again is 23115 (`channel.cpp:7030-7032`), with nothing taken.
+    send_packet(&mut stream, key, 15, 0x0158, &magic(3)).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await,
+        (0x022f, 23_115_u32.to_le_bytes().to_vec())
+    );
+    let left: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(stack)
+        .fetch_one(&pool)
+        .await
+        .expect("left");
+    assert_eq!(left, 8);
 
     drop(stream);
     shutdown.cancel();

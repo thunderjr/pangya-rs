@@ -164,8 +164,37 @@ impl DecodePacket for RetailMagicBoxExchange {
     }
 }
 
-/// SuperSS-Dev's default Magic Box refusal code (`channel.cpp:7236`).
+/// SuperSS-Dev's Magic Box refusal for a failure outside its channel checks, sent whole
+/// (`channel.cpp:7255`).
 pub const RETAIL_MAGIC_BOX_FAILED: u32 = 5_200_450;
+
+// SuperSS-Dev's Magic Box refusals from its channel checks. Each is raised as
+// `STDA_MAKE_ERROR(CHANNEL, n, 0x52004xx)` and sent as `STDA_SYSTEM_ERROR_DECODE`, which keeps
+// the low 16 bits (`Projeto IOCP/UTIL/exception.h:17-19`; `channel.cpp:7253-7255`).
+/// More than four ingredients (`channel.cpp:6993-6995`).
+pub const RETAIL_MAGIC_BOX_TOO_MANY: u32 = 23_107;
+/// No such recipe (`channel.cpp:7004-7006`).
+pub const RETAIL_MAGIC_BOX_NO_RECIPE: u32 = 23_108;
+/// The recipe is inactive (`channel.cpp:7013-7015`).
+pub const RETAIL_MAGIC_BOX_INACTIVE: u32 = 23_109;
+/// An ingredient is not the recipe's (`channel.cpp:7017-7020`).
+pub const RETAIL_MAGIC_BOX_WRONG_INGREDIENT: u32 = 23_110;
+/// The player is below the recipe's level (`channel.cpp:7022-7024`).
+pub const RETAIL_MAGIC_BOX_LEVEL: u32 = 23_111;
+/// Outside the recipe's date window (`channel.cpp:7026-7028`).
+pub const RETAIL_MAGIC_BOX_OUT_OF_DATE: u32 = 23_112;
+/// The random box has nothing to draw (`channel.cpp:7087-7088`).
+pub const RETAIL_MAGIC_BOX_EMPTY_BOX: u32 = 23_113;
+/// An ingredient is missing, short, or cannot be given up (`channel.cpp:7038-7040`).
+pub const RETAIL_MAGIC_BOX_INGREDIENTS: u32 = 23_114;
+/// The result cannot stack and is already owned (`channel.cpp:7030-7032`).
+pub const RETAIL_MAGIC_BOX_ALREADY_OWNED: u32 = 23_115;
+/// The result could not be added (`channel.cpp:7181-7183`).
+pub const RETAIL_MAGIC_BOX_ADD_FAILED: u32 = 23_117;
+/// The drawn item is not in the client tables (`channel.cpp:7116-7117`).
+pub const RETAIL_MAGIC_BOX_UNKNOWN_RESULT: u32 = 23_120;
+/// A set result opens to nothing (`channel.cpp:7169-7170`).
+pub const RETAIL_MAGIC_BOX_EMPTY_SET: u32 = 98;
 
 /// Server `0x022F`, the Magic Box result. Success is `0:u32, recipe:u32, 1:u32, typeid, id,
 /// quantity added, quantity after, flag:u32`; a refusal is the error code alone
@@ -182,8 +211,10 @@ pub enum RetailMagicBoxResult {
         inventory_id: u32,
         /// Quantity added.
         quantity: u32,
-        /// Quantity of that row afterwards.
+        /// Quantity of that row afterwards, or a timed item's end as Unix seconds.
         quantity_after: u32,
+        /// The item's `flag_time`: `2` for a timed item (`channel.cpp:7226-7238`).
+        flag_time: u32,
     },
     /// Nothing changed.
     Refused(u32),
@@ -205,6 +236,7 @@ impl EncodePacket for RetailMagicBoxResult {
                 inventory_id,
                 quantity,
                 quantity_after,
+                flag_time,
             } => {
                 writer.u32_le(0);
                 writer.u32_le(u32::from(*recipe));
@@ -213,7 +245,7 @@ impl EncodePacket for RetailMagicBoxResult {
                 writer.u32_le(*inventory_id);
                 writer.u32_le(*quantity);
                 writer.u32_le(*quantity_after);
-                writer.u32_le(0);
+                writer.u32_le(*flag_time);
             }
             Self::Refused(code) => writer.u32_le(*code),
         }
@@ -325,6 +357,7 @@ mod tests {
     fn magic_box_result_matches_the_documented_layout() {
         let body = encode_packet_payload(
             &RetailMagicBoxResult::Exchanged {
+                flag_time: 0,
                 recipe: 4,
                 type_id: 0x0800_0832,
                 inventory_id: 99,

@@ -150,17 +150,22 @@ pub use us852_bootstrap::{
     HISTORY_COURSES, HISTORY_SEASONS, HandoverControl, HandoverRejection, HandoverReply,
     IFF_CONTAINER_CHUNK_ENTRIES, IffContainerChunk, IffContainerKind, MAX_BOOTSTRAP_STRING_BYTES,
     MAX_SERVER_CHANNELS, PLAYER_STATISTICS_BYTES, PLAYER_TROPHIES_BYTES,
-    RETAIL_INVENTORY_ENTRY_BYTES, RetailCaddie, RetailChannel, RetailCharacter, RetailClubSetState,
-    RetailCourseStatistics, RetailEquipment, RetailGameAuth, RetailInventoryClass,
-    RetailInventoryItem, RetailLevelUp, RetailPangBalance, RetailPlayerData, RetailPlayerIdentity,
-    RetailPlayerStatistics, RetailPlayerStatisticsReport, RetailPointBalance, RetailYards,
-    STATISTICS_COURSE_SLOTS, ServerChannelList, US852_SERVER_VERSION, packed_system_time,
+    RETAIL_INVENTORY_ENTRY_BYTES, RETAIL_RENTAL_FLAG, RETAIL_TIMED_FLAG, RetailCaddie,
+    RetailChannel, RetailCharacter, RetailClubSetState, RetailCourseStatistics, RetailEquipment,
+    RetailGameAuth, RetailInventoryClass, RetailInventoryItem, RetailLevelUp, RetailPangBalance,
+    RetailPlayerData, RetailPlayerIdentity, RetailPlayerStatistics, RetailPlayerStatisticsReport,
+    RetailPointBalance, RetailYards, STATISTICS_COURSE_SLOTS, ServerChannelList,
+    US852_SERVER_VERSION, packed_system_time,
 };
 pub use us852_box::{
     RetailBoxBalances, RetailBoxOpen, RetailBoxOpened, RetailBoxSpent, RetailBoxSpentItems,
 };
 pub use us852_caddie::{
-    MAX_RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_FAILED, RetailCaddieHolidayNotice,
+    MAX_RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_ADD_FAILED, RETAIL_MAGIC_BOX_ALREADY_OWNED,
+    RETAIL_MAGIC_BOX_EMPTY_BOX, RETAIL_MAGIC_BOX_EMPTY_SET, RETAIL_MAGIC_BOX_FAILED,
+    RETAIL_MAGIC_BOX_INACTIVE, RETAIL_MAGIC_BOX_INGREDIENTS, RETAIL_MAGIC_BOX_LEVEL,
+    RETAIL_MAGIC_BOX_NO_RECIPE, RETAIL_MAGIC_BOX_OUT_OF_DATE, RETAIL_MAGIC_BOX_TOO_MANY,
+    RETAIL_MAGIC_BOX_UNKNOWN_RESULT, RETAIL_MAGIC_BOX_WRONG_INGREDIENT, RetailCaddieHolidayNotice,
     RetailCaddieHolidayPaid, RetailCaddieHolidayPay, RetailMagicBoxExchange,
     RetailMagicBoxIngredient, RetailMagicBoxResult,
 };

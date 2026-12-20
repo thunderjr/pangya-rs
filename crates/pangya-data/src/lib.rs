@@ -1464,6 +1464,24 @@ impl Catalog {
         (price > 0).then_some(price)
     }
 
+    /// Days an item lasts when its shop row is timed: the `time_shop` bytes after the shop
+    /// flags, `active` at `0x6a` and `dia` at `0x6b` (SuperSS-Dev `IFF::ShopDados`,
+    /// `Projeto IOCP/TYPE/data_iff.h`; read for a Magic Box draw at `GAME/channel.cpp:7122-7140`).
+    /// Measured on the U.S. PAK: the random-box part `0x08010032` lasts 10 days. `None` for an
+    /// item that is not timed.
+    #[must_use]
+    pub fn shop_time_days(&self, type_id: ItemTypeId) -> Option<u8> {
+        let record = self
+            .0
+            .records
+            .values()
+            .find_map(|records| records.get(&type_id.get()))?;
+        let base = CLIENT_TYPE_ID_OFFSET + 4;
+        let active = *record.opaque.get(0x6a - base)?;
+        let days = *record.opaque.get(0x6b - base)?;
+        (active != 0 && days > 0).then_some(days)
+    }
+
     /// A caddie part's prices for 1, 7, 15 and 30 days (`CaddieItem.iff` `price[0..4]`).
     ///
     /// SuperSS-Dev `IFF::CaddieItem` ends `price[5]:u16, unit_power_guage_start:u16`
