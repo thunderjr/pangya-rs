@@ -16571,21 +16571,32 @@ where
                 let request =
                     decode_packet_payload::<RetailRoomKick>(payload, profile, ServiceKind::Game)
                         .map_err(|_| GameRuntimeError::Protocol)?;
+                // A refused kick (no such member, a self-kick, not the owner, a match in
+                // progress) is logged and dropped: neither reference replies or disconnects
+                // (SuperSS `channel::requestKickPlayerOfRoom` only logs; K4T
+                // `PlayerMasterKickPlayer` ignores an unknown target).
                 let Ok(target) = PlayerConnectionId::new(u64::from(request.connection_id)) else {
-                    return Err(GameRuntimeError::Protocol);
+                    tracing::debug!(
+                        target = request.connection_id,
+                        "retail room kick refused: invalid target"
+                    );
+                    return Ok(state);
                 };
-                let routed = self
+                // On success the room actor broadcasts the post-kick census to the surviving
+                // members and the removed member receives the 0x004c leave acknowledgement from
+                // its own Kicked event, so the requester path sends nothing.
+                match self
                     .lobby
                     .route(identity.connection_id, LobbyRoomCommand::Kick(target))
                     .await
-                    .map_err(|_| GameRuntimeError::Protocol)?;
-                let LobbyRouteResult::Snapshot(snapshot) = routed else {
-                    return Err(GameRuntimeError::Protocol);
-                };
-                // The room actor broadcasts the post-kick census to the surviving members;
-                // the removed member receives the 0x004c leave acknowledgement from its own
-                // Kicked event. Do not echo a second status/census from the requester path.
-                let _ = snapshot;
+                {
+                    Ok(_) => {}
+                    Err(error) => tracing::debug!(
+                        target = request.connection_id,
+                        error = ?error,
+                        "retail room kick refused"
+                    ),
+                }
                 Ok(state)
             }
             (GameState::InRoom, RETAIL_C2S_ROOM_INVITE_INFO) => {
