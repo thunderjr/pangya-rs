@@ -4489,6 +4489,78 @@ fn consumable_definition() -> ItemDefinition {
     }
 }
 
+/// A retail bundle consumable at the client stack ceiling (`pangya_data`'s
+/// `CLIENT_CONSUMABLE_MAX_STACK`, `i16::MAX`).
+fn bundle_consumable(type_id: u32) -> ItemDefinition {
+    ItemDefinition {
+        type_id: ItemTypeId::new(type_id),
+        kind: ItemKind::Consumable,
+        sale: ItemSale::Pang(25),
+        stacking: ItemStacking::Stackable { max_stack: 32_767 },
+        durability: ItemDurability::Nondurable,
+        compatibility: ItemCompatibility::Any,
+    }
+}
+
+/// Auto Caliper sells 200 units and Time Booster 300 at one pack price; the purchase grants
+/// every unit and charges once per pack.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn economy_purchase_grants_200_and_300_unit_bundles_at_one_pack_price(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let account_id = repository
+        .create_account(account("BundleBuyer", Some("BundleNick")))
+        .await
+        .expect("account")
+        .account
+        .id;
+    sqlx::query("UPDATE profiles SET pang = 1000 WHERE account_id = $1")
+        .bind(account_id.get())
+        .execute(&pool)
+        .await
+        .expect("fund account");
+    let buy = |type_id: u32, pack_units: u32| PurchaseRequest {
+        account_id,
+        operation_id: EconomyOperationId::new(Uuid::new_v4()),
+        catalog: economy_catalog(),
+        definition: bundle_consumable(type_id),
+        quantity: 1,
+        pack_units,
+    };
+
+    let EconomyCommit::Committed(caliper) = repository
+        .purchase(buy(0x1a00_0040, 200))
+        .await
+        .expect("200-unit bundle")
+    else {
+        panic!("the 200-unit bundle must commit");
+    };
+    assert_eq!((caliper.quantity_after, caliper.pang_balance), (200, 975));
+    let EconomyCommit::Committed(booster) = repository
+        .purchase(buy(0x1a00_0011, 300))
+        .await
+        .expect("300-unit bundle")
+    else {
+        panic!("the 300-unit bundle must commit");
+    };
+    assert_eq!((booster.quantity_after, booster.pang_balance), (300, 950));
+    let EconomyCommit::Committed(again) = repository
+        .purchase(buy(0x1a00_0040, 200))
+        .await
+        .expect("second 200-unit bundle")
+    else {
+        panic!("a second bundle must stack");
+    };
+    assert_eq!((again.quantity_after, again.pang_balance), (400, 925));
+    let deltas: Vec<i64> = sqlx::query_scalar(
+        "SELECT quantity_delta FROM item_ledger WHERE account_id = $1 ORDER BY id",
+    )
+    .bind(account_id.get())
+    .fetch_all(&pool)
+    .await
+    .expect("item ledger");
+    assert_eq!(deltas, [200, 300, 200]);
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn economy_purchase_replay_consume_repair_equip_and_audits_are_atomic(pool: PgPool) {
     let repository = PgRepository::new(pool.clone());
@@ -4509,6 +4581,7 @@ async fn economy_purchase_replay_consume_repair_equip_and_audits_are_atomic(pool
         catalog: economy_catalog(),
         definition: durable_club_definition(),
         quantity: 1,
+        pack_units: 1,
     };
     let committed = repository.purchase(purchase).await.expect("purchase");
     let EconomyCommit::Committed(club) = committed else {
@@ -4535,6 +4608,7 @@ async fn economy_purchase_replay_consume_repair_equip_and_audits_are_atomic(pool
         catalog: economy_catalog(),
         definition: consumable_definition(),
         quantity: 2,
+        pack_units: 1,
     };
     let EconomyCommit::Committed(stack) = repository
         .purchase(stack_request)
@@ -4745,6 +4819,7 @@ async fn concurrent_same_key_purchases_commit_exactly_once(pool: PgPool) {
         catalog: economy_catalog(),
         definition: durable_club_definition(),
         quantity: 1,
+        pack_units: 1,
     };
     let (left, right) = tokio::join!(repository.purchase(request), repository.purchase(request));
     let outcomes = [left.expect("left"), right.expect("right")];
@@ -4806,6 +4881,7 @@ async fn purchase_concurrent_with_m5_reward_preserves_exact_balance_arithmetic(p
         catalog: economy_catalog(),
         definition: durable_club_definition(),
         quantity: 1,
+        pack_units: 1,
     };
     let commit = solo_commit(&begin, 2);
     let (purchase_outcome, reward_outcome) = tokio::join!(
@@ -4879,6 +4955,7 @@ async fn stroke_settlement_concurrent_with_purchase_both_commit(pool: PgPool) {
         catalog: economy_catalog(),
         definition: durable_club_definition(),
         quantity: 1,
+        pack_units: 1,
     };
     let (settled, bought) = tokio::join!(
         repository.commit_stroke_match(stroke_commit(
@@ -5009,6 +5086,7 @@ async fn every_purchase_mutation_stage_failure_rolls_back_balance_grant_operatio
             catalog: economy_catalog(),
             definition: durable_club_definition(),
             quantity: 1,
+            pack_units: 1,
         };
         assert_eq!(
             repository.purchase(request).await,
@@ -5242,6 +5320,7 @@ async fn economy_rejects_not_sold_overflow_insufficient_expired_depleted_and_wro
                 catalog: economy_catalog(),
                 definition: not_sold,
                 quantity: 1,
+                pack_units: 1,
             })
             .await,
         Err(EconomyError::Invalid)
@@ -5252,6 +5331,7 @@ async fn economy_rejects_not_sold_overflow_insufficient_expired_depleted_and_wro
         catalog: economy_catalog(),
         definition: durable_club_definition(),
         quantity: 1,
+        pack_units: 1,
     };
     assert_eq!(
         repository.purchase(insufficient).await,
@@ -5287,6 +5367,7 @@ async fn economy_rejects_not_sold_overflow_insufficient_expired_depleted_and_wro
                 catalog: economy_catalog(),
                 definition: overflow_definition,
                 quantity: 2,
+                pack_units: 1,
             })
             .await,
         Err(EconomyError::ArithmeticOverflow)
@@ -5389,6 +5470,7 @@ async fn distinct_concurrent_purchases_serialize_without_lost_balance_updates(po
             catalog: economy_catalog(),
             definition,
             quantity: 1,
+            pack_units: 1,
         };
         tasks.push(tokio::spawn(
             async move { repository.purchase(request).await },
@@ -8623,6 +8705,7 @@ async fn cookie_rows_are_paid_in_cookies(pool: PgPool) {
         catalog: economy_catalog(),
         definition,
         quantity: 2,
+        pack_units: 1,
     };
     let EconomyCommit::Committed(bought) = repository.purchase(purchase).await.expect("purchase")
     else {

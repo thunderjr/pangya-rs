@@ -618,6 +618,15 @@ where
                 self.send(framed, &response).await?;
                 return Ok(MailOutcome::default());
             };
+            // The same pack rule as a purchase: a consumable bundle names its units and is
+            // charged per pack, and the cap counts packs.
+            let Some((packs, pack_units)) =
+                crate::retail_packs(self.pack_units(&definition), item.quantity)
+            else {
+                let response = refuse(gift_status::INVALID_ITEM).await?;
+                self.send(framed, &response).await?;
+                return Ok(MailOutcome::default());
+            };
             // The same package rule as a purchase: a ball pack is one unique ball definition.
             let quantity = match definition.stacking {
                 pangya_domain::ItemStacking::Unique
@@ -636,7 +645,7 @@ where
             let valid = matches!(definition.kind, ItemKind::Consumable)
                 || matches!(definition.stacking, pangya_domain::ItemStacking::Unique);
             if quantity == 0
-                || item.quantity > economy.max_purchase_quantity
+                || packs > economy.max_purchase_quantity
                 || (matches!(definition.stacking, pangya_domain::ItemStacking::Unique)
                     && quantity != 1)
                 || matches!(definition.kind, ItemKind::Character)
@@ -651,7 +660,9 @@ where
                 self.send(framed, &response).await?;
                 return Ok(MailOutcome::default());
             };
-            cost = cost.saturating_add(price.saturating_mul(u64::from(quantity)));
+            // `quantity` is units; a bundle costs its price once per pack.
+            let charged = if pack_units > 1 { packs } else { quantity };
+            cost = cost.saturating_add(price.saturating_mul(u64::from(charged)));
             attachments.push(MailAttachment {
                 item_type_id: definition.type_id,
                 quantity,

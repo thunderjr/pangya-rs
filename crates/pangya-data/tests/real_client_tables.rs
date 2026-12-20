@@ -245,6 +245,24 @@ fn the_shipped_client_tables_load() {
         None,
         "the Crimson Ring has none"
     );
+    // Retail consumable packs: Auto Caliper sells 200 units and Time Booster 300 at one price
+    // (`Item.iff` `c[0]`), and no listed pack outgrows the consumable stack.
+    assert_eq!(catalog.retail_pack_quantity(id(0x1a00_0040)), 200);
+    assert_eq!(catalog.retail_pack_quantity(id(0x1a00_0011)), 300);
+    assert_eq!(catalog.retail_pack_quantity(id(0x1a00_020f)), 1);
+    let oversized: Vec<_> = catalog
+        .records()
+        .filter(|(kind, record)| {
+            *kind == pangya_data::CatalogKind::Consumable
+                && record
+                    .client_shop()
+                    .is_some_and(pangya_data::ClientShopRow::listed)
+                && catalog.retail_pack_quantity(record.type_id)
+                    > pangya_data::CLIENT_CONSUMABLE_MAX_STACK
+        })
+        .map(|(_, record)| record.type_id)
+        .collect();
+    assert!(oversized.is_empty(), "packs above the stack: {oversized:?}");
     // Issue #162: the shipped 360-byte Card.iff reads through `card()`. Lolo (SC) is a secret
     // caddie card in book 4; Cocoa's Sweetness runs 120 minutes; packs are never drawable.
     let lolo = catalog.card(id(0x7c40_0013)).expect("Lolo (SC)");
