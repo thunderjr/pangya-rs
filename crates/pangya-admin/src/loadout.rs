@@ -6,10 +6,24 @@
 //! the slot ceilings of `getCharacterMaxSlot` / `getClubSetMaxSlot` (`:1262-1356`).
 //!
 //! Nothing is guessed. A term the server cannot read yet is named in `derived.missing`, the
-//! totals it feeds are `null`, and `derived.complete` is `false`. Today that happens for any
-//! equipped ring: whether its drive bonus applies depends on its `Ability.iff` row (always,
-//! only under a condition, or only as part of a set, `player_info.cpp:1062-1120`), and the
-//! server does not load that table.
+//! totals it feeds are `null`, and `derived.complete` is `false`.
+//!
+//! Rings: a ring's drive bonus (`AuxPart.iff` `power_drive`) counts in `extra_power.aux`,
+//! except for a ring whose `Ability.iff` row makes the bonus one side of a switch the player
+//! flips shot by shot (`SWITCH_TWO_EFFECT` at rate 0); that bonus is reported apart in
+//! `extra_power.aux_conditional` because it applies only to shots taken with the switch on
+//! yards (`player_info.cpp:1062-1076`, `GAME/game.cpp:2791-2799`).
+//!
+//! This departs from SuperSS-Dev in one case: for a ring with any *other* ability, SuperSS adds
+//! nothing but set-effect power (`player_info.cpp:1077-1112`), which drops the bonus of, for
+//! example, the Hybrid Ring, whose U.S. description reads "adds +2 yards to your drive" next
+//! to a power-gauge ability. The bonus is counted here as the item describes it. The set-effect
+//! power SuperSS adds (`SetEffectTable::effect_add_power`) does not exist in the U.S. client:
+//! its 56-byte `SetEffectTable.iff` rows end with the items' `active` flags, and the two sets
+//! that name rings only add pixel effects, so sets contribute no yards.
+//!
+//! Without `Ability.iff` in the catalog, an equipped ring cannot be resolved and reports
+//! `aux_part_abilities` as missing.
 
 use axum::{
     Json,
@@ -21,7 +35,7 @@ use pangya_domain::{
 };
 use serde::Serialize;
 
-use crate::{AdminError, AdminState, Operator};
+use crate::{AdminError, AdminState, Reader};
 
 /// The repository surface the loadout reads: player state and active special cards.
 pub trait LoadoutRepository: PlayerRepository + EconomyRepository {}
@@ -101,6 +115,8 @@ pub(crate) struct DerivedBody {
 #[derive(Debug, Default, PartialEq, Serialize)]
 struct ExtraPowerBody {
     aux: Option<i64>,
+    /// Drive bonus of rings that apply it only while their switch effect is on yards.
+    aux_conditional: Option<i64>,
     mascot: Option<i64>,
     card: Option<i64>,
     ps_card: Option<i64>,
@@ -179,6 +195,7 @@ pub(crate) fn derive(catalog: Option<&Catalog>, inputs: &LoadoutInputs) -> Deriv
     let mut slots = [0_i64; CHARACTER_STAT_COUNT];
     let mut extra = ExtraPowerBody {
         aux: Some(0),
+        aux_conditional: Some(0),
         mascot: Some(0),
         card: Some(0),
         ps_card: Some(0),
@@ -229,15 +246,30 @@ pub(crate) fn derive(catalog: Option<&Catalog>, inputs: &LoadoutInputs) -> Deriv
                 }
             }
             for ring in character.aux_type_ids.iter().filter(|ring| **ring != 0) {
-                match catalog.aux_part_stats(id(*ring)) {
-                    Some(stats) => {
-                        add(&mut slots, stats.stats);
-                        add(&mut ceiling, stats.slots);
-                    }
-                    None => missing.add("aux_part_stats"),
+                let Some(stats) = catalog.aux_part_stats(id(*ring)) else {
+                    missing.add("aux_part_stats");
+                    extra.aux = None;
+                    extra.aux_conditional = None;
+                    continue;
+                };
+                add(&mut slots, stats.stats);
+                add(&mut ceiling, stats.slots);
+                if !catalog.has_abilities() {
+                    missing.add("aux_part_abilities");
+                    extra.aux = None;
+                    extra.aux_conditional = None;
+                    continue;
                 }
-                missing.add("aux_part_abilities");
-                extra.aux = None;
+                let drive = i64::from(stats.power_drive);
+                let switched = catalog
+                    .item_ability(id(*ring))
+                    .is_some_and(|ability| ability.drive_is_switched());
+                let total = if switched {
+                    &mut extra.aux_conditional
+                } else {
+                    &mut extra.aux
+                };
+                *total = total.map(|sum| sum + drive);
             }
             for (slot, card) in character.cards.iter().enumerate() {
                 if *card == 0 {
@@ -363,7 +395,7 @@ fn character_body(id: CharacterId, inputs: &CharacterInputs) -> CharacterBody {
 /// `GET /accounts/{id}/loadout`
 pub(crate) async fn loadout(
     State(state): State<AdminState>,
-    _operator: Operator,
+    _reader: Reader,
     Path(id): Path<i64>,
 ) -> Result<Json<LoadoutBody>, AdminError> {
     let account = AccountId::new(id).map_err(|_| AdminError::BadRequest("invalid_account_id"))?;
@@ -483,6 +515,7 @@ mod tests {
     const AIR_KNIGHT: u32 = 0x1000_0000;
     const TEE: u32 = 0x0800_6007;
     const POWER_RING: u32 = 0x7000_0000;
+    const DIAMOND_RING: u32 = 0x7021_0000;
     const PIPPIN_CADDIE: u32 = 0x1c00_0001;
     const EMBER: u32 = 0x4000_001e;
     const NURI_CARD: u32 = 0x7c00_0002;
@@ -525,6 +558,11 @@ mod tests {
 
     /// PAK-width tables holding one row of each family, at the offsets `pangya-data` reads.
     fn catalog() -> Catalog {
+        catalog_with(true)
+    }
+
+    /// [`catalog`], with or without `Ability.iff`.
+    fn catalog_with(abilities: bool) -> Catalog {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let base =
@@ -564,17 +602,28 @@ mod tests {
                 &[(0x1cc, le(&[1, 0, 0, 0, 0, 2, 0, 0, 0, 0]))],
             )],
         );
+        // A ring with +1 power and an unconditional 4-yard bonus, and one whose 10 yards are
+        // one side of a switch (as the U.S. diamond rings are).
         manifest += &table(
             &base,
             "AuxPart.iff",
             "aux_part",
             204,
-            &[row(
-                POWER_RING,
-                204,
-                &[(0xb2, vec![1, 0, 0, 0, 0]), (0xbc, le(&[4]))],
-            )],
+            &[
+                row(
+                    POWER_RING,
+                    204,
+                    &[(0xb2, vec![1, 0, 0, 0, 0]), (0xbc, le(&[4]))],
+                ),
+                row(DIAMOND_RING, 204, &[(0xbc, le(&[10]))]),
+            ],
         );
+        if abilities {
+            let mut switch = vec![0_u8; 80];
+            switch[0..4].copy_from_slice(&DIAMOND_RING.to_le_bytes());
+            switch[16..20].copy_from_slice(&11_u32.to_le_bytes());
+            manifest += &table(&base, "Ability.iff", "ability", 80, &[switch]);
+        }
         manifest += &table(
             &base,
             "Caddie.iff",
@@ -668,6 +717,7 @@ mod tests {
             derived.extra_power,
             ExtraPowerBody {
                 aux: Some(0),
+                aux_conditional: Some(0),
                 mascot: Some(2),
                 // Nuri card -1, Pippin +3, special drive card +2.
                 card: Some(4),
@@ -688,18 +738,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_ring_keeps_slots_but_leaves_the_ring_bonus_unknown() {
+    fn with_rings(rings: &[u32]) -> LoadoutInputs {
         let mut inputs = inputs();
         if let Some(character) = inputs.character.as_mut() {
-            character.aux_type_ids[0] = POWER_RING;
+            character.aux_type_ids[..rings.len()].copy_from_slice(rings);
         }
-        let derived = derive(Some(&catalog()), &inputs);
+        inputs
+    }
+
+    #[test]
+    fn rings_split_their_drive_bonus_by_ability() {
+        let derived = derive(Some(&catalog()), &with_rings(&[POWER_RING, DIAMOND_RING]));
+        assert!(derived.complete, "{:?}", derived.missing);
+        // The Power Ring's +1 power.
+        assert_eq!(derived.power_slot, Some(26));
+        assert_eq!(
+            (derived.extra_power.aux, derived.extra_power.aux_conditional),
+            (Some(4), Some(10))
+        );
+    }
+
+    #[test]
+    fn without_ability_rows_a_ring_bonus_is_unknown() {
+        let derived = derive(Some(&catalog_with(false)), &with_rings(&[POWER_RING]));
         assert!(!derived.complete);
         assert_eq!(derived.missing, vec!["aux_part_abilities"]);
         assert_eq!(derived.power_slot, Some(26));
-        assert_eq!(derived.extra_power.aux, None);
+        assert_eq!(
+            (derived.extra_power.aux, derived.extra_power.aux_conditional),
+            (None, None)
+        );
         assert_eq!(derived.extra_power.mascot, Some(2));
+    }
+
+    #[test]
+    fn without_rings_the_ability_table_is_not_needed() {
+        assert!(derive(Some(&catalog_with(false)), &inputs()).complete);
     }
 
     #[test]
@@ -738,7 +812,10 @@ mod tests {
                 "power_slot": null,
                 "spin_slot": null,
                 "curve_slot": null,
-                "extra_power": { "aux": null, "mascot": null, "card": null, "ps_card": null }
+                "extra_power": {
+                    "aux": null, "aux_conditional": null, "mascot": null, "card": null,
+                    "ps_card": null
+                }
             })
         );
     }

@@ -3391,6 +3391,7 @@ fn retail_evidence(holes: u8, pang: u32, bonus: u32) -> RetailRewardEvidence {
         client_bonus_pang: bonus,
         cleared: false,
         pang_clamped: 0,
+        team_lost: false,
     }
 }
 
@@ -3462,6 +3463,85 @@ async fn retail_solo_commit_pays_the_reference_reward_once_and_records_its_input
     .await
     .expect("reward record");
     assert_eq!(row, ("practice".to_owned(), 300, 60, 900, 120, 1));
+}
+
+/// `retail-v1` team Match: each seat's loss comes from its own evidence, is recorded as its
+/// reward mode, and cuts that seat's experience to 0.6.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn retail_match_commit_records_each_seats_team_result(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let first = repository
+        .create_account(account("RetailMatchA", Some("RetailMatchA")))
+        .await
+        .expect("first account");
+    let second = repository
+        .create_account(account("RetailMatchB", Some("RetailMatchB")))
+        .await
+        .expect("second account");
+    let begin = stroke_begin(first.account.id, second.account.id)
+        .with_reward_formula(RewardFormula::RetailV1);
+    repository.begin_stroke(begin.clone()).await.expect("begin");
+    repository
+        .mark_stroke_in_game(MarkStrokeInGame::new(begin.match_id(), begin.result_key()))
+        .await
+        .expect("in game");
+    let commit = CommitStrokeMatch::new(
+        begin.match_id(),
+        begin.result_key(),
+        begin.config(),
+        [
+            StrokePlayerCommit::new(
+                begin.participants()[0],
+                3,
+                StrokePlace::First,
+                StrokeCompletion::Holed,
+            )
+            .expect("winner"),
+            StrokePlayerCommit::new(
+                begin.participants()[1],
+                4,
+                StrokePlace::Second,
+                StrokeCompletion::Holed,
+            )
+            .expect("loser"),
+        ],
+    )
+    .expect("commit")
+    .with_retail(RetailStrokeTerms {
+        context: retail_context(RetailRewardMode::Match { lost: false }),
+        evidence: [
+            retail_evidence(3, 200, 0),
+            RetailRewardEvidence {
+                team_lost: true,
+                ..retail_evidence(3, 150, 0)
+            },
+            RetailRewardEvidence::default(),
+            RetailRewardEvidence::default(),
+        ],
+    });
+    let result = repository
+        .commit_stroke_match(commit)
+        .await
+        .expect("settle");
+    // (int)(2 players × 3 holes × 1.1 stars) = 6 for the winners; (int)(6 × 0.6) = 3.
+    let experience: Vec<u64> = result
+        .players()
+        .iter()
+        .map(|player| player.experience_reward())
+        .collect();
+    assert_eq!(experience, [6, 3]);
+    let modes: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT reward_mode, paid_experience FROM match_player_rewards \
+         WHERE match_id = $1 ORDER BY place",
+    )
+    .bind(begin.match_id().get())
+    .fetch_all(&pool)
+    .await
+    .expect("reward records");
+    assert_eq!(
+        modes,
+        [("match".to_owned(), 6), ("match_lost".to_owned(), 3)]
+    );
 }
 
 /// `retail-v1` stroke: a finisher is paid by the formula, a quitter nothing, and a zero

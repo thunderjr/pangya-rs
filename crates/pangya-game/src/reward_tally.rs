@@ -22,6 +22,9 @@ pub struct RetailRewardConfig {
     pub max_pang_per_hole: u32,
     /// Server rates in percent; 100 is SuperSS's neutral rate.
     pub rates: RetailRewardRates,
+    /// Server rain rate, the rain weight of each hole's weather lottery (SuperSS `ChuvaRate`,
+    /// default 100).
+    pub rain_rate: u32,
 }
 
 impl Default for RetailRewardConfig {
@@ -30,6 +33,7 @@ impl Default for RetailRewardConfig {
             max_pang_per_sync: 4000,
             max_pang_per_hole: 1500,
             rates: RetailRewardRates::default(),
+            rain_rate: crate::match_state::SERVER_RAIN_RATE,
         }
     }
 }
@@ -113,6 +117,7 @@ impl PangTally {
             client_bonus_pang: self.bonus_pang,
             cleared: self.cleared,
             pang_clamped: self.clamped,
+            team_lost: false,
         }
     }
 }

@@ -582,6 +582,80 @@ mod tests {
         );
     }
 
+    /// A 62-byte `ShotData` body as SuperSS lays it out: 1W, gauge bar at 490, spin click 0.3,
+    /// curve click -0.1, aim 0.05, Tomahawk.
+    fn shot_data() -> Vec<u8> {
+        let mut body = Vec::new();
+        for value in [490.0_f32, 140.0, -0.1, 0.3] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.push(1);
+        body.extend_from_slice(&(1_u32 << 4).to_le_bytes());
+        body.extend_from_slice(&7_u32.to_le_bytes());
+        body.extend_from_slice(&0.05_f32.to_le_bytes());
+        body.extend_from_slice(&3_u32.to_le_bytes());
+        body.extend_from_slice(&360.0_f32.to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(&[0; 24]);
+        assert_eq!(body.len(), 62);
+        body
+    }
+
+    #[test]
+    fn a_shot_commit_reads_superss_shot_data_after_its_subtype() {
+        let mut payload = 0_u16.to_le_bytes().to_vec();
+        payload.extend(shot_data());
+        let commit =
+            decode_packet_payload::<RetailShotCommit>(&payload, &PROFILE, ServiceKind::Game)
+                .expect("commit");
+        assert_eq!(
+            (commit.subtype, commit.club, commit.special_shot),
+            (0, 0, 1 << 4)
+        );
+        assert!((commit.gauge_fraction() - (130.0 / 140.0)).abs() < 1e-6);
+        assert_eq!(commit.ball_effect, [-0.1, 0.3]);
+        assert_eq!(commit.aim, 0.05);
+        // Subtype 1 carries nine more bytes before the same body; they are skipped.
+        let mut payload = 1_u16.to_le_bytes().to_vec();
+        payload.extend([0xee; 9]);
+        payload.extend(shot_data());
+        let commit =
+            decode_packet_payload::<RetailShotCommit>(&payload, &PROFILE, ServiceKind::Game)
+                .expect("commit");
+        assert_eq!((commit.subtype, commit.strength_bar), (1, 490.0));
+        let mut payload = 2_u16.to_le_bytes().to_vec();
+        payload.extend(shot_data());
+        assert!(
+            decode_packet_payload::<RetailShotCommit>(&payload, &PROFILE, ServiceKind::Game)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_shot_sync_reads_the_power_shot_and_special_shot_bits() {
+        let mut body = 9_u32.to_le_bytes().to_vec();
+        for value in [10.0_f32, 1.0, 20.0] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&[2, 0, 0]);
+        body.extend_from_slice(&[0; 8]);
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        // Spike, double power shot, wood.
+        body.extend_from_slice(&((1_u32 << 2) | (1 << 13) | (1 << 20)).to_le_bytes());
+        body.extend_from_slice(&[0; 3]);
+        let sync =
+            decode_packet_payload::<RetailShotSyncReport>(&body, &PROFILE, ServiceKind::Game)
+                .expect("sync");
+        let flags = sync.shot_flags.expect("flags");
+        assert_eq!((flags.power_shots(), flags.special()), (2, Some("spike")));
+        assert_eq!(
+            decode_packet_payload::<RetailShotSyncReport>(&body[..31], &PROFILE, ServiceKind::Game)
+                .expect("short sync")
+                .shot_flags,
+            None
+        );
+    }
+
     #[test]
     fn shot_sync_reads_the_shared_prefix_and_ignores_the_tail() {
         let mut body = 9_u32.to_le_bytes().to_vec();
@@ -785,6 +859,146 @@ pub struct RetailShotSyncReport {
     pub bonus_pang: u32,
     /// Whether the ball went into the hole.
     pub holed: bool,
+    /// The shot's own flags (SuperSS `ShotSyncData::state_shot.shot`, `game_type.hpp:300-327`):
+    /// special shot, spin and curve arrows, power shot and double power shot, club group.
+    /// pangbox's `Unknown2[11]` (`game/model/room.go:165-172`) covers the same display, shot,
+    /// time and penalty fields. `None` when the frame ends before it.
+    pub shot_flags: Option<RetailShotFlags>,
+}
+
+/// Bits of the shot sync's shot flags (SuperSS `ShotSyncData::stStateShot::uShotState`,
+/// `Game Server/TYPE/game_type.hpp:300-327`, low bit first).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailShotFlags(pub u32);
+
+impl RetailShotFlags {
+    const TOMAHAWK: u32 = 1 << 1;
+    const SPIKE: u32 = 1 << 2;
+    const COBRA: u32 = 1 << 3;
+    const POWER_SHOT: u32 = 1 << 12;
+    const DOUBLE_POWER_SHOT: u32 = 1 << 13;
+
+    /// Power shots spent on the shot: 0, 1 or 2. SuperSS reads exactly these two bits to pick
+    /// the power shot it simulates a shot with (`GAME/coin_cube_location_update_system.cpp:386-387`).
+    #[must_use]
+    pub const fn power_shots(self) -> u8 {
+        if self.0 & Self::DOUBLE_POWER_SHOT != 0 {
+            2
+        } else if self.0 & Self::POWER_SHOT != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The special shot, if one was played: `tomahawk`, `spike` or `cobra`.
+    #[must_use]
+    pub const fn special(self) -> Option<&'static str> {
+        if self.0 & Self::TOMAHAWK != 0 {
+            Some("tomahawk")
+        } else if self.0 & Self::SPIKE != 0 {
+            Some("spike")
+        } else if self.0 & Self::COBRA != 0 {
+            Some("cobra")
+        } else {
+            None
+        }
+    }
+}
+
+/// A committed shot, client opcode `0x0012`, read for the operator's live view. The game still
+/// relays the frame unchanged (`RetailShotCommitRelay`) and trusts nothing in it.
+///
+/// After the two-byte subtype, and the nine bytes subtype 1 adds, the body is SuperSS
+/// `ShotData` (`Game Server/TYPE/game_type.hpp:146-196`): `f32 bar_point[2]`,
+/// `f32 ball_effect[2]`, `u8 acerto_pangya_flag`, `u32 special_shot`, `u32 time_hole_sync`,
+/// `f32 mira`, `u32 time_shot`, `f32 bar_point1`, `u8 club`, then fields not read here. A real
+/// U.S. 852 normal shot carried exactly that 62-byte body after its subtype
+/// (`docs/evidence/REAL_CLIENT_PRACTICE_2026-08-09.md`). The references disagree on what
+/// subtype 1's nine bytes are (PacketDoc `client/0012.ksy`: a putt; SuperSS
+/// `TourneyBase::requestInitShot`, `GAME/tourney_base.cpp:377-383`: a power-shot block), so they
+/// are skipped, not interpreted.
+///
+/// SuperSS turns these fields into a simulated shot in every mode
+/// (`GAME/coin_cube_location_update_system.cpp:366-394`): the club indexes its club table, the
+/// gauge fraction is `(bar_point[0] - 360) / 140`, spin is `ball_effect[1]` and curve
+/// `ball_effect[0]`, and `mira` is the aim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetailShotCommit {
+    /// Shot subtype: 0 for a normal shot.
+    pub subtype: u16,
+    /// Where the power bar stopped (`bar_point[0]`).
+    pub strength_bar: f32,
+    /// Where the impact bar stopped (`bar_point[1]`).
+    pub impact_bar: f32,
+    /// Ball click: `[0]` curve, `[1]` spin, each from -1 to 1.
+    pub ball_effect: [f32; 2],
+    /// Special shot bits (SuperSS `uSpecialShot`, `game_type.hpp:121-132`): spin front, spin
+    /// back, curve left, curve right, tomahawk, cobra, spike, low bit first.
+    pub special_shot: u32,
+    /// Aim, radians (`mira`).
+    pub aim: f32,
+    /// Club, as an index into SuperSS's club table (`UTIL/club_info3d.cpp:23-43`).
+    pub club: u8,
+}
+
+impl RetailShotCommit {
+    /// The gauge fraction the shot was hit at, 1.0 at full power.
+    #[must_use]
+    pub fn gauge_fraction(&self) -> f32 {
+        (self.strength_bar - 360.0) / 140.0
+    }
+}
+
+impl DecodePacket for RetailShotCommit {
+    const OPCODE: u16 = 0x0012;
+
+    fn decode(
+        reader: &mut PacketReader<'_>,
+        profile: &CompatibilityProfile,
+    ) -> Result<Self, PacketDecodeError> {
+        check_decode_profile(profile, reader)?;
+        let subtype = reader.u16_le()?;
+        match subtype {
+            0 => {}
+            1 => {
+                let _prefix = reader.array::<9>()?;
+            }
+            _ => return Err(reader.invalid("unknown shot subtype")),
+        }
+        let strength_bar = reader.f32_le()?;
+        let impact_bar = reader.f32_le()?;
+        let ball_effect = [reader.f32_le()?, reader.f32_le()?];
+        let _pangya = reader.u8()?;
+        let special_shot = reader.u32_le()?;
+        let _time_hole_sync = reader.u32_le()?;
+        let aim = reader.f32_le()?;
+        let _time_shot = reader.u32_le()?;
+        let _bar_point_start = reader.f32_le()?;
+        let club = reader.u8()?;
+        let _tail = reader.unknown_tail();
+        if ![
+            strength_bar,
+            impact_bar,
+            ball_effect[0],
+            ball_effect[1],
+            aim,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+        {
+            return Err(reader.invalid("shot commit value is not finite"));
+        }
+        Ok(Self {
+            subtype,
+            strength_bar,
+            impact_bar,
+            ball_effect,
+            special_shot,
+            aim,
+            club,
+        })
+    }
 }
 
 impl DecodePacket for RetailShotSyncReport {
@@ -803,6 +1017,11 @@ impl DecodePacket for RetailShotSyncReport {
         let pang = reader.u32_le()?;
         let bonus_pang = reader.u32_le()?;
         let display = reader.u32_le()?;
+        let shot_flags = if reader.remaining() >= 4 {
+            Some(RetailShotFlags(reader.u32_le()?))
+        } else {
+            None
+        };
         let _tail = reader.unknown_tail();
         if !position.iter().all(|axis| axis.is_finite()) {
             return Err(reader.invalid("shot sync position is not finite"));
@@ -814,6 +1033,7 @@ impl DecodePacket for RetailShotSyncReport {
             pang,
             bonus_pang,
             holed: display & SHOT_SYNC_HOLED_BIT != 0,
+            shot_flags,
         })
     }
 }

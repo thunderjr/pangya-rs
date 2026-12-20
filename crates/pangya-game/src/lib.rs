@@ -47,8 +47,9 @@ pub use room::{
 };
 pub use scratchy::{ScratchyTable, ScratchyTableError};
 pub use stroke_state::{
-    BallPosition, MAX_STROKE_STROKES, STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome,
-    StrokeLoadingOutcome, StrokeMatchError, StrokeMatchPhase, StrokeStartPlan,
+    BallPosition, HoleInfo, HoleSnapshot, MAX_STROKE_STROKES, PlayerBall,
+    STROKE_GAME_TIMEOUT_HARD_CAP, StrokeHoleOutOutcome, StrokeLoadingOutcome, StrokeMatchError,
+    StrokeMatchPhase, StrokeStartPlan, TeamScore,
 };
 
 use std::{
@@ -169,32 +170,33 @@ use pangya_protocol::{
     RetailScratchyPrize, RetailScratchySerial, RetailScratchySerialRefused, RetailSelectChannel,
     RetailServerEntry, RetailServerList, RetailServerListRequest, RetailServerTime,
     RetailServerTimeRequest, RetailShopJoin, RetailShopJoined, RetailShotArrowSequence,
-    RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput, RetailShotPowerAnnounce,
-    RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport, RetailSlotAssignItem,
-    RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding, RetailSubServerConnect,
-    RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce, RetailTeamChat,
-    RetailTeamChatMessage, RetailTreasureDraw, RetailTreasureDrawn, RetailTreasurePoints,
-    RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd, RetailTurnStart,
-    RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest, RoomCommand,
-    RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest, RoomJoinRejection,
-    RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind, RoomListRequest,
-    RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags, RoomReadyRequest,
-    RoomSettingsRequest, RoomStateRequest, RoomStateResponse, SYNTHETIC_M4_C2S_CHAT,
-    SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK, SYNTHETIC_M4_C2S_LEAVE,
-    SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY, SYNTHETIC_M4_C2S_SETTINGS,
-    SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE, SYNTHETIC_M5_C2S_LOADING_COMPLETE,
-    SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT, SYNTHETIC_M5_C2S_START_SOLO,
-    SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE, SYNTHETIC_M6_C2S_SHOT_ACTION,
-    SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO, SYNTHETIC_M7_C2S_CONSUME,
-    SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE, SYNTHETIC_M7_C2S_REPAIR,
-    SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList, ServiceKind, ShopOffer, ShopPage,
-    ShopPageRequest, ShotAction, ShotActionRelay, ShotResult, ShotResultRelay, SoloCommand,
-    SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo, StartStrokeTwo, StrokeAbortReason,
-    StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand, StrokeCommandOutcome,
-    StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion, StrokeGiveUp,
-    StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase, StrokePhaseKind,
-    StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry, StrokeStandings,
-    StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
+    RetailShotCommit, RetailShotCommitRelay, RetailShotEndLocation, RetailShotMeterInput,
+    RetailShotPowerAnnounce, RetailShotPowerRequest, RetailShotSync, RetailShotSyncReport,
+    RetailSlotAssignItem, RetailSpecialCardUse, RetailSpecialCardUseResult, RetailStanding,
+    RetailSubServerConnect, RetailSubServerEntry, RetailTeamChange, RetailTeamChangeAnnounce,
+    RetailTeamChat, RetailTeamChatMessage, RetailTeamHoleFinish, RetailTeamMatchDecided,
+    RetailTeamMatchFinish, RetailTeamStanding, RetailTreasureDraw, RetailTreasureDrawn,
+    RetailTreasurePoints, RetailTreasureWinnings, RetailTreasureWon, RetailTurnEnd,
+    RetailTurnStart, RetailUccUploadKeyRefusal, RetailWeather, RoomChatEvent, RoomChatRequest,
+    RoomCommand, RoomCommandResult, RoomCommandResultResponse, RoomCreateRequest,
+    RoomJoinRejection, RoomJoinRequest, RoomKickRequest, RoomLeaveRequest, RoomListKind,
+    RoomListRequest, RoomListResponse, RoomMembershipEvent, RoomMembershipKind, RoomPlayerFlags,
+    RoomReadyRequest, RoomSettingsRequest, RoomStateRequest, RoomStateResponse,
+    SYNTHETIC_M4_C2S_CHAT, SYNTHETIC_M4_C2S_CREATE, SYNTHETIC_M4_C2S_JOIN, SYNTHETIC_M4_C2S_KICK,
+    SYNTHETIC_M4_C2S_LEAVE, SYNTHETIC_M4_C2S_LIST, SYNTHETIC_M4_C2S_READY,
+    SYNTHETIC_M4_C2S_SETTINGS, SYNTHETIC_M4_C2S_STATE, SYNTHETIC_M5_C2S_FINISH_HOLE,
+    SYNTHETIC_M5_C2S_LOADING_COMPLETE, SYNTHETIC_M5_C2S_SHOT_ACTION, SYNTHETIC_M5_C2S_SHOT_RESULT,
+    SYNTHETIC_M5_C2S_START_SOLO, SYNTHETIC_M6_C2S_GIVE_UP, SYNTHETIC_M6_C2S_LOADING_COMPLETE,
+    SYNTHETIC_M6_C2S_SHOT_ACTION, SYNTHETIC_M6_C2S_SHOT_RESULT, SYNTHETIC_M6_C2S_START_STROKE_TWO,
+    SYNTHETIC_M7_C2S_CONSUME, SYNTHETIC_M7_C2S_EQUIP, SYNTHETIC_M7_C2S_PURCHASE,
+    SYNTHETIC_M7_C2S_REPAIR, SYNTHETIC_M7_C2S_SHOP_PAGE, SelectChannel, ServerChannelList,
+    ServiceKind, ShopOffer, ShopPage, ShopPageRequest, ShotAction, ShotActionRelay, ShotResult,
+    ShotResultRelay, SoloCommand, SoloCommandOutcome, SoloCommandResult, SoloPhase, StartSolo,
+    StartStrokeTwo, StrokeAbortReason, StrokeActionRelay, StrokeBalanceUpdate, StrokeCommand,
+    StrokeCommandOutcome, StrokeCommandResult, StrokeCompletion as ProtocolStrokeCompletion,
+    StrokeGiveUp, StrokeLoadingComplete, StrokeMatchAborted, StrokeMatchStarted, StrokePhase,
+    StrokePhaseKind, StrokeResultRelay, StrokeShotAction, StrokeShotResult, StrokeStandingEntry,
+    StrokeStandings, StrokeTurnStarted, TypingIndicator, TypingIndicatorResponse, UnknownBytes,
     UserCharacterInfoResponse, UserCourseRecordsInfoResponse, UserEquipmentInfoResponse,
     UserGrandPrixTrophiesInfoResponse, UserGuildInfoResponse, UserInfoRequest, UserInfoResponse,
     UserNameInfoResponse, UserRelatedInfoResponse, UserSpecialTrophiesInfoResponse,
@@ -667,6 +669,10 @@ pub struct GameRuntimeLimits {
     pub command_timeout: Duration,
     /// Connection and lobby drain deadline.
     pub shutdown_grace: Duration,
+    /// How often an online player's expired rental parts come off. SuperSS-Dev checks every
+    /// connected player's warehouse each 10 seconds (`Game Server/game_server.cpp:5585-5596`,
+    /// `SESSION/player_manager.cpp:236-248`).
+    pub rental_sweep_interval: Duration,
     /// Framed transport limits.
     pub codec: CodecLimits,
 }
@@ -698,6 +704,7 @@ impl Default for GameRuntimeLimits {
             idle_timeout: Duration::from_secs(120),
             command_timeout: Duration::from_secs(3),
             shutdown_grace: Duration::from_secs(10),
+            rental_sweep_interval: Duration::from_secs(10),
             codec: CodecLimits::default(),
         }
     }
@@ -898,6 +905,9 @@ enum AbortResolution {
 #[derive(Clone, Debug, Default)]
 struct ConnectionMatchContext {
     stroke: Option<ConnectionStrokeContext>,
+    /// A team match's final score, told just before its settlement arrives; the results then
+    /// go out as `0x0091` rather than `0x0066`.
+    team_score: Option<TeamScore>,
     /// The match this connection is playing, for the live board.
     live: Option<LiveMatch>,
     /// One-based hole currently loading/playing in a retail card.
@@ -1777,6 +1787,7 @@ where
             || limits.command_timeout.is_zero()
             || limits.command_timeout > Duration::from_secs(300)
             || limits.shutdown_grace.is_zero()
+            || limits.rental_sweep_interval.is_zero()
             || limits.shutdown_grace < limits.command_timeout
             || limits.shutdown_grace > Duration::from_secs(300)
             || limits.codec.max_client_frame_bytes < 5
@@ -2245,6 +2256,7 @@ where
         let mut terminal_generation = 0_u64;
         let mut terminal_identity: Option<(MatchId, MatchResultKey)> = None;
         let mut social_events = self.social.subscribe();
+        let mut next_rental_sweep = Instant::now() + self.config.limits.rental_sweep_interval;
 
         let result = loop {
             let deadline = if matches!(state, GameState::AwaitHandover | GameState::AwaitChannel) {
@@ -2284,6 +2296,18 @@ where
                         Err(broadcast::error::RecvError::Closed) => break Err(GameRuntimeError::Limited),
                     };
                     if let Err(error) = self.handle_social_event(&mut framed, connection_id, event).await { break Err(error); }
+                }
+                // Expired rental parts come off while the player is online, not only at the next
+                // login. Not during a match: the outfit a match started with stays until it ends.
+                () = sleep_until(next_rental_sweep.into()), if matches!(state, GameState::InChannel | GameState::InRoom) && identity.is_some() => {
+                    next_rental_sweep = Instant::now() + self.config.limits.rental_sweep_interval;
+                    if let Some(established) = identity.as_ref()
+                        && let Err(error) = self
+                            .sweep_expired_rentals(&mut framed, connection_id, established.account_id)
+                            .await
+                    {
+                        break Err(error);
+                    }
                 }
                 event = async {
                     tokio::select! {
@@ -6484,6 +6508,11 @@ where
                     }
                     return Ok(RoomEventEffect::Remain);
                 }
+                RoomEvent::TeamMatchDecided(score) => {
+                    self.send(framed, &RetailTeamMatchDecided).await?;
+                    match_context.team_score = Some(*score);
+                    return Ok(RoomEventEffect::Remain);
+                }
                 // The versus room's shared Treasure Hunter meter after a finished hole.
                 RoomEvent::TreasurePoints(points) => {
                     match_context.versus_treasure = *points;
@@ -7082,11 +7111,18 @@ where
                             .position(|candidate| *candidate == connection_id)?;
                         result.players().get(index).copied()
                     });
+                    let team = match_context.team_score.take();
                     let draw = self
                         .settle_versus_treasure(connection_id, result, match_context)
                         .await;
-                    self.send_retail_stroke_committed(framed, *result, match_context.stroke, draw)
-                        .await?;
+                    self.send_retail_stroke_committed(
+                        framed,
+                        *result,
+                        match_context.stroke,
+                        draw,
+                        team,
+                    )
+                    .await?;
                     if let Some(own) = own_result {
                         self.send_retail_level_up(
                             framed,
@@ -7172,6 +7208,7 @@ where
             | RoomEvent::TreasurePoints(_)
             | RoomEvent::StrokeInGameRequested(_)
             | RoomEvent::TeamChat { .. }
+            | RoomEvent::TeamMatchDecided(_)
             | RoomEvent::Tourney(_) => Ok(RoomEventEffect::Remain),
             RoomEvent::Snapshot(room) => {
                 self.send(framed, &RoomStateResponse { room }).await?;
@@ -7581,15 +7618,19 @@ where
         plan: MatchPlan,
         shuffle: bool,
         card_field: u8,
+        artifact_id: u32,
     ) -> Option<(pangya_domain::RetailRewardContext, RetailRewardConfig)> {
         let config = self.config.retail_rewards?;
         let ordinal = u8::try_from(plan.course_id().get().saturating_sub(1)).unwrap_or(0);
+        // An experience artifact adds its points to the server rate, as SuperSS's
+        // `Game::initArtefact` does (`GAME/game.cpp:837-853`).
+        let rates = artifacts::with_experience_points(config.rates, artifact_id);
         Some((
             pangya_domain::RetailRewardContext {
                 mode,
                 course: self.catalog.course_reward(ordinal),
                 shuffle,
-                rates: config.rates,
+                rates,
                 card_field,
             },
             config,
@@ -7851,7 +7892,7 @@ where
     /// Whether `account_id` may put `artifact_id` on its room: an artifact whose effect this
     /// server applies, owned together with at least one unit of its mana.
     async fn retail_artifact_selectable(&self, account_id: AccountId, artifact_id: u32) -> bool {
-        if !artifacts::is_supported(artifact_id) {
+        if !artifacts::is_supported(artifact_id, self.config.retail_rewards.is_some()) {
             return false;
         }
         let Ok(snapshot) = self.repository.load_player_snapshot(account_id).await else {
@@ -7881,7 +7922,9 @@ where
             return None;
         };
         let profile = snapshot.summary().profile();
-        if profile.grand_prix.is_some() || !artifacts::is_supported(profile.artifact_id) {
+        if profile.grand_prix.is_some()
+            || !artifacts::is_supported(profile.artifact_id, self.config.retail_rewards.is_some())
+        {
             return None;
         }
         let master = snapshot
@@ -8132,7 +8175,24 @@ where
         };
         // The match's persisted weather stays its own record; the client is told each hole's
         // own sky, drawn from the room's rain rate and every player's rain cards.
-        let mut rain = match_state::RainTerms::default();
+        let mut rain = match_state::RainTerms {
+            rate: self
+                .config
+                .retail_rewards
+                .map_or(match_state::SERVER_RAIN_RATE, |config| config.rain_rate),
+            persist: false,
+        };
+        // A rain artifact adds its points to the room's rate (`GAME/game.cpp:855-866`). A Grand
+        // Prix room's "artifact" is its rule, which carries no rain points.
+        if let Ok(LobbyRouteResult::Snapshot(snapshot)) = self
+            .lobby
+            .route(connection_id, LobbyRoomCommand::GetState)
+            .await
+        {
+            rain.rate = rain.rate.saturating_add(artifacts::rain_points(
+                snapshot.summary().profile().artifact_id,
+            ));
+        }
         for member in roster {
             if let Ok(running) = self
                 .repository
@@ -8140,6 +8200,20 @@ where
                 .await
             {
                 rain.add_cards(running.iter().map(|card| (card.effect, card.amount)));
+            }
+            if let Ok(equipment) = self
+                .repository
+                .load_retail_equipment(member.account_id())
+                .await
+            {
+                let parts = equipment
+                    .character_parts
+                    .map_or([0; 24], |(_, parts, _)| parts);
+                rain.add_equipment(
+                    &parts,
+                    equipment.caddie.map(|(_, type_id)| type_id),
+                    equipment.mascot.map(|(_, type_id)| type_id),
+                );
             }
         }
         let card_weather =
@@ -8277,6 +8351,38 @@ where
             Some(live.course),
         );
         Some(live)
+    }
+
+    /// Starts the live board's last shot from a committed shot (`0x0012`). Read-only: a body
+    /// this server cannot read is simply not recorded, and the frame is handled as before.
+    fn live_shot_committed(&self, account_id: AccountId, payload: &[u8]) {
+        if let Ok(commit) = decode_packet_payload::<RetailShotCommit>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) {
+            self.live_board.shot_committed(
+                account_id,
+                self.clock.now(),
+                pangya_domain::LiveShot {
+                    club_index: Some(commit.club),
+                    gauge_fraction: Some(commit.gauge_fraction()),
+                    spin: Some(commit.ball_effect[1]),
+                    curve: Some(commit.ball_effect[0]),
+                    aim: Some(commit.aim),
+                    special_shot: Some(commit.special_shot),
+                    ..pangya_domain::LiveShot::default()
+                },
+            );
+        }
+    }
+
+    /// Adds the power shots a player's own shot sync (`0x001B`) reports to its last shot.
+    fn live_shot_synced(&self, account_id: AccountId, report: &RetailShotSyncReport) {
+        if let Some(flags) = report.shot_flags {
+            self.live_board
+                .shot_synced(account_id, self.clock.now(), flags.power_shots());
+        }
     }
 
     /// Ends this connection's live-board entry: its match is over or it left.
@@ -8585,6 +8691,7 @@ where
         result: StrokeMatchResult,
         context: Option<ConnectionStrokeContext>,
         treasure: Option<RetailTreasureDraw>,
+        team: Option<TeamScore>,
     ) -> Result<(), GameRuntimeError> {
         let context = context.ok_or(GameRuntimeError::Protocol)?;
         if context.match_id != result.match_id() {
@@ -8617,6 +8724,44 @@ where
             })
             .collect::<Vec<_>>();
         standings.sort_by_key(|standing| standing.place);
+        if let Some(score) = team {
+            // A team match ends with SuperSS's `0x0091` (`Match::sendPlacar`,
+            // `Game Server/GAME/match.cpp:1294-1325`), its lines in roster order. `0x0199`
+            // already told the players it was decided.
+            let standings = result
+                .players()
+                .iter()
+                .zip(&context.roster)
+                .map(|(player, connection_id)| RetailTeamStanding {
+                    connection_id: u32::try_from(connection_id.get()).unwrap_or(0),
+                    place: player.place().get(),
+                    strokes: i8::try_from(player.strokes()).unwrap_or(i8::MAX),
+                    experience: u16::try_from(
+                        player
+                            .experience_reward()
+                            .saturating_add(player.card_experience_bonus()),
+                    )
+                    .unwrap_or(u16::MAX),
+                    pang: player.pang_reward(),
+                    bonus_pang: player.card_pang_bonus(),
+                })
+                .collect();
+            // The treasure draw goes out before the placar, as in `Match::requestFinishData`
+            // (`GAME/match.cpp:1283-1290`).
+            if let Some(treasure) = treasure {
+                self.send(framed, &treasure).await?;
+            }
+            return self
+                .send(
+                    framed,
+                    &RetailTeamMatchFinish {
+                        standings,
+                        points: score.points,
+                        winner: score.winner,
+                    },
+                )
+                .await;
+        }
         // A terminal room event is delivered once to each captured roster member, including the
         // last finisher's opponent. Emit the terminal hole marker here (rather than in the command
         // path) so every player gets exactly one `0x0065`, then one authoritative `0x0066`.
@@ -9217,7 +9362,7 @@ where
                 .await;
         }
         if opcode == RetailShotEndLocation::OPCODE {
-            self.handle_retail_shot_end_location(identity.connection_id, match_context, payload)
+            self.handle_retail_shot_end_location(identity, match_context, payload)
                 .await?;
             return Ok(state);
         }
@@ -9339,6 +9484,7 @@ where
                     course,
                     profile.hole_progression == 3,
                     1,
+                    profile.artifact_id,
                 ) {
                     Some((context, config)) => plan.with_retail(context, config),
                     None => plan,
@@ -9430,6 +9576,7 @@ where
                     },
                 )
                 .await?;
+                self.live_shot_committed(identity.account_id, payload);
                 Ok(state)
             }
             // Practice answers sync immediately with its reduced `0x006e` body. It is also the
@@ -9455,6 +9602,13 @@ where
                 self.record_retail_stroke(identity.connection_id, strokes, false)
                     .await?;
                 self.report_retail_solo_pang(identity, &sync).await;
+                if let Ok(report) = decode_packet_payload::<RetailShotSyncReport>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                ) {
+                    self.live_shot_synced(identity.account_id, &report);
+                }
                 let announce = RetailPracticeShotSync {
                     connection_id: sync.connection_id,
                     hole: match_context.solo_hole,
@@ -9796,12 +9950,28 @@ where
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::HoleInfo {
+                            LobbyStrokeCommand::HoleInfo(HoleInfo {
+                                course_hole: info.hole,
+                                par: info.par,
                                 tee: point(info.tee),
                                 pin: point(info.pin),
-                            },
+                            }),
                         )
                         .await;
+                }
+                Ok(Some(state))
+            }
+            (GameState::InStrokeMatch, <RetailTeamHoleFinish as DecodePacket>::OPCODE) => {
+                // A team's hole finish (9 putt, 10 chip-in). SuperSS answers nothing
+                // (`match.cpp:483-503`); the hole-out already decided the hole here.
+                if decode_packet_payload::<RetailTeamHoleFinish>(
+                    payload,
+                    &CompatibilityProfile::US_852,
+                    ServiceKind::Game,
+                )
+                .is_err()
+                {
+                    tracing::debug!("malformed team hole finish dropped");
                 }
                 Ok(Some(state))
             }
@@ -9858,6 +10028,7 @@ where
                     .await;
                 if retail_action_is_accepted(&routed) {
                     retail_sequence.accepted_action();
+                    self.live_shot_committed(identity.account_id, payload);
                     self.relay_retail_match_frame(
                         identity.connection_id,
                         RetailMatchRelay::Shot(retail_shot_announce_payload(payload)?),
@@ -9885,11 +10056,15 @@ where
                         pangya_domain::LivePoint { x, y: Some(y), z },
                         Some(report.state),
                     );
+                    self.live_shot_synced(identity.account_id, &report);
                     let _tracked = self
                         .lobby
                         .route_stroke(
                             identity.connection_id,
-                            LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                            LobbyStrokeCommand::BallMoved(
+                                BallPosition { x, y, z },
+                                Some(report.state),
+                            ),
                         )
                         .await;
                 }
@@ -10056,7 +10231,7 @@ where
                     .lobby
                     .route_stroke(
                         identity.connection_id,
-                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }),
+                        LobbyStrokeCommand::BallMoved(BallPosition { x, y, z }, None),
                     )
                     .await;
                 RetailMatchRelay::CometRelief(request.position.map(f32::to_bits))
@@ -10837,6 +11012,7 @@ where
             course,
             profile.hole_progression == 3,
             1,
+            profile.artifact_id,
         ) {
             Some((context, config)) => plan.with_retail(context, config),
             None => plan,
@@ -15495,6 +15671,37 @@ where
             .await
             .map_err(|_| GameRuntimeError::Snapshot)?;
         retail_character_from_snapshot(&snapshot, &state)
+    }
+
+    /// Takes an online player's expired rental parts off their characters, then shows the change.
+    ///
+    /// SuperSS-Dev's ten-second check unequips an expired part and saves the character
+    /// (`SESSION/player_manager.cpp:489-560`) but tells nobody, so its client keeps wearing the
+    /// part until it relogs. Here the player gets the equipped character back as the `0x006b`
+    /// character reply its own equip would get, and a room sees it as `0x004b` type 4, as it does
+    /// for any other change to that character.
+    async fn sweep_expired_rentals(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        connection_id: PlayerConnectionId,
+        account_id: AccountId,
+    ) -> Result<(), GameRuntimeError> {
+        let released = match self.repository.release_expired_parts(account_id).await {
+            Ok(released) => released,
+            Err(error) => {
+                tracing::debug!(?error, "rental expiry sweep skipped");
+                return Ok(());
+            }
+        };
+        if released == 0 {
+            return Ok(());
+        }
+        tracing::debug!(released, "expired rental parts unequipped while online");
+        let character = self.equipped_retail_character(account_id).await?;
+        self.send(framed, &RetailEquipmentUpdated::CharacterFull(character))
+            .await?;
+        self.announce_equipped_character(connection_id, account_id)
+            .await
     }
 
     /// Shows the room the caller's equipped character again after its stats or card slots

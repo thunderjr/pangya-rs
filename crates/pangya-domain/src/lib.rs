@@ -23,7 +23,7 @@ mod live;
 mod match_reward;
 mod player_level;
 
-pub use live::{LiveBoard, LiveHole, LivePoint, LiveWeather, LiveWind};
+pub use live::{LiveBoard, LiveHole, LivePoint, LiveShot, LiveShotEnd, LiveWeather, LiveWind};
 
 pub use match_reward::{
     LAST_LEVEL, NEUTRAL_RATE_PERCENT, RETAIL_REWARD_FORMULA, RetailCourseReward, RetailReward,

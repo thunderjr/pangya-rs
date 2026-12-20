@@ -105,6 +105,9 @@ max_pang_per_sync = 4000
 max_pang_per_hole = 1500
 experience_rate = 100
 pang_rate = 100
+# Rain weight of each hole's weather lottery against four clear weights of 1000 - rate
+# (SuperSS ChuvaRate; 100 is about 2.7% rain per hole).
+rain_rate = 100
 
 [http]
 bind = "127.0.0.1:8080"
@@ -128,6 +131,9 @@ enabled = false
 session_lifetime = "12h"
 logins_per_window = 10
 rate_window = "60s"
+# SHA-256 (64 hex) of a read-only bearer token for the shot calculator's live/loadout reads;
+# unset accepts no token. Prefer PANGYA__HTTP__ADMIN_API__READER_TOKEN_SHA256.
+# reader_token_sha256 = "<sha256 of the token>"
 # The panel is a separate service (pangya-admin, port 5173) that proxies /admin/v1 here, so
 # the session cookie stays same-origin without CORS. This listener serves no HTML.
 

@@ -74,6 +74,9 @@ but bounds them in three ways:
 - A card reports at most `max_pang_per_hole` (1500) × holes of Pang plus bonus.
 Anything the bounds remove is logged and recorded in `match_player_rewards.pang_clamped`.
 `experience_rate` and `pang_rate` are the server rates in percent; 100 is neutral.
+`rain_rate` is the rain weight in each hole's weather lottery, against four clear weights of
+`1000 - rain_rate` (SuperSS `ChuvaRate`). The default of 100 rains on about 2.7% of holes;
+rain artifacts and rain cards add to it. With rewards disabled the default rate applies.
 Set `enabled = false` to keep the synthetic `solo-v1`/`stroke-two-v1` contracts.
 
 `[game.economy]` is the independent disabled-by-default synthetic M7 inventory/shop
@@ -204,6 +207,14 @@ This is the only HTTP surface in the project that can mutate player state.
   beyond that a forgotten browser tab becomes a standing credential. Default `12h`.
 - `logins_per_window` / `rate_window` — sign-in attempts permitted per masked source prefix
   per window. `logins_per_window = 0` is refused, because no operator could then sign in.
+- `reader_token_sha256` — the SHA-256 digest, as 64 hex characters, of a long-lived read-only
+  token for the desktop shot calculator. Unset by default, and then no token is accepted. A
+  request carrying `Authorization: Bearer <token>` reaches `GET /admin/v1/accounts/{id}/live`
+  and `GET /admin/v1/accounts/{id}/loadout` and nothing else: every other route answers only
+  the session cookie, and a wrong bearer is refused rather than falling back to one. Only the
+  digest is configured and it is never printed. Generate a token and its digest with
+  `token=$(openssl rand -hex 32); printf %s "$token" | shasum -a 256`, and set it in the
+  environment as `PANGYA__HTTP__ADMIN_API__READER_TOKEN_SHA256` to keep it out of the file.
 The cookie is issued `HttpOnly; SameSite=Strict; Path=/admin`. `Path=/admin` is tighter than
 `/`: the panel is served at the root by its own service, so the cookie travels only with the
 proxied API calls and never with a request for an asset.
