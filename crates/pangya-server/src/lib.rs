@@ -642,6 +642,7 @@ async fn serve(config: AppConfig) -> Result<(), ServerError> {
                     login_bonus,
                     retail_bootstrap: config.retail_bootstrap,
                     retail_rewards: config.retail_rewards,
+                    allow_solo_tourney: config.allow_solo_tourney,
                 },
                 pangya_protocol::MessageServerEntry {
                     name: b"PangYa-RS Message".to_vec(),

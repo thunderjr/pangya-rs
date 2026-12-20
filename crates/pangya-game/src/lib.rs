@@ -832,6 +832,11 @@ pub struct GameRuntimeConfig {
     /// Settles retail matches under the `retail-v1` reward (Pang and experience as SuperSS
     /// pays them) instead of the synthetic contracts. `None` keeps the synthetic contracts.
     pub retail_rewards: Option<RetailRewardConfig>,
+    /// Lets the master of a tournament room start it alone with the room chat command
+    /// `!start`. The retail client keeps Start disabled for a lone tournament master; SuperSS
+    /// works around it by showing a visual bot in the roster (`GAME/room.cpp:1331-1440`,
+    /// `:3559-3563`, `:5941-5943`). Off by default.
+    pub allow_solo_tourney: bool,
 }
 
 impl Default for GameRuntimeConfig {
@@ -847,6 +852,7 @@ impl Default for GameRuntimeConfig {
             login_bonus: None,
             retail_bootstrap: false,
             retail_rewards: None,
+            allow_solo_tourney: false,
         }
     }
 }
@@ -2881,7 +2887,13 @@ where
                                 let chat = decode_packet_payload::<GameChat>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if chat.nickname != established.nickname.display().as_bytes() { break Err(GameRuntimeError::Protocol); }
                                 if !chats.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
-                                self.social.chat(connection_id, chat.nickname, chat.message);
+                                let solo_start = state == GameState::InRoom
+                                    && self.config.allow_solo_tourney
+                                    && chat.message.trim_ascii() == SOLO_TOURNEY_COMMAND
+                                    && self.start_solo_tourney(established).await?;
+                                if !solo_start {
+                                    self.social.chat(connection_id, chat.nickname, chat.message);
+                                }
                             } else if self.config.retail_bootstrap && frame.opcode == <Whisper as DecodePacket>::OPCODE {
                                 let whisper = decode_packet_payload::<Whisper>(&frame.payload, &CompatibilityProfile::US_852, ServiceKind::Game).map_err(|_| GameRuntimeError::Protocol)?;
                                 if !whispers.admit_count(self.config.limits.chat_messages_per_window) { break Err(GameRuntimeError::Limited); }
@@ -18038,6 +18050,8 @@ const RETAIL_C2S_REJOIN_INVITED: u16 = 0x00b4;
 /// Cosmetic lounge/avatar action sent by clicks in the room's character stage.
 const RETAIL_C2S_LOUNGE_ACTION: u16 = 0x0063;
 const RETAIL_C2S_START_MATCH: u16 = 0x000e;
+/// Room chat that starts a tournament for its lone master (`[game] allow_solo_tourney`).
+const SOLO_TOURNEY_COMMAND: &[u8] = b"!start";
 const RETAIL_C2S_HOLE_LOAD_FINISHED: u16 = 0x0011;
 const RETAIL_C2S_SHOT_COMMIT: u16 = 0x0012;
 /// Shot and game timers a retail solo hole shows. Nothing enforces them: a practice hole has
