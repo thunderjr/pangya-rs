@@ -2175,7 +2175,7 @@ impl PgRepository {
         change: RetailEquipmentChange,
     ) -> Result<EconomyCommit<RetailEquipmentState>, RepositoryError> {
         let request_payload = retail_equipment_request_payload(&change);
-        let result_character_parts = match change {
+        let mut result_character_parts = match change {
             RetailEquipmentChange::CharacterParts {
                 character_id,
                 type_ids,
@@ -2392,14 +2392,25 @@ impl PgRepository {
                 .map_err(repository_db_error)?;
                 let character_type_id =
                     u32::try_from(character_type_id).map_err(|_| RepositoryError::CorruptData)?;
-                for (type_id, inventory_id) in type_ids.into_iter().zip(inventory_ids) {
-                    // A default part has no owned row; any other worn part must name one.
-                    if type_id != 0
+                // A slot with no owned row keeps only one of the character's own default parts.
+                // Anything else there (the retail client sends e.g. `0x0810_2000`, a slot number
+                // with no part behind it) is taken off rather than refusing the whole outfit, as
+                // SuperSS-Dev `player::checkCharacterEquipedPart` resets such a slot
+                // (`Game Server/SESSION/player.cpp:573-580` and its `findPart` fallback). The
+                // emptied slot is drawn with the character's default by the client.
+                let mut type_ids = type_ids;
+                for (type_id, inventory_id) in type_ids.iter_mut().zip(inventory_ids) {
+                    if *type_id != 0
                         && inventory_id == 0
-                        && !is_default_character_part(character_type_id, type_id)
+                        && !is_default_character_part(character_type_id, *type_id)
                     {
-                        return Err(RepositoryError::CorruptData);
+                        *type_id = 0;
                     }
+                }
+                if let Some((_, result_types, _, _)) = result_character_parts.as_mut() {
+                    *result_types = type_ids;
+                }
+                for (type_id, inventory_id) in type_ids.into_iter().zip(inventory_ids) {
                     if type_id == 0 && inventory_id != 0 {
                         return Err(RepositoryError::CorruptData);
                     }

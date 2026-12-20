@@ -18354,16 +18354,19 @@ async fn game_retail_owned_rings_persist_in_the_aux_slots(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
-/// A character block (`0x0020` subtype 0) may dress a slot in one of the character's own default
-/// parts, which the client sends with uid 0. SuperSS-Dev `player::checkCharacterEquipedPart`
-/// keeps those; refusing them refused the client's whole outfit, including owned parts an admin
-/// had just equipped, so every in-game outfit change failed with a status-1 `0x006b`.
+/// A character block (`0x0020` subtype 0) names slots with no owned row (uid 0): the character's
+/// own default parts, and bare slot markers such as the `0x0810_2000` the homelab client sent on
+/// 2026-12-20. SuperSS-Dev `player::checkCharacterEquipedPart` keeps the defaults and resets the
+/// rest; refusing them refused the client's whole outfit, owned and admin-equipped parts included,
+/// so every in-game outfit change failed with a status-1 `0x006b`.
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_character_block_keeps_default_parts_beside_owned_ones(pool: PgPool) {
     // Character 0 (0x0400_0000): its default parts carry 0x0800_0400 plus the slot at bit 13.
     const DEFAULT_SLOT_1: u32 = 0x0800_0400 | (1 << 13);
     const OWNED_SLOT_0: u32 = 0x0800_0022;
     const FOREIGN_DEFAULT: u32 = 0x0800_0400 | (4 << 18);
+    // The shape of the client's slot-1 marker, for character 0 and slot 2: no part, no default bit.
+    const SLOT_MARKER_2: u32 = 0x0800_0000 | (2 << 13);
     let account = create_account(&pool, "DefaultParts", 0, 0x1000_0000).await;
     let account_id = account.account.id.get();
     let character_type: i64 = 0x0400_0000;
@@ -18427,6 +18430,7 @@ async fn game_retail_character_block_keeps_default_parts_beside_owned_ones(pool:
     block[TYPES..TYPES + 4].copy_from_slice(&OWNED_SLOT_0.to_le_bytes());
     block[UIDS..UIDS + 4].copy_from_slice(&u32::try_from(owned_part).expect("uid").to_le_bytes());
     block[TYPES + 4..TYPES + 8].copy_from_slice(&DEFAULT_SLOT_1.to_le_bytes());
+    block[TYPES + 8..TYPES + 12].copy_from_slice(&SLOT_MARKER_2.to_le_bytes());
     send_packet(&mut stream, key, 3, 0x0020, &block).await;
     let (opcode, ack) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x006b);
@@ -18436,9 +18440,14 @@ async fn game_retail_character_block_keeps_default_parts_beside_owned_ones(pool:
         "the outfit with a default part is accepted"
     );
     assert_eq!(
-        &ack[1 + TYPES..1 + TYPES + 8],
-        &[OWNED_SLOT_0.to_le_bytes(), DEFAULT_SLOT_1.to_le_bytes()].concat(),
-        "both parts come back"
+        &ack[1 + TYPES..1 + TYPES + 12],
+        &[
+            OWNED_SLOT_0.to_le_bytes(),
+            DEFAULT_SLOT_1.to_le_bytes(),
+            [0; 4]
+        ]
+        .concat(),
+        "the owned and default parts come back; the bare marker is taken off"
     );
     assert_eq!(
         &ack[1 + UIDS..1 + UIDS + 8],
@@ -18466,10 +18475,22 @@ async fn game_retail_character_block_keeps_default_parts_beside_owned_ones(pool:
         ]
     );
 
-    // Another character's default part is not this character's to wear without a row.
+    // Another character's default part is not this character's to wear without a row: it is
+    // taken off, and the rest of the outfit still applies.
     let mut foreign = block.clone();
     foreign[TYPES + 4..TYPES + 8].copy_from_slice(&FOREIGN_DEFAULT.to_le_bytes());
     send_packet(&mut stream, key, 4, 0x0020, &foreign).await;
+    let (opcode, ack) = receive_packet(&mut stream, key).await;
+    assert_eq!((opcode, &ack[0..2]), (0x006b, &[4_u8, 0][..]));
+    assert_eq!(
+        &ack[1 + TYPES..1 + TYPES + 8],
+        &[OWNED_SLOT_0.to_le_bytes(), [0; 4]].concat()
+    );
+
+    // An owned part still needs its own row: a uid naming nothing the player owns is refused.
+    let mut unowned = block.clone();
+    unowned[UIDS..UIDS + 4].copy_from_slice(&999_999_u32.to_le_bytes());
+    send_packet(&mut stream, key, 5, 0x0020, &unowned).await;
     assert_eq!(receive_packet(&mut stream, key).await, (0x006b, vec![1, 0]));
     drop(stream);
     shutdown.cancel();
