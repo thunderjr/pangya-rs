@@ -17,8 +17,8 @@ use pangya_domain::{
     AdminLeaderboardEntry, AdminLedgerEntry, AdminLedgerSource, AdminMatchEntry,
     AdminMutationError, AdminPage, AdminRepository, AdminSession, AdminSessionId,
     BalanceAssignment, ClaimedShopPublish, CourseId, NewAdminAuditEvent, NewAdminSession,
-    NewShopPublishRequest, ResolveAdminSession, ShopCurrency, ShopOverlay, ShopOverride,
-    ShopPublishOutcome, ShopPublishSummary,
+    NewShopPublishRequest, PartCardSlotOverride, ResolveAdminSession, ShopCurrency, ShopOverlay,
+    ShopOverride, ShopPublishOutcome, ShopPublishSummary,
 };
 
 impl PgRepository {
@@ -1039,6 +1039,68 @@ impl PgRepository {
         Ok(revision)
     }
 
+    async fn list_part_card_slots_inner(
+        &self,
+    ) -> Result<Vec<PartCardSlotOverride>, RepositoryError> {
+        let rows: Vec<(i64, i16, i16, i16)> = sqlx::query_as(
+            "SELECT item_type_id, character_slots, caddie_slots, npc_slots \
+             FROM part_card_slot_overrides ORDER BY item_type_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(repository_db_error)?;
+        rows.into_iter()
+            .map(|(type_id, character, caddie, npc)| {
+                let count =
+                    |value: i16| u8::try_from(value).map_err(|_| RepositoryError::CorruptData);
+                Ok(PartCardSlotOverride {
+                    item_type_id: ItemTypeId::try_from(type_id)
+                        .map_err(|_| RepositoryError::CorruptData)?,
+                    character: count(character)?,
+                    caddie: count(caddie)?,
+                    npc: count(npc)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn set_part_card_slots_inner(
+        &self,
+        actor: AccountId,
+        entry: PartCardSlotOverride,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "INSERT INTO part_card_slot_overrides \
+             (item_type_id, character_slots, caddie_slots, npc_slots, updated_by, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, now()) \
+             ON CONFLICT (item_type_id) DO UPDATE SET \
+               character_slots = EXCLUDED.character_slots, \
+               caddie_slots = EXCLUDED.caddie_slots, npc_slots = EXCLUDED.npc_slots, \
+               updated_by = EXCLUDED.updated_by, updated_at = now()",
+        )
+        .bind(i64::from(entry.item_type_id.get()))
+        .bind(i16::from(entry.character))
+        .bind(i16::from(entry.caddie))
+        .bind(i16::from(entry.npc))
+        .bind(actor.get())
+        .execute(&self.pool)
+        .await
+        .map_err(repository_db_error)?;
+        Ok(())
+    }
+
+    async fn clear_part_card_slots_inner(
+        &self,
+        item_type_id: ItemTypeId,
+    ) -> Result<bool, RepositoryError> {
+        let removed = sqlx::query("DELETE FROM part_card_slot_overrides WHERE item_type_id = $1")
+            .bind(i64::from(item_type_id.get()))
+            .execute(&self.pool)
+            .await
+            .map_err(repository_db_error)?;
+        Ok(removed.rows_affected() > 0)
+    }
+
     async fn enqueue_shop_publish_inner(
         &self,
         actor: AccountId,
@@ -1390,6 +1452,27 @@ impl AdminRepository for PgRepository {
         note: Option<String>,
     ) -> RepositoryFuture<'_, Result<i64, RepositoryError>> {
         Box::pin(self.observed(self.set_shop_override_inner(actor, entry, note)))
+    }
+
+    fn list_part_card_slots(
+        &self,
+    ) -> RepositoryFuture<'_, Result<Vec<PartCardSlotOverride>, RepositoryError>> {
+        Box::pin(self.observed(self.list_part_card_slots_inner()))
+    }
+
+    fn set_part_card_slots(
+        &self,
+        actor: AccountId,
+        entry: PartCardSlotOverride,
+    ) -> RepositoryFuture<'_, Result<(), RepositoryError>> {
+        Box::pin(self.observed(self.set_part_card_slots_inner(actor, entry)))
+    }
+
+    fn clear_part_card_slots(
+        &self,
+        item_type_id: ItemTypeId,
+    ) -> RepositoryFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(self.observed(self.clear_part_card_slots_inner(item_type_id)))
     }
 
     fn clear_shop_override(
