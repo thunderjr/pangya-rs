@@ -392,14 +392,11 @@ async fn every_builder_route_needs_a_session(pool: PgPool) {
         ("PUT", format!("/accounts/{id}/builder/equipment")),
         ("PUT", format!("/accounts/{id}/builder/characters/1")),
         ("PUT", format!("/accounts/{id}/builder/clubs/1")),
-<<<<<<< HEAD
         ("GET", "/card-slots".to_owned()),
         ("GET", format!("/card-slots/{TEE}")),
         ("PUT", format!("/card-slots/{TEE}")),
         ("DELETE", format!("/card-slots/{TEE}")),
-=======
         ("PUT", format!("/accounts/{id}/equipment")),
->>>>>>> origin/main
     ] {
         let (status, _) = send(harness.address, method, &path, None, Some(json!({}))).await;
         assert_eq!(status, 401, "{method} {path}");
@@ -777,7 +774,6 @@ async fn a_preview_derives_an_unsaved_build_and_writes_nothing(pool: PgPool) {
     assert_eq!(harness.builder().await["characters"], before["characters"]);
 }
 
-<<<<<<< HEAD
 /// Card slots an operator authors into a part: stored, audited, and rendered into the shop
 /// document the client data publish authors from.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -883,7 +879,8 @@ async fn card_slot_overrides_are_audited_and_published(pool: PgPool) {
         .send("GET", "/shop/publish/document?download=true", None)
         .await;
     assert!(document.get("card_slots").is_none(), "{document}");
-=======
+}
+
 /// #191: the inventory tab's equipment write goes through the in-game equip, so the profile's
 /// selected character moves with the equipment set.
 #[sqlx::test(migrator = "MIGRATOR")]
@@ -958,5 +955,4 @@ async fn the_equipment_endpoint_moves_the_selected_character(pool: PgPool) {
         )
         .await;
     assert_eq!((status, &body["error"]), (409, &json!("not_owned")));
->>>>>>> origin/main
 }
