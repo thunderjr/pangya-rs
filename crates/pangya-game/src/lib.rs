@@ -10316,6 +10316,12 @@ where
                 else {
                     return Ok(true);
                 };
+                // Only an accepted, debited use reaches the live board's next shot.
+                self.live_board.item_used(
+                    identity.account_id,
+                    self.clock.now(),
+                    request.item_type_id,
+                );
                 // The client's inventory and item bar follow the use at once, as K4T's
                 // `PlayerUseItem` sends its transaction (`Game/GameBase.cs:961-977`).
                 self.send(

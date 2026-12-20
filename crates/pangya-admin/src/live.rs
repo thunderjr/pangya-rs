@@ -78,6 +78,12 @@ struct LastShotBody {
     power_factor: Option<f64>,
     /// Launch power after gauge, special shot and terrain. Same condition.
     power_factor_shot: Option<f64>,
+    /// Consumables used for this shot (`0x0017`), in use order; `[]` when none were.
+    item_type_ids: Option<Vec<u32>>,
+    /// Where the ball lay when the shot was committed.
+    start: Option<PointBody>,
+    /// Where the shot's own sync left the ball.
+    rest: Option<PointBody>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -100,6 +106,21 @@ struct BallBody {
     y: Option<f32>,
     z: f32,
     state: Option<&'static str>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct PointBody {
+    x: f32,
+    y: Option<f32>,
+    z: f32,
+}
+
+const fn point(point: LivePoint) -> PointBody {
+    PointBody {
+        x: point.x,
+        y: point.y,
+        z: point.z,
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -201,6 +222,9 @@ fn last_shot(shot: LiveShot) -> LastShotBody {
         range_y: end.map(|end| round(f64::from(end.power_club), 2)),
         power_factor: end.map(|end| round(f64::from(end.power_factor), 3)),
         power_factor_shot: end.map(|end| round(f64::from(end.power_factor_shot), 3)),
+        item_type_ids: shot.items.map(|items| items.as_slice().to_vec()),
+        start: shot.start.map(point),
+        rest: shot.rest.map(point),
     }
 }
 
@@ -364,7 +388,8 @@ mod tests {
             serde_json::json!({
                 "club": "1W", "club_index": 0, "pct": 0.93, "spin": 9.0, "curve": -3.0,
                 "special": "tomahawk", "power_shot": 1, "aim_rad": 0.0123,
-                "range_y": null, "power_factor": null, "power_factor_shot": null
+                "range_y": null, "power_factor": null, "power_factor_shot": null,
+                "item_type_ids": [], "start": null, "rest": null
             })
         );
         board.shot_ended(
@@ -385,5 +410,23 @@ mod tests {
         assert_eq!(json["last_shot"]["pct"], 0.94);
         assert_eq!(json["last_shot"]["range_y"], 288.0);
         assert_eq!(json["last_shot"]["power_factor"], 325.27);
+    }
+
+    #[test]
+    fn the_last_shot_lists_the_power_potion_used_for_it() {
+        let board = LiveBoard::default();
+        let account = AccountId::new(10).expect("account");
+        let now = SystemTime::UNIX_EPOCH;
+        board.begin_match(account, now, None, None, Some(0));
+        board.item_used(account, now, 0x1800_0027);
+        board.shot_committed(account, now, LiveShot::default());
+        let json = serde_json::to_value(body(board.get(account))).expect("json");
+        assert_eq!(
+            json["last_shot"]["item_type_ids"],
+            serde_json::json!([402_653_223])
+        );
+        board.shot_committed(account, now, LiveShot::default());
+        let json = serde_json::to_value(body(board.get(account))).expect("json");
+        assert_eq!(json["last_shot"]["item_type_ids"], serde_json::json!([]));
     }
 }

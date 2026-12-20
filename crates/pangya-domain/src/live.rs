@@ -70,6 +70,33 @@ pub struct LiveShotEnd {
     pub curve: f32,
 }
 
+/// Most items one shot records; the client's active-item bar holds ten, but a shot takes at
+/// most one of each effect, and four covers every observed combination.
+pub const LIVE_SHOT_MAX_ITEMS: usize = 4;
+
+/// The consumables a player used (`0x0017`, accepted and debited) before one shot, in use order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveShotItems {
+    ids: [u32; LIVE_SHOT_MAX_ITEMS],
+    len: u8,
+}
+
+impl LiveShotItems {
+    /// Records one item; a use past [`LIVE_SHOT_MAX_ITEMS`] is dropped.
+    pub fn push(&mut self, type_id: u32) {
+        if let Some(slot) = self.ids.get_mut(usize::from(self.len)) {
+            *slot = type_id;
+            self.len += 1;
+        }
+    }
+
+    /// The items, in use order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.ids[..usize::from(self.len)]
+    }
+}
+
 /// The player's last shot, assembled from the client's own reports as they arrive: the committed
 /// shot (`0x0012`), its sync (`0x001B`) and, where the client sends it, its end data
 /// (`0x012F`). Every field is `None` until the frame that carries it arrives.
@@ -91,6 +118,13 @@ pub struct LiveShot {
     pub power_shots: Option<u8>,
     /// The client's end data, when it sends it.
     pub end: Option<LiveShotEnd>,
+    /// Items used for this shot, moved off the hole when the shot is committed. `None` only for
+    /// a shot assembled without a commit.
+    pub items: Option<LiveShotItems>,
+    /// Where the ball lay when the shot was committed.
+    pub start: Option<LivePoint>,
+    /// Where the shot's own sync (`0x001B`) left the ball.
+    pub rest: Option<LivePoint>,
 }
 
 /// One player's current hole.
@@ -126,6 +160,8 @@ pub struct LiveHole {
     pub stroke: u16,
     /// The player's last shot, kept across holes until the next one.
     pub last_shot: Option<LiveShot>,
+    /// Items used since the last shot, waiting for the next commit.
+    pending_items: LiveShotItems,
     /// Hole information arrived since the last hole start: the client sends it while it loads,
     /// ahead of the hole's introduction, so the next start keeps it.
     info_pending: bool,
@@ -149,6 +185,7 @@ impl LiveHole {
             lie: None,
             stroke: 0,
             last_shot: None,
+            pending_items: LiveShotItems::default(),
             info_pending: false,
         }
     }
@@ -243,13 +280,29 @@ impl LiveBoard {
             hole.ball = Some(ball);
             hole.lie = lie;
             hole.stroke = hole.stroke.saturating_add(1);
+            if let Some(shot) = hole.last_shot.as_mut() {
+                shot.rest = Some(ball);
+            }
         });
     }
 
+    /// Records a consumable a player used (`0x0017`, accepted) for its next shot, for a player
+    /// already on the board.
+    pub fn item_used(&self, account: AccountId, now: SystemTime, type_id: u32) {
+        self.update_existing(account, now, |hole| hole.pending_items.push(type_id));
+    }
+
     /// Starts a player's last shot from its committed shot (`0x0012`), for a player already on
-    /// the board.
+    /// the board. The items used since the previous shot move into it, and the ball's current
+    /// lie becomes its start.
     pub fn shot_committed(&self, account: AccountId, now: SystemTime, shot: LiveShot) {
-        self.update_existing(account, now, |hole| hole.last_shot = Some(shot));
+        self.update_existing(account, now, |hole| {
+            hole.last_shot = Some(LiveShot {
+                items: Some(std::mem::take(&mut hole.pending_items)),
+                start: hole.ball,
+                ..shot
+            });
+        });
     }
 
     /// Adds the power shots the sync (`0x001B`) reports to the last shot.
@@ -375,6 +428,45 @@ mod tests {
             (shot.club_index, shot.power_shots, shot.end),
             (Some(0), Some(1), Some(end))
         );
+    }
+
+    #[test]
+    fn an_item_used_before_a_commit_is_recorded_on_that_shot_only() {
+        let board = LiveBoard::default();
+        let account = AccountId::new(9).expect("account");
+        let now = SystemTime::UNIX_EPOCH;
+        // A player not on the board records nothing.
+        board.item_used(account, now, 0x1800_0027);
+        assert_eq!(board.get(account), None);
+        board.begin_match(account, now, None, None, Some(1));
+        let tee = LivePoint {
+            x: 1.0,
+            y: Some(2.0),
+            z: 3.0,
+        };
+        board.update(account, now, |hole| hole.ball = Some(tee));
+        board.item_used(account, now, 0x1800_0027);
+        board.shot_committed(account, now, LiveShot::default());
+        let rest = LivePoint {
+            x: 10.0,
+            y: Some(0.0),
+            z: 200.0,
+        };
+        board.ball_moved(account, now, rest, Some(2));
+        let shot = board
+            .get(account)
+            .and_then(|hole| hole.last_shot)
+            .expect("shot");
+        assert_eq!(shot.items.expect("items").as_slice(), &[0x1800_0027]);
+        assert_eq!((shot.start, shot.rest), (Some(tee), Some(rest)));
+
+        board.shot_committed(account, now, LiveShot::default());
+        let next = board
+            .get(account)
+            .and_then(|hole| hole.last_shot)
+            .expect("next shot");
+        assert_eq!(next.items.expect("items").as_slice(), &[] as &[u32]);
+        assert_eq!(next.start, Some(rest));
     }
 
     #[test]
