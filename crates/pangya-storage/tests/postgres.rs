@@ -8334,6 +8334,7 @@ async fn a_grand_prix_finish_pays_once_per_match(pool: PgPool) {
         event_link: 0x100,
         position,
         rewards: vec![(ticket, 3), (ball, 1)],
+        trophy: None,
     };
     let first = MatchId::new(uuid::Uuid::new_v4());
     let paid = repository
@@ -8374,6 +8375,80 @@ async fn a_grand_prix_finish_pays_once_per_match(pool: PgPool) {
             .expect("clears"),
         vec![(0x100, 2)]
     );
+}
+
+/// Issue #16: a podium finish wins its rank's trophy (SuperSS `GrandPrix::sendTrofel`). Trophies
+/// are counted one row per kind, a replay wins nothing, and the finish records which it won.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn a_grand_prix_podium_finish_counts_its_trophy_once_per_match(pool: PgPool) {
+    let repository = PgRepository::new(pool.clone());
+    let created = repository
+        .create_operator_account(account("GpTrophy", Some("GpTrophy")))
+        .await
+        .expect("account");
+    let account_id = created.account.id;
+    let gold = 0x7880_0001_u32;
+    let silver = 0x7880_0002_u32;
+    let finish =
+        |match_id: MatchId, position: u32, trophy: Option<u32>| pangya_domain::GrandPrixFinish {
+            account_id,
+            match_id,
+            event_link: 0x100,
+            position,
+            rewards: Vec::new(),
+            trophy,
+        };
+    let first = MatchId::new(uuid::Uuid::new_v4());
+    let won = repository
+        .record_grand_prix_finish(finish(first, 1, Some(gold)))
+        .await
+        .expect("first finish")
+        .trophy
+        .expect("trophy");
+    assert_eq!((won.trophy.type_id, won.trophy.quantity), (gold, 1));
+    assert_eq!(won.quantity_before, 0);
+    let replay = repository
+        .record_grand_prix_finish(finish(first, 1, Some(gold)))
+        .await
+        .expect("replay");
+    assert_eq!(replay.trophy, None);
+    let again = repository
+        .record_grand_prix_finish(finish(MatchId::new(uuid::Uuid::new_v4()), 1, Some(gold)))
+        .await
+        .expect("second gold")
+        .trophy
+        .expect("trophy");
+    assert_eq!(again.trophy.id, won.trophy.id, "one row per trophy kind");
+    assert_eq!((again.quantity_before, again.trophy.quantity), (1, 2));
+    let silver_match = MatchId::new(uuid::Uuid::new_v4());
+    repository
+        .record_grand_prix_finish(finish(silver_match, 2, Some(silver)))
+        .await
+        .expect("silver");
+    let off_podium = repository
+        .record_grand_prix_finish(finish(MatchId::new(uuid::Uuid::new_v4()), 5, None))
+        .await
+        .expect("fifth");
+    assert_eq!(off_podium.trophy, None);
+    assert_eq!(
+        repository
+            .load_grand_prix_trophies(account_id)
+            .await
+            .expect("trophies")
+            .iter()
+            .map(|trophy| (trophy.type_id, trophy.quantity))
+            .collect::<Vec<_>>(),
+        [(gold, 2), (silver, 1)]
+    );
+    let recorded: Option<i64> = sqlx::query_scalar(
+        "SELECT trophy_type_id FROM grand_prix_finishes WHERE match_id = $1 AND account_id = $2",
+    )
+    .bind(silver_match.get())
+    .bind(account_id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("finish row");
+    assert_eq!(recorded, Some(i64::from(silver)));
 }
 
 /// Settlement persists the level its experience reaches in `profiles.rank`, for both the solo

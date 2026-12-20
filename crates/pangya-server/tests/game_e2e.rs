@@ -17860,6 +17860,28 @@ fn grand_prix_catalog() -> Catalog {
         pangya_data::CLIENT_GRAND_PRIX_AI_RECORD_BYTES,
         &[golfer(1), golfer(2), golfer(3)],
     );
+    // `IFF::GrandPrixRankReward`: active, link @4, rank @8, trophy @72. Every rank the player
+    // can reach among three golfers holds a trophy, so the finish always wins one.
+    let rank_reward = |rank: u32| {
+        let mut row = vec![0_u8; pangya_data::CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES];
+        row[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        row[4..8].copy_from_slice(&0x100_u32.to_le_bytes());
+        row[8..12].copy_from_slice(&rank.to_le_bytes());
+        row[72..76].copy_from_slice(&(GP_TROPHY + rank).to_le_bytes());
+        row
+    };
+    manifest += &stat_client_table(
+        &base,
+        "grand_prix_rank_reward.bin",
+        "grand_prix_rank_reward",
+        pangya_data::CLIENT_GRAND_PRIX_RANK_REWARD_RECORD_BYTES,
+        &[
+            rank_reward(1),
+            rank_reward(2),
+            rank_reward(3),
+            rank_reward(4),
+        ],
+    );
     std::fs::write(base.join("manifest.toml"), manifest).expect("manifest");
     let catalog =
         Catalog::load(&base, std::path::Path::new("manifest.toml")).expect("Grand Prix catalog");
@@ -17868,6 +17890,8 @@ fn grand_prix_catalog() -> Catalog {
 }
 
 const GP_TICKET: u32 = 0x1a00_0264;
+/// Rank `n`'s trophy in [`grand_prix_catalog`] is `GP_TROPHY + n`.
+const GP_TROPHY: u32 = 0x7880_0000;
 
 /// Issue #16: a Rookie Grand Prix is playable. Entry is refused while the player holds no ticket
 /// (`0x06700009`) or the event is locked behind an uncleared one (`0x0670000A`); with a
@@ -18060,21 +18084,35 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         [0x0132, 0x0065, 0x0066],
         "treasure meter, hole finished, card settled"
     );
-    // Then the podium, the event's reward and the clear, in SuperSS's order.
+    // Then the podium, the rank's trophy and its count, the event's reward and the clear, in
+    // SuperSS's order (`grand_prix.cpp:1568-1581`).
     let tail: Vec<u16> = opcodes
         .iter()
         .copied()
-        .filter(|opcode| matches!(opcode, 0x0258 | 0x0216 | 0x025a))
+        .filter(|opcode| matches!(opcode, 0x0258 | 0x025c | 0x0216 | 0x025a))
         .collect();
     assert_eq!(
         tail,
-        [0x0258, 0x0216, 0x025a],
+        [0x0258, 0x025c, 0x0216, 0x0216, 0x025a],
         "finish frames: {opcodes:x?}"
     );
     let (_, clear) = finished.last().expect("clear");
     let position = u32::from_le_bytes(clear[8..12].try_into().expect("position"));
     assert_eq!(clear[..8], words(&[0, 0x100]));
     assert!((1..=4).contains(&position), "ranked among three golfers");
+    let (_, trophy) = finished
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x025c)
+        .expect("trophy");
+    assert_eq!(trophy[..], words(&[0, GP_TROPHY + position]));
+    let trophies: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT trophy_type_id, quantity FROM grand_prix_trophies WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_all(&pool)
+    .await
+    .expect("trophies");
+    assert_eq!(trophies, [(i64::from(GP_TROPHY + position), 1)]);
     let tickets: i64 = sqlx::query_scalar(
         "SELECT quantity FROM inventory_items WHERE account_id = $1 AND item_type_id = $2",
     )
@@ -18107,6 +18145,55 @@ async fn game_retail_rookie_grand_prix_plays_and_records_its_clear(pool: PgPool)
         0x0049,
         "the second event is unlocked"
     );
+    // The player's profile lists the trophy for the current season (`0x0257`, PacketDoc
+    // `server/0257.ksy`): season, uid, count, then slot, trophy and count.
+    let uid = u32::try_from(account_id).expect("uid");
+    let mut info = uid.to_le_bytes().to_vec();
+    info.push(5);
+    send_packet(&mut stream, key, 15, 0x002f, &info).await;
+    let profile = drain_frames(&mut stream, key, Duration::from_millis(900)).await;
+    let (_, listed) = profile
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x0257)
+        .expect("Grand Prix trophies");
+    assert_eq!(
+        listed[..7],
+        [&[5][..], &uid.to_le_bytes(), &[1, 0]].concat()
+    );
+    assert_eq!(listed[11..], words(&[GP_TROPHY + position, 1]));
+    drop(stream);
+
+    // The next login lists the player's own trophies for the current season (`0x025D`,
+    // SuperSS `login_task.cpp:195-198`): season, count twice, then slot, trophy and count.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"GpRookie".to_vec(),
+            user_id: uid,
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    let bootstrap = drain_frames(&mut stream, key, Duration::from_millis(1500)).await;
+    let (_, own) = bootstrap
+        .iter()
+        .find(|(opcode, _)| *opcode == 0x025d)
+        .expect("own Grand Prix trophies at login");
+    assert_eq!(own[..9], [&[5][..], &words(&[1, 1])].concat());
+    assert_eq!(own[13..], words(&[GP_TROPHY + position, 1]));
     drop(stream);
     shutdown.cancel();
     assert!(task.await.expect("join").is_ok());

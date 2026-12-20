@@ -963,11 +963,14 @@ impl EncodePacket for UserTrophiesInfoResponse {
     }
 }
 
-/// Retail Grand Prix trophy response, server opcode `0x0257`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Retail Grand Prix trophy response, server opcode `0x0257`: `season:u8, uid:u32,
+/// count:u16`, then the trophies (SuperSS `pacote257`, `packet_func_sv.cpp:6117-6133`).
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserGrandPrixTrophiesInfoResponse {
     pub request_type: u8,
     pub user_id: u32,
+    /// The player's trophies for the season asked about.
+    pub trophies: Vec<crate::RetailGrandPrixTrophy>,
 }
 impl EncodePacket for UserGrandPrixTrophiesInfoResponse {
     const OPCODE: u16 = 0x0257;
@@ -982,9 +985,17 @@ impl EncodePacket for UserGrandPrixTrophiesInfoResponse {
                 field: "user info request type",
             });
         }
+        let count = crate::us852_grand_prix::grand_prix_trophy_count(&self.trophies)?;
         writer.u8(self.request_type);
         writer.u32_le(self.user_id);
-        writer.u16_le(0);
+        writer.u16_le(
+            u16::try_from(count).map_err(|_| PacketEncodeError::Invalid {
+                field: "Grand Prix trophies",
+            })?,
+        );
+        for trophy in &self.trophies {
+            trophy.encode(writer);
+        }
         Ok(())
     }
 }

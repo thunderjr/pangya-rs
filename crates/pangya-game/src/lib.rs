@@ -212,7 +212,8 @@ use pangya_protocol::{
     RETAIL_GRAND_PRIX_LEAVE_ROOM, RetailGrandPrixBots, RetailGrandPrixClearUpdated,
     RetailGrandPrixEnterRoom, RetailGrandPrixLobbyJoined, RetailGrandPrixLobbyLeft,
     RetailGrandPrixPodium, RetailGrandPrixPodiumEntry, RetailGrandPrixRoomLeft,
-    RetailGrandPrixRoomRefused, grand_prix_average_score,
+    RetailGrandPrixRoomRefused, RetailGrandPrixTrophy, RetailGrandPrixTrophyList,
+    RetailGrandPrixTrophyWon, grand_prix_average_score,
 };
 use pangya_protocol::{
     RETAIL_ITEM_BUFF_NO_TABLE, RetailCometRefill, RetailCometRefillRefusal, RetailItemBuffRefusal,
@@ -6336,11 +6337,19 @@ where
                         },
                     )
                     .await?;
+                    // The current season (`5`) holds every trophy this server has awarded; it
+                    // has no earlier seasons (`0`) (SuperSS `game_server.cpp:2542`).
+                    let trophies = if request_type == 5 {
+                        self.retail_grand_prix_trophies(i64::from(user_id)).await
+                    } else {
+                        Vec::new()
+                    };
                     self.send(
                         framed,
                         &UserGrandPrixTrophiesInfoResponse {
                             request_type,
                             user_id,
+                            trophies,
                         },
                     )
                     .await?;
@@ -7813,11 +7822,16 @@ where
         // Every finisher gets the event's rewards; the rank's follow when its row exists, the
         // table holding one per paid rank, best first (`grand_prix.cpp:1733-1820`).
         let rank_rewards = self.catalog.grand_prix_rank_rewards(field.event.link);
-        let rank_items = usize::try_from(position - 1)
+        let rank_reward = usize::try_from(position - 1)
             .ok()
-            .and_then(|index| rank_rewards.get(index))
+            .and_then(|index| rank_rewards.get(index));
+        let rank_items = rank_reward
             .map(|reward| reward.items.clone())
             .unwrap_or_default();
+        // The rank's trophy (`GrandPrix::sendTrofel`, `grand_prix.cpp:1623-1716`).
+        let trophy = rank_reward
+            .map(|reward| reward.trophy)
+            .filter(|trophy| *trophy != 0);
         let rewards = field
             .event
             .rewards
@@ -7839,6 +7853,7 @@ where
                 event_link: field.event.link,
                 position,
                 rewards,
+                trophy,
             })
             .await
         {
@@ -7854,6 +7869,30 @@ where
             rewards = recorded.granted.len(),
             "retail Grand Prix finished"
         );
+        // The trophy comes before the rewards, as SuperSS sends it (`grand_prix.cpp:1574-1578`):
+        // `0x025C` names it and a `0x0216` shows the count.
+        if let Some(won) = recorded.trophy {
+            self.send(
+                framed,
+                &RetailGrandPrixTrophyWon {
+                    trophy_type_id: won.trophy.type_id,
+                },
+            )
+            .await?;
+            self.send(
+                framed,
+                &RetailClubItemsUpdate {
+                    unix_time: unix_seconds(self.clock.now()),
+                    entries: vec![RetailClubItemEntry::Item {
+                        type_id: won.trophy.type_id,
+                        id: u32::try_from(won.trophy.id).unwrap_or(0),
+                        before: won.quantity_before,
+                        after: won.trophy.quantity,
+                    }],
+                },
+            )
+            .await?;
+        }
         if !recorded.granted.is_empty() {
             self.send(
                 framed,
@@ -7884,6 +7923,25 @@ where
             .await?;
         }
         Ok(())
+    }
+
+    /// A player's Grand Prix trophies as the client lists them; none when unreadable.
+    async fn retail_grand_prix_trophies(&self, account_id: i64) -> Vec<RetailGrandPrixTrophy> {
+        let Ok(account_id) = AccountId::new(account_id) else {
+            return Vec::new();
+        };
+        self.repository
+            .load_grand_prix_trophies(account_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .take(pangya_protocol::MAX_GRAND_PRIX_TROPHIES)
+            .map(|trophy| RetailGrandPrixTrophy {
+                id: u32::try_from(trophy.id).unwrap_or(0),
+                type_id: trophy.type_id,
+                quantity: trophy.quantity,
+            })
+            .collect()
     }
 
     /// The Grand Prix the connection's room runs, if it is one.
@@ -16865,7 +16923,24 @@ where
                 points: snapshot.profile.points,
             },
         )
-        .await
+        .await?;
+        // The player's own Grand Prix trophies (`0x025D`), after the balances, as SuperSS sends
+        // them (`login_task.cpp:182-198`). Every trophy this server awards belongs to the
+        // current season; a player with none is sent nothing.
+        let trophies = self
+            .retail_grand_prix_trophies(snapshot.account.id.get())
+            .await;
+        if !trophies.is_empty() {
+            self.send(
+                framed,
+                &RetailGrandPrixTrophyList {
+                    season: 5,
+                    trophies,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Sends one rostered container as its chunk sequence.

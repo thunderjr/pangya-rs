@@ -6103,6 +6103,28 @@ pub struct GrandPrixFinish {
     pub position: u32,
     /// Rewards to pay: definition and quantity.
     pub rewards: Vec<(ItemDefinition, u32)>,
+    /// The trophy this finishing rank wins (`GrandPrixRankReward.iff` `trophy_typeid`), if any.
+    pub trophy: Option<u32>,
+}
+
+/// One kind of Grand Prix trophy a player holds (SuperSS-Dev `TrofelEspecialInfo`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrandPrixTrophy {
+    /// The stored row, which the client shows as the trophy's slot.
+    pub id: i64,
+    /// Trophy catalog id.
+    pub type_id: u32,
+    /// How many the player has won.
+    pub quantity: u32,
+}
+
+/// A Grand Prix trophy just won.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrandPrixTrophyWon {
+    /// The trophy row after the win.
+    pub trophy: GrandPrixTrophy,
+    /// How many the player had before.
+    pub quantity_before: u32,
 }
 
 /// What recording a Grand Prix finish changed.
@@ -6112,6 +6134,8 @@ pub struct GrandPrixFinishRecorded {
     pub clear_improved: bool,
     /// The rewards paid, empty on a replay.
     pub granted: Vec<MailClaimedItem>,
+    /// The trophy won, `None` on a replay or for a rank without one.
+    pub trophy: Option<GrandPrixTrophyWon>,
 }
 
 /// An active account a retail gift may be addressed to.
@@ -7009,6 +7033,14 @@ pub trait PlayerRepository: Send + Sync {
         &self,
         _account_id: AccountId,
     ) -> RepositoryFuture<'_, Result<Vec<(u32, u32)>, RepositoryError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// Loads the Grand Prix trophies a player has won, ordered by row.
+    fn load_grand_prix_trophies(
+        &self,
+        _account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<GrandPrixTrophy>, RepositoryError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 

@@ -3227,6 +3227,31 @@ impl PlayerRepository for PgRepository {
         }))
     }
 
+    fn load_grand_prix_trophies(
+        &self,
+        account_id: AccountId,
+    ) -> RepositoryFuture<'_, Result<Vec<pangya_domain::GrandPrixTrophy>, RepositoryError>> {
+        Box::pin(self.observed(async move {
+            sqlx::query_as::<_, (i64, i64, i32)>(
+                "SELECT id, trophy_type_id, quantity FROM grand_prix_trophies \
+                 WHERE account_id = $1 ORDER BY id",
+            )
+            .bind(account_id.get())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(repository_db_error)?
+            .into_iter()
+            .map(|(id, type_id, quantity)| {
+                Ok(pangya_domain::GrandPrixTrophy {
+                    id,
+                    type_id: u32::try_from(type_id).map_err(|_| RepositoryError::CorruptData)?,
+                    quantity: u32::try_from(quantity).map_err(|_| RepositoryError::CorruptData)?,
+                })
+            })
+            .collect()
+        }))
+    }
+
     fn record_grand_prix_finish(
         &self,
         finish: pangya_domain::GrandPrixFinish,
@@ -3287,6 +3312,45 @@ impl PlayerRepository for PgRepository {
                     .await?,
                 );
             }
+            // The rank's trophy is kept apart from the inventory, one row per kind with a count,
+            // as SuperSS keeps its Grand Prix trophies (`item_manager.cpp:2009-2052`).
+            let trophy = match finish.trophy.filter(|type_id| *type_id != 0) {
+                None => None,
+                Some(type_id) => {
+                    let (id, quantity): (i64, i32) = sqlx::query_as(
+                        "INSERT INTO grand_prix_trophies (account_id, trophy_type_id, quantity) \
+                         VALUES ($1, $2, 1) \
+                         ON CONFLICT (account_id, trophy_type_id) DO UPDATE \
+                         SET quantity = grand_prix_trophies.quantity + 1, updated_at = now() \
+                         RETURNING id, quantity",
+                    )
+                    .bind(finish.account_id.get())
+                    .bind(i64::from(type_id))
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                    sqlx::query(
+                        "UPDATE grand_prix_finishes SET trophy_type_id = $3 \
+                         WHERE match_id = $1 AND account_id = $2",
+                    )
+                    .bind(finish.match_id.get())
+                    .bind(finish.account_id.get())
+                    .bind(i64::from(type_id))
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(repository_db_error)?;
+                    let quantity =
+                        u32::try_from(quantity).map_err(|_| RepositoryError::CorruptData)?;
+                    Some(pangya_domain::GrandPrixTrophyWon {
+                        trophy: pangya_domain::GrandPrixTrophy {
+                            id,
+                            type_id,
+                            quantity,
+                        },
+                        quantity_before: quantity - 1,
+                    })
+                }
+            };
             let clear_improved = sqlx::query(
                 "INSERT INTO grand_prix_clears (account_id, event_link, best_position) \
                  VALUES ($1, $2, $3) \
@@ -3306,6 +3370,7 @@ impl PlayerRepository for PgRepository {
             Ok(pangya_domain::GrandPrixFinishRecorded {
                 clear_improved,
                 granted,
+                trophy,
             })
         }))
     }
