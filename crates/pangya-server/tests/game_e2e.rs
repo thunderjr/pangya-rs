@@ -7513,6 +7513,34 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
         (0x004b, &1_u32.to_le_bytes()[..])
     );
 
+    // Switching back, then sending the earlier change again as a new frame, applies it. The
+    // operation id is scoped to the connection and frame, not just the body: a body-only key
+    // replayed a stale ledger row from an earlier session and closed the connection.
+    let lobby_character = |id: i64| {
+        let mut body = vec![4];
+        body.extend_from_slice(&u32::try_from(id).expect("character").to_le_bytes());
+        body
+    };
+    for (salt, target) in [(4, owner_character), (9, owner_alt_character)] {
+        send_packet(&mut host, host_key, salt, 0x000b, &lobby_character(target)).await;
+        let mut current = 0;
+        for _ in 0..100 {
+            current = sqlx::query_scalar::<_, i64>(
+                "SELECT character_id FROM equipment_sets WHERE account_id = $1",
+            )
+            .bind(owner.account.id.get())
+            .fetch_one(&pool)
+            .await
+            .expect("lobby projection");
+            if current == target {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(current, target, "lobby change to {target} applies");
+    }
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(300)).await;
+
     let mut create = PacketWriter::default();
     create.u8(0);
     create.u32_le(30_000);
@@ -7602,7 +7630,9 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
     );
     assert_eq!(receive_packet(&mut host, host_key).await.0, 0x0048);
     assert_eq!(receive_packet(&mut visitor, visitor_key).await.0, 0x0048);
-    send_packet(&mut host, host_key, 8, 0x000c, &room_change).await;
+    // A transport retry of the earlier room change (same salt, same body) replays its durable
+    // operation silently. A new frame with the same body would apply again.
+    send_packet(&mut host, host_key, 5, 0x000c, &room_change).await;
     assert!(
         drain_frames(&mut host, host_key, Duration::from_millis(150))
             .await
@@ -7619,7 +7649,7 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
             .fetch_one(&pool)
             .await
             .expect("room replay version"),
-        4
+        6
     );
 
     // A later census must rebuild the member's character projection from the committed
