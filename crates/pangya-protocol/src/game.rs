@@ -824,7 +824,8 @@ pub fn is_retail_explicit_social_refusal(opcode: u16) -> bool {
 /// power shot (`0x0015`), club (`0x0016`), item use (`0x0017`), comet relief (`0x0019`) and pause
 /// (`0x0030`) and relays them to every participant (see `us852_match_relay.rs`), and validates
 /// the meter input (`0x0014`) and the aiming-arrow sequence (`0x0042`), which no reference
-/// answers. In Practice comet relief is answered to the player alone. The rest are accepted
+/// answers. In Practice comet relief is answered to the player alone, and item use is debited
+/// and announced to the player alone. The rest are accepted
 /// without a reply because no reference answers them. None of them changes a stroke, a turn,
 /// or a score.
 ///

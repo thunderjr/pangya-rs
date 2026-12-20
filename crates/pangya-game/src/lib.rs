@@ -9418,6 +9418,11 @@ where
             }
             return Ok(state);
         }
+        if state == GameState::InMatch && opcode == RetailItemUseRequest::OPCODE {
+            self.handle_solo_item_use(framed, identity, shots, match_context, payload)
+                .await?;
+            return Ok(state);
+        }
         if opcode == RetailMatchStatisticsReport::OPCODE {
             // SuperSS takes the master's artifact mana as their game finishes
             // (`GAME/game.cpp:1597-1620`), whichever kind of game it was.
@@ -10310,8 +10315,11 @@ where
                 if !self.admit_retail_stroke_shot(shots) {
                     return Ok(true);
                 }
+                let Some(match_id) = match_context.stroke.map(|stroke| stroke.match_id) else {
+                    return Ok(true);
+                };
                 let Some((seed, entry)) = self
-                    .debit_retail_item_use(identity, match_context, request.item_type_id)
+                    .debit_retail_item_use(identity, match_context, match_id, request.item_type_id)
                     .await?
                 else {
                     return Ok(true);
@@ -10884,11 +10892,9 @@ where
         &self,
         identity: &RoomIdentity,
         match_context: &mut ConnectionMatchContext,
+        match_id: MatchId,
         item_type_id: u32,
     ) -> Result<Option<(u32, RetailClubItemEntry)>, GameRuntimeError> {
-        let Some(stroke) = match_context.stroke else {
-            return Ok(None);
-        };
         let Some(economy) = self.config.economy else {
             tracing::debug!(stage = "economy_disabled", "retail item use refused");
             return Ok(None);
@@ -10914,7 +10920,7 @@ where
             );
             return Ok(None);
         };
-        let used = match_context.item_uses.used(stroke.match_id, item_type_id);
+        let used = match_context.item_uses.used(match_id, item_type_id);
         let snapshot = timeout(
             economy.command_timeout,
             self.repository.load_player_snapshot(account_id),
@@ -10933,8 +10939,7 @@ where
         let Some(definition) = self.catalog.item_definition(item.item_type_id).copied() else {
             return Ok(None);
         };
-        let operation_id =
-            retail_item_use_operation_id(account_id, stroke.match_id, item_type_id, used);
+        let operation_id = retail_item_use_operation_id(account_id, match_id, item_type_id, used);
         let consumed = timeout(
             economy.command_timeout,
             self.repository.consume_one(ConsumeItem {
@@ -11027,6 +11032,66 @@ where
     }
 
     /// Applies the shared shot rate window, reporting a refusal the same way the solo path does.
+    /// Uses one equipped consumable in a solo card (Practice, and the other solo modes): the
+    /// same debit, `0x0216` delta and item-bar slot clear as a stroke match, then the `0x005A`
+    /// announcement to the player alone. SuperSS's Practice is a `TourneyBase`, whose
+    /// `requestUseActiveItem` checks the item is owned and equipped and answers `0x005A` with a
+    /// failure seed (`Game Server/GAME/tourney_base.cpp:688-765`). A use that is refused, or a
+    /// body that does not decode, is dropped without a reply, as in a stroke match.
+    async fn handle_solo_item_use(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        identity: &RoomIdentity,
+        shots: &mut LocalRateWindow,
+        match_context: &mut ConnectionMatchContext,
+        payload: &[u8],
+    ) -> Result<(), GameRuntimeError> {
+        let Ok(request) = decode_packet_payload::<RetailItemUseRequest>(
+            payload,
+            &CompatibilityProfile::US_852,
+            ServiceKind::Game,
+        ) else {
+            tracing::debug!("malformed solo item use dropped");
+            return Ok(());
+        };
+        let Some(solo) = self.config.solo_practice else {
+            return Ok(());
+        };
+        if !shots.admit_count(solo.shot_packets_per_window) {
+            self.observer
+                .rate_limited(GameRateClass::ShotPacketsConnection);
+            return Ok(());
+        }
+        let Some((match_id, _)) = match_context.treasure_match else {
+            return Ok(());
+        };
+        let Some((seed, entry)) = self
+            .debit_retail_item_use(identity, match_context, match_id, request.item_type_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.live_board
+            .item_used(identity.account_id, self.clock.now(), request.item_type_id);
+        self.send(
+            framed,
+            &RetailClubItemsUpdate {
+                unix_time: unix_seconds(self.clock.now()),
+                entries: vec![entry],
+            },
+        )
+        .await?;
+        self.send(
+            framed,
+            &RetailItemUseAnnounce {
+                item_type_id: request.item_type_id,
+                seed,
+                connection_id: u32::try_from(identity.connection_id.get()).unwrap_or_default(),
+            },
+        )
+        .await
+    }
+
     fn admit_retail_stroke_shot(&self, shots: &mut LocalRateWindow) -> bool {
         let Some(stroke) = self.config.stroke_two else {
             return false;

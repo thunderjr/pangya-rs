@@ -8938,6 +8938,261 @@ async fn game_retail_match_plays_and_settles_one_hole(pool: PgPool) {
     assert!(task.await.expect("join").is_ok());
 }
 
+/// Item use in solo Practice: an owned, equipped consumable is debited, the user gets its
+/// `0x0216` line and the `0x005A` announcement (SuperSS `TourneyBase::requestUseActiveItem`,
+/// `GAME/tourney_base.cpp:688-765`), the item leaves its slot, a use beyond the equipped count
+/// is refused in silence, and the next shot lists the item on the live board.
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn game_retail_practice_item_use_is_debited_announced_and_reaches_the_live_board(
+    pool: PgPool,
+) {
+    let catalog = economy_catalog();
+    let course = catalog
+        .course_plan(CourseId::new(7).expect("course ID"), 3, 0)
+        .expect("three-hole course");
+    let account = create_account(&pool, "PracticeItem", 1, 0x1000_0000).await;
+    // Two of consumable 0x1a000001 owned, one of them equipped: one use this card.
+    let consumable: i64 = sqlx::query_scalar(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 0x1a000001, 'e2e.practice.item', 2, 'consumable') RETURNING id",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("consumable");
+    sqlx::query(
+        "INSERT INTO player_equipment_slots (account_id, slot_family, slot_index, inventory_item_id, item_type_id) \
+         VALUES ($1, 'consumable', 0, $2, 0x1a000001)",
+    )
+    .bind(account.account.id.get())
+    .bind(consumable)
+    .execute(&pool)
+    .await
+    .expect("equip consumable");
+    let board = pangya_domain::LiveBoard::default();
+    let service = Arc::new(
+        GameService::new(
+            Arc::new(PgRepository::new(pool.clone())),
+            catalog.clone(),
+            GameRuntimeConfig {
+                channel_id: 1,
+                advertised_channel_ids: vec![1],
+                unknown_opcode_policy: UnknownOpcodePolicy::Disconnect,
+                limits: GameRuntimeLimits {
+                    packets_per_window: 200,
+                    ..GameRuntimeLimits::default()
+                },
+                solo_practice: Some(SoloRuntimeConfig {
+                    course,
+                    catalog_fingerprint: catalog.fingerprint(),
+                    loading_timeout: Duration::from_secs(30),
+                    commit_timeout: Duration::from_secs(2),
+                    max_strokes: 10,
+                    startup_recovery_limit: IncompleteMatchAbortLimit::new(100)
+                        .expect("recovery limit"),
+                    shot_packets_per_window: 80,
+                }),
+                stroke_two: None,
+                economy: Some(default_economy()),
+                login_bonus: None,
+                retail_bootstrap: true,
+                retail_rewards: None,
+                allow_solo_tourney: false,
+            },
+            Arc::new(M2Metrics::default()),
+        )
+        .expect("retail match service")
+        .with_live_board(board.clone()),
+    );
+    let (address, shutdown, task) = start_service(service).await;
+    let token = issue_token(
+        &pool,
+        account.account.id,
+        SystemTime::now(),
+        ServiceKind::Game,
+    )
+    .await;
+    let (mut stream, key) = connect_game_retail(address).await;
+    send_typed(
+        &mut stream,
+        key,
+        1,
+        &pangya_protocol::RetailGameAuth {
+            username: b"PracticeItem".to_vec(),
+            user_id: u32::try_from(account.account.id.get()).expect("user id"),
+            login_key: zeroize::Zeroizing::new(token.into_bytes()),
+            client_version: pangya_protocol::US852_SERVER_VERSION.to_vec(),
+            session_key: zeroize::Zeroizing::new(Vec::new()),
+        },
+    )
+    .await;
+    for _ in 0..RETAIL_BOOTSTRAP_FRAMES {
+        let _ = receive_packet(&mut stream, key).await;
+    }
+    // Retail sends the one-byte sub-server ID for channel entry, and gets two frames back.
+    send_packet(&mut stream, key, 2, 4, &[1]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x004e);
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x01f6);
+
+    let (character_id, clubset_id, ball_type_id): (i64, i64, i64) = sqlx::query_as(
+        "SELECT character_id, COALESCE(club_item_id, 0), 0::bigint \
+         FROM equipment_sets WHERE account_id = $1",
+    )
+    .bind(account.account.id.get())
+    .fetch_one(&pool)
+    .await
+    .expect("equipped practice items");
+
+    // Create a one-player Practice room, then start it with the TC_ALL equipment submission the
+    // retail Practice UI sends instead of enabling the ordinary Start button.
+    let mut writer = pangya_protocol::PacketWriter::default();
+    writer.u8(0);
+    writer.u32_le(30_000);
+    writer.u32_le(600_000);
+    writer.u8(1);
+    writer.u8(0x13);
+    writer.u8(3);
+    writer.u8(1);
+    writer.bytes(&[0; 5]);
+    writer.pstring(b"Three Holes", 64).expect("name");
+    writer.pstring(b"", 64).expect("password");
+    send_packet(&mut stream, key, 3, 0x0008, &writer.into_inner()).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0049,
+        "room created"
+    );
+    let _census = receive_packet(&mut stream, key).await;
+
+    // Start match: the client receives the pre-match framing, then the roster and the plan.
+    // Weather and wind are not among them; upstream withholds both until every player has
+    // reported its hole loaded, and a retail client crashes mid-load when told early.
+    let mut practice_start = pangya_protocol::PacketWriter::default();
+    practice_start.u8(7);
+    practice_start.u32_le(u32::try_from(character_id).expect("character id"));
+    practice_start.u32_le(0);
+    practice_start.u32_le(u32::try_from(clubset_id).expect("clubset id"));
+    practice_start.u32_le(u32::try_from(ball_type_id).expect("ball type id"));
+    send_packet(&mut stream, key, 4, 0x000c, &practice_start.into_inner()).await;
+    for expected in [0x0230_u16, 0x0231, 0x0077] {
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            expected,
+            "match framing"
+        );
+    }
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0076,
+        "match start"
+    );
+    // The player's own statistics, which both reference servers send between the roster and
+    // the plan and which the client waits on before it finishes building the hole.
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0045,
+        "player statistics"
+    );
+    let (opcode, info) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0052, "match plan");
+    // Four header bytes, three u32 fields, eighteen holes, the seed, then eighteen collectible
+    // counts. Both eighteens are fixed-width: the client reads each array by its own size, not
+    // by how many holes the match actually has.
+    assert_eq!(info.len(), 4 + 12 + 18 * 7 + 4 + 18);
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x016a,
+        "mascot seed"
+    );
+    // The census modification that closes the start sequence.
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0048,
+        "start-of-match census update"
+    );
+
+    // Loading finished releases the withheld weather and wind, moves the hole into play, and
+    // hands the player the turn.
+    send_packet(&mut stream, key, 5, 0x0011, &[]).await;
+    assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
+    let (opcode, wind) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x005b, "wind");
+    // The strength byte is zero-based, shown as `strength + 1` metres, and a default room
+    // draws `0..=8` (SuperSS-Dev `GAME/course.cpp:35`, `:128-151`; `versus_base.cpp:360`).
+    assert!(wind.first().is_some_and(|&strength| strength <= 8));
+    let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0053, "hole intro");
+    let connection_id = u32::from_le_bytes(
+        hole_intro[..4]
+            .try_into()
+            .expect("hole intro connection ID"),
+    );
+    // `0x0053` names the opening player itself, so no `0x0063` follows it — the three rate
+    // tables do. A `0x0063` here reaches a client whose per-player scene objects do not exist
+    // yet, and it dies dereferencing one.
+    for _ in 0..3 {
+        assert_eq!(
+            receive_packet(&mut stream, key).await.0,
+            0x0115,
+            "hole rate table"
+        );
+    }
+
+    send_packet(&mut stream, key, 6, 0x0017, &0x1a00_0001_u32.to_le_bytes()).await;
+    let (opcode, update) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x0216, "the stack update comes first");
+    let line = &update[8..];
+    assert_eq!(&line[1..5], &0x1a00_0001_u32.to_le_bytes());
+    assert_eq!(
+        &line[13..21],
+        &[2, 0, 0, 0, 1, 0, 0, 0],
+        "two before, one after"
+    );
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x005a);
+    assert_eq!(&body[..4], &0x1a00_0001_u32.to_le_bytes());
+    assert_eq!(&body[8..], &connection_id.to_le_bytes());
+    let remaining: i64 = sqlx::query_scalar("SELECT quantity FROM inventory_items WHERE id = $1")
+        .bind(consumable)
+        .fetch_one(&pool)
+        .await
+        .expect("debited consumable");
+    assert_eq!(remaining, 1, "the use is debited durably");
+    let slots: Vec<i64> = sqlx::query_scalar(
+        "SELECT item_type_id FROM player_equipment_slots \
+         WHERE account_id = $1 AND slot_family = 'consumable'",
+    )
+    .bind(account.account.id.get())
+    .fetch_all(&pool)
+    .await
+    .expect("item bar");
+    assert!(!slots.contains(&0x1a00_0001), "the used item left its slot");
+
+    // A second use has no equipped slot left: refused without a reply, and the session lives.
+    send_packet(&mut stream, key, 7, 0x0017, &0x1a00_0001_u32.to_le_bytes()).await;
+    let mut init_shot = vec![0, 0];
+    init_shot.extend_from_slice(&[0xaa; 77]);
+    send_packet(&mut stream, key, 8, 0x0012, &init_shot).await;
+    assert_eq!(
+        receive_packet(&mut stream, key).await.0,
+        0x0055,
+        "the shot barrier, with no reply to the refused use before it"
+    );
+    let shot = board
+        .get(account.account.id)
+        .and_then(|hole| hole.last_shot)
+        .expect("last shot");
+    assert_eq!(
+        shot.items.expect("items").as_slice(),
+        &[0x1a00_0001],
+        "the shot lists the item used for it"
+    );
+
+    drop(stream);
+    shutdown.cancel();
+    assert!(task.await.expect("join").is_ok());
+}
+
 #[sqlx::test(migrator = "MIGRATOR")]
 async fn game_retail_practice_waits_for_each_hole_load_before_introducing_it(pool: PgPool) {
     let catalog = economy_catalog();
