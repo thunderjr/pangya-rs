@@ -18237,7 +18237,9 @@ pub(crate) fn retail_packs(pack_units: u32, quantity: u32) -> Option<(u32, u32)>
     if pack_units <= 1 {
         return Some((quantity, 1));
     }
-    quantity.is_multiple_of(pack_units).then_some((quantity / pack_units, pack_units))
+    quantity
+        .is_multiple_of(pack_units)
+        .then_some((quantity / pack_units, pack_units))
 }
 
 /// Derives a stable economy operation key for one retail purchase line.
