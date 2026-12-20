@@ -9205,6 +9205,16 @@ async fn game_retail_practice_item_use_is_debited_announced_and_reaches_the_live
 
     // Loading finished releases the withheld weather and wind, moves the hole into play, and
     // hands the player the turn.
+    // The client reports the hole it loaded (0x001a) before it finishes loading. A solo card
+    // has no stroke aggregate, but the live board still takes its number, par, tee and pin:
+    // the calculator reads its distance from them.
+    let mut hole_info = vec![1_u8];
+    hole_info.extend_from_slice(&[0; 8]);
+    hole_info.push(4);
+    for axis in [10.0_f32, 20.0, 110.0, 220.0] {
+        hole_info.extend_from_slice(&axis.to_le_bytes());
+    }
+    send_packet(&mut stream, key, 4, 0x001a, &hole_info).await;
     send_packet(&mut stream, key, 5, 0x0011, &[]).await;
     assert_eq!(receive_packet(&mut stream, key).await.0, 0x009e, "weather");
     let (opcode, wind) = receive_packet(&mut stream, key).await;
@@ -9214,6 +9224,17 @@ async fn game_retail_practice_item_use_is_debited_announced_and_reaches_the_live
     assert!(wind.first().is_some_and(|&strength| strength <= 8));
     let (opcode, hole_intro) = receive_packet(&mut stream, key).await;
     assert_eq!(opcode, 0x0053, "hole intro");
+    let live = board.get(account.account.id).expect("live hole");
+    assert_eq!(
+        (live.hole, live.par),
+        (Some(1), Some(4)),
+        "solo hole info reaches the board"
+    );
+    assert_eq!(
+        live.pin.map(|pin| (pin.x, pin.z)),
+        Some((110.0, 220.0)),
+        "solo pin reaches the board"
+    );
     let connection_id = u32::from_le_bytes(
         hole_intro[..4]
             .try_into()
@@ -9229,6 +9250,29 @@ async fn game_retail_practice_item_use_is_debited_announced_and_reaches_the_live
             "hole rate table"
         );
     }
+
+    // A Time Booster (0x0065, the speed as f32) is refused silently while the player owns
+    // none, and answered with 0x00c7 {speed, player} once one is in the inventory.
+    send_packet(&mut stream, key, 4, 0x0065, &2.0_f32.to_le_bytes()).await;
+    assert!(
+        drain_available(&mut stream, key, Duration::from_millis(250))
+            .await
+            .is_empty(),
+        "no booster, no 0x00c7"
+    );
+    sqlx::query(
+        "INSERT INTO inventory_items (account_id, item_type_id, starter_key, quantity, inventory_class) \
+         VALUES ($1, 0x1a000011, 'e2e.practice.booster', 3, 'consumable')",
+    )
+    .bind(account.account.id.get())
+    .execute(&pool)
+    .await
+    .expect("time booster");
+    send_packet(&mut stream, key, 5, 0x0065, &2.0_f32.to_le_bytes()).await;
+    let (opcode, body) = receive_packet(&mut stream, key).await;
+    assert_eq!(opcode, 0x00c7, "the booster is active");
+    assert_eq!(&body[..4], &2.0_f32.to_le_bytes());
+    assert_eq!(&body[4..], &connection_id.to_le_bytes());
 
     send_packet(&mut stream, key, 6, 0x0017, &0x1a00_0001_u32.to_le_bytes()).await;
     let (opcode, update) = receive_packet(&mut stream, key).await;
