@@ -259,6 +259,57 @@ struct CharacterBody {
     rings: [u32; RING_SLOTS],
     /// Card catalog ids in slots 1-12.
     cards: [u32; CHARACTER_CARD_SLOTS],
+    /// Whether each of slots 1-12 takes a card with these parts worn, and which parts open it.
+    card_slots: Vec<CardSlotState>,
+}
+
+/// One card slot as the game sees it with a given set of worn parts.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct CardSlotState {
+    slot: u8,
+    /// `character` (1-4), `caddie` (5-8) or `npc` (9-12).
+    kind: &'static str,
+    /// Whether the game lets a card in. Only slot 7 can be closed: it needs a worn part whose
+    /// `Part.iff` caddie count is non-zero.
+    open: bool,
+    /// Worn parts that open this slot.
+    opened_by: Vec<u32>,
+    /// In game this slot takes a card only with the Club Patcher (SuperSS
+    /// `GAME/channel.cpp:7778-7847`); the builder does not need one.
+    needs_patcher: bool,
+}
+
+/// The twelve card slots with these parts worn, by the rule the game applies
+/// (`PartCardSlots::opens`). Each part is `(catalog id, owned row id)`.
+pub(crate) fn card_slot_states(catalog: &Catalog, parts: &[(u32, u32)]) -> Vec<CardSlotState> {
+    let worn = catalog.worn_card_slots(parts.iter().copied());
+    let caddie_openers: Vec<u32> = parts
+        .iter()
+        .filter(|(type_id, uid)| *type_id != 0 && *uid != 0)
+        .filter(|(type_id, _)| {
+            catalog
+                .part_card_slots(ItemTypeId::new(*type_id))
+                .is_some_and(|slots| slots.caddie > 0)
+        })
+        .map(|(type_id, _)| *type_id)
+        .collect();
+    (1..=12_u8)
+        .map(|slot| CardSlotState {
+            slot,
+            kind: match slot {
+                1..=4 => "character",
+                5..=8 => "caddie",
+                _ => "npc",
+            },
+            open: worn.opens(slot),
+            opened_by: if slot == pangya_data::THIRD_CADDIE_CARD_SLOT {
+                caddie_openers.clone()
+            } else {
+                Vec::new()
+            },
+            needs_patcher: matches!(slot, 4 | 8),
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -307,7 +358,8 @@ async fn builder_body(state: &AdminState, account: AccountId) -> Result<BuilderB
     let clubs = players.load_club_sets(account).await?;
     let mut characters = Vec::with_capacity(snapshot.characters.len());
     for character in &snapshot.characters {
-        let (parts, _) = players.load_character_parts(account, character.id).await?;
+        let (parts, part_uids) = players.load_character_parts(account, character.id).await?;
+        let worn: Vec<(u32, u32)> = parts.into_iter().zip(part_uids).collect();
         let rings = players
             .load_character_aux_parts(account, character.id)
             .await?;
@@ -323,6 +375,7 @@ async fn builder_body(state: &AdminState, account: AccountId) -> Result<BuilderB
             parts,
             rings,
             cards: character.progress.cards,
+            card_slots: card_slot_states(catalog, &worn),
         });
     }
     let club_sets = snapshot
@@ -795,6 +848,15 @@ pub(crate) async fn set_character(
             Pick::Grant(definition) => part_grants.push((slot, definition)),
         }
     }
+    // A card newly placed in a closed slot is refused, as the game refuses it. One already there
+    // stays: the game does not take a card out when the part that opened its slot comes off.
+    let worn = catalog.worn_card_slots(part_types.iter().map(|type_id| (*type_id, 1)));
+    for (index, card) in body.cards.iter().enumerate() {
+        let slot = u8::try_from(index + 1).unwrap_or(u8::MAX);
+        if *card != 0 && *card != character.progress.cards[index] && !worn.opens(slot) {
+            return Err(AdminError::BadRequest("card_slot_locked"));
+        }
+    }
     let ring_grants: Vec<_> = ring_definitions
         .into_iter()
         .filter(|definition| matches!(pick(&snapshot, *definition, None), Pick::Grant(_)))
@@ -1009,7 +1071,7 @@ pub(crate) async fn preview(
     _operator: Operator,
     Path(id): Path<i64>,
     Json(body): Json<PreviewBody>,
-) -> Result<Json<DerivedBody>, AdminError> {
+) -> Result<Json<PreviewResult>, AdminError> {
     let account = account_id(id)?;
     let Game { players, catalog } = game(&state)?;
     let snapshot = players.load_player_snapshot(account).await?;
@@ -1052,7 +1114,28 @@ pub(crate) async fn preview(
         mascot: body.mascot_type_id,
         special_cards,
     };
-    Ok(Json(derive(Some(catalog), &inputs)))
+    let card_slots = inputs.character.as_ref().map(|character| {
+        let worn: Vec<(u32, u32)> = character
+            .part_type_ids
+            .iter()
+            .copied()
+            .zip(character.part_uids)
+            .collect();
+        card_slot_states(catalog, &worn)
+    });
+    Ok(Json(PreviewResult {
+        derived: derive(Some(catalog), &inputs),
+        card_slots,
+    }))
+}
+
+/// The preview: the loadout totals, and the card slots the draft's parts leave open.
+#[derive(Serialize)]
+pub(crate) struct PreviewResult {
+    #[serde(flatten)]
+    derived: DerivedBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card_slots: Option<Vec<CardSlotState>>,
 }
 
 #[cfg(test)]

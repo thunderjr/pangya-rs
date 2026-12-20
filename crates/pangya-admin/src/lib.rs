@@ -54,6 +54,7 @@ mod builder;
 mod card_slots;
 mod catalog;
 mod inventory;
+mod item_details;
 mod live;
 mod loadout;
 mod preview;

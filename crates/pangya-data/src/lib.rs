@@ -160,6 +160,30 @@ pub struct PartCardSlots {
     pub npc: u16,
 }
 
+/// The one card slot a worn part has to open: the third caddie slot (SuperSS
+/// `isEquipedPartSlotThirdCaddieCardSlot`, `Projeto IOCP/TYPE/pangya_st.h:638-648`, checked at
+/// `GAME/channel.cpp:7783`). Every other slot is always open. No reference server reads the
+/// character and NPC counts, so they open nothing here either.
+pub const THIRD_CADDIE_CARD_SLOT: u8 = 7;
+
+impl PartCardSlots {
+    /// Whether card slot `slot` (1-12) is open while parts summing to `self` are worn.
+    #[must_use]
+    pub const fn opens(self, slot: u8) -> bool {
+        slot != THIRD_CADDIE_CARD_SLOT || self.caddie > 0
+    }
+
+    /// Adds one more worn part's counts.
+    #[must_use]
+    pub const fn plus(self, other: Self) -> Self {
+        Self {
+            character: self.character.saturating_add(other.character),
+            caddie: self.caddie.saturating_add(other.caddie),
+            npc: self.npc.saturating_add(other.npc),
+        }
+    }
+}
+
 /// Record width of the older base `Part.iff`.
 pub const CLIENT_PART_RECORD_BYTES: usize = 524;
 /// Byte offset of `slot[5]` in the PAK `Part.iff`'s 544-byte records.
@@ -1518,6 +1542,18 @@ impl Catalog {
             caddie: word(2),
             npc: word(4),
         })
+    }
+
+    /// Card slots a character's worn parts open, summed per kind. Each item is a part's catalog
+    /// id and its owned row id; a part counts only as an owned row, as SuperSS's
+    /// `parts_id[i] != 0` test requires (`Projeto IOCP/TYPE/pangya_st.h:642-645`).
+    #[must_use]
+    pub fn worn_card_slots(&self, parts: impl IntoIterator<Item = (u32, u32)>) -> PartCardSlots {
+        parts
+            .into_iter()
+            .filter(|(type_id, uid)| *type_id != 0 && *uid != 0)
+            .filter_map(|(type_id, _)| self.part_card_slots(ItemTypeId::new(type_id)))
+            .fold(PartCardSlots::default(), PartCardSlots::plus)
     }
 
     /// Pang one rental of a part costs, for seven days; `None` when the part is not rentable.
