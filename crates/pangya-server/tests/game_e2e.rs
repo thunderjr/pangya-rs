@@ -11434,8 +11434,9 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         &mut tokens,
     )
     .await;
-    // The PacketDoc 0x000c shape is valid only in a room. Preserve the InChannel rejection
-    // while allowing the same body to become loading-time match traffic below.
+    // The PacketDoc 0x000c shape is valid only in a room. In the channel it is refused with
+    // SuperSS's `0x004b` error and the session stays up, while the same body still becomes
+    // loading-time match traffic below.
     // `pangbox--packetdoc` `gameservice/client/000c.ksy:24-80`.
     send_packet(
         &mut wrong_state_stream,
@@ -11445,7 +11446,11 @@ async fn game_retail_two_players_play_and_settle_full_card(pool: PgPool) {
         &[3, 0, 0, 0, 0],
     )
     .await;
-    assert_closed(&mut wrong_state_stream).await;
+    assert_eq!(
+        receive_packet(&mut wrong_state_stream, wrong_state_key).await,
+        (0x004b, 1_u32.to_le_bytes().to_vec()),
+        "a misplaced equipment change is refused, not fatal"
+    );
 
     let (mut host, host_key) =
         join_retail(&pool, address, owner.account.id, "PartyHost", &mut tokens).await;

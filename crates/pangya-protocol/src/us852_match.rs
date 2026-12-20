@@ -252,6 +252,9 @@ pub struct RetailMatchInfo {
     pub hole_mode: u8,
     /// Holes in this match.
     pub hole_count: u8,
+    /// The room's trophy (SuperSS `RoomInfo::trofel`): a tournament carries one, every other
+    /// mode sends zero.
+    pub trophy: u32,
     /// Per-shot timer in milliseconds.
     pub shot_timer_ms: u32,
     /// Whole-game timer in milliseconds.
@@ -260,6 +263,29 @@ pub struct RetailMatchInfo {
     pub holes: Vec<RetailHole>,
     /// Match-wide randomiser seed.
     pub random_seed: u32,
+}
+
+/// Server `0x0097`: the room's trophy changed. SuperSS `room::updateTrofel`
+/// (`GAME/room.cpp:5712-5750`) broadcasts it to the room whenever the members' levels move the
+/// trophy; a tournament room is never without one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailRoomTrophy {
+    /// The trophy's type id.
+    pub trophy: u32,
+}
+
+impl EncodePacket for RetailRoomTrophy {
+    const OPCODE: u16 = 0x0097;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.trophy);
+        Ok(())
+    }
 }
 
 /// Server `0x008d`: the time elapsed since the tournament began, in milliseconds. SuperSS
@@ -330,7 +356,7 @@ impl EncodePacket for RetailMatchInfo {
         writer.u8(self.room_ui_type);
         writer.u8(self.hole_mode);
         writer.u8(self.hole_count);
-        writer.u32_le(0); // trophy catalog id
+        writer.u32_le(self.trophy);
         writer.u32_le(self.shot_timer_ms);
         writer.u32_le(self.game_timer_ms);
         // Eighteen hole records, always, however few are played: the client reads the array by
@@ -1311,6 +1337,7 @@ mod tests {
     #[test]
     fn match_info_always_carries_eighteen_holes_and_collectible_counts() {
         let info = RetailMatchInfo {
+            trophy: 0,
             course: 7,
             room_ui_type: 0,
             hole_mode: 0,
@@ -1361,6 +1388,7 @@ mod tests {
     #[test]
     fn match_info_rejects_more_holes_than_a_course_has() {
         let info = RetailMatchInfo {
+            trophy: 0,
             course: 0,
             room_ui_type: 0,
             hole_mode: 0,
