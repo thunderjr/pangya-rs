@@ -1664,6 +1664,12 @@ where
         self.shop_overlay = overlay;
         self
     }
+    /// Whether `account` has a game connection on this service right now.
+    #[must_use]
+    pub fn is_online(&self, account: AccountId) -> bool {
+        self.active_accounts.contains(&account)
+    }
+
     /// Publishes each player's current hole on `board`, which a read-only operator endpoint
     /// reads.
     #[must_use]

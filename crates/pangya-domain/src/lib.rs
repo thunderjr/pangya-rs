@@ -4660,11 +4660,24 @@ pub trait AdminRepository: Send + Sync {
         item_type_id: ItemTypeId,
     ) -> RepositoryFuture<'_, Result<Character, AdminMutationError>>;
 
-    /// Replaces an account's equipment selection under optimistic concurrency.
-    fn set_equipment(
+    /// Sets one owned character's upgrade levels and mastery outright, returning it.
+    fn set_character_progress(
         &self,
-        request: AdminEquipmentUpdate,
-    ) -> RepositoryFuture<'_, Result<EquipmentSet, AdminMutationError>>;
+        request: AdminCharacterProgressUpdate,
+    ) -> RepositoryFuture<'_, Result<Character, AdminMutationError>>;
+
+    /// Sets one owned character's card slots in one transaction, moving cards between the
+    /// slots and the card inventory.
+    fn set_character_cards(
+        &self,
+        request: AdminCardSlotsUpdate,
+    ) -> RepositoryFuture<'_, Result<AdminCardSlotsResult, AdminMutationError>>;
+
+    /// Sets one owned club set's upgrades and workshop points outright, returning its progress.
+    fn set_club_progress(
+        &self,
+        request: AdminClubProgressUpdate,
+    ) -> RepositoryFuture<'_, Result<ClubSetProgress, AdminMutationError>>;
 
     /// Loads the current overlay snapshot and its revision.
     fn load_shop_overlay(&self) -> RepositoryFuture<'_, Result<ShopOverlay, RepositoryError>>;
@@ -4946,22 +4959,64 @@ pub struct AdminItemUpdate {
     pub durability: Option<Option<u32>>,
 }
 
-/// An operator's replacement of an account's equipment selection.
+/// An operator's exact setting of one owned character's upgrade levels and mastery.
 ///
-/// Carries `expected_version` for exactly the reason the in-game path does: two writers must
-/// not silently overwrite each other, and a client holding a stale version must be told.
+/// Unlike the in-game `0x0188`/`0x0189` path this moves no Pang: an operator sets the levels
+/// outright. The caller bounds `mastery` by the catalog's mastery rows; storage keeps the wire
+/// ranges the schema already enforces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AdminEquipmentUpdate {
+pub struct AdminCharacterProgressUpdate {
     /// Owning account.
     pub account_id: AccountId,
-    /// Selected owned character.
+    /// Owned character.
     pub character_id: CharacterId,
-    /// Equipped owned club set, or `None` to clear.
-    pub club_item_id: Option<InventoryItemId>,
-    /// Equipped owned ball, or `None` to clear.
-    pub ball_item_id: Option<InventoryItemId>,
-    /// The version the operator read.
-    pub expected_version: u32,
+    /// Upgrade level of each stat in [`CharacterStat`] order.
+    pub stats: [u8; CHARACTER_STAT_COUNT],
+    /// Unlocked mastery slots.
+    pub mastery: u32,
+}
+
+/// An operator's exact setting of one owned character's twelve card slots.
+///
+/// Cards move as they do in game: a card leaving a slot returns to the card inventory and a
+/// card entering one leaves it. The caller has already checked each card against its slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdminCardSlotsUpdate {
+    /// Owning account.
+    pub account_id: AccountId,
+    /// Owned character.
+    pub character_id: CharacterId,
+    /// Card catalog id per slot 1-12, zero for empty.
+    pub cards: [u32; CHARACTER_CARD_SLOTS],
+    /// Equip a card the account does not hold instead of refusing it.
+    pub grant_missing: bool,
+}
+
+/// What an [`AdminCardSlotsUpdate`] did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AdminCardSlotsResult {
+    /// Card catalog id per slot afterwards.
+    pub cards: [u32; CHARACTER_CARD_SLOTS],
+    /// Cards equipped without an owned copy, in slot order.
+    pub granted: Vec<u32>,
+    /// Cards that left a slot and went back to the card inventory, in slot order.
+    pub returned: Vec<u32>,
+}
+
+/// An operator's exact setting of one owned club set's upgrades and workshop points.
+///
+/// The caller bounds both by the catalog the way the in-game paths do. The workshop level,
+/// rank, mastery and recovery points are left as they are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdminClubProgressUpdate {
+    /// Owning account.
+    pub account_id: AccountId,
+    /// The club set's inventory row.
+    pub inventory_id: InventoryItemId,
+    /// Stat upgrades in wire stat order.
+    pub stats: [u8; CHARACTER_STAT_COUNT],
+    /// Workshop stat points in wire stat order.
+    pub workshop_stats: [i16; CHARACTER_STAT_COUNT],
 }
 
 /// Why an operator inventory or equipment write was refused.

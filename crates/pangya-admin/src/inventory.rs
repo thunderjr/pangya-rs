@@ -18,9 +18,9 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use pangya_domain::{
-    AccountId, AdminEquipmentUpdate, AdminItemGrant, AdminItemUpdate, AdminMutationError,
-    CharacterId, InventoryClass, InventoryDurability, InventoryItem, InventoryItemId, ItemKind,
-    ItemTypeId,
+    AccountId, AdminItemGrant, AdminItemUpdate, AdminMutationError, CharacterId,
+    EconomyItemSelector, EconomyOperationId, EquipmentChange, InventoryClass, InventoryDurability,
+    InventoryItem, InventoryItemId, ItemKind, ItemTypeId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,24 +89,9 @@ pub(crate) async fn grant(
     let definition = catalog
         .item_definition(item_type_id)
         .ok_or(AdminError::NotFound)?;
-    let class = match definition.kind {
-        ItemKind::ClubSet => InventoryClass::ClubSet,
-        ItemKind::Ball => InventoryClass::Ball,
-        ItemKind::Consumable => InventoryClass::Consumable,
-        ItemKind::CharacterPart => InventoryClass::CharacterPart,
-        ItemKind::Caddie => InventoryClass::Caddie,
-        ItemKind::CaddieItem => InventoryClass::CaddieItem,
-        ItemKind::Mascot => InventoryClass::Mascot,
-        ItemKind::Card => InventoryClass::Card,
-        ItemKind::Furniture => InventoryClass::Furniture,
-        ItemKind::Skin => InventoryClass::Skin,
-        ItemKind::HairStyle => InventoryClass::HairStyle,
-        ItemKind::SetItem => InventoryClass::SetItem,
-        ItemKind::AuxPart => InventoryClass::AuxPart,
-        // A character is granted through the character endpoint, which writes a different
-        // table; silently doing that here would be surprising.
-        ItemKind::Character => return Err(AdminError::Conflict("use_character_endpoint")),
-    };
+    // A character is granted through the character endpoint, which writes a different table;
+    // silently doing that here would be surprising.
+    let class = class_for(definition.kind).ok_or(AdminError::Conflict("use_character_endpoint"))?;
     let item = state
         .repository
         .grant_item(AdminItemGrant {
@@ -265,6 +250,10 @@ pub(crate) struct EquipmentBody {
 }
 
 /// `PUT /accounts/{id}/equipment`
+///
+/// Goes through the in-game equip (`EconomyRepository::equip`), so the selection, its version
+/// and `profiles.selected_character_id` move together, and each row is checked against its
+/// catalog definition the way a player's own equip is.
 pub(crate) async fn set_equipment(
     State(state): State<AdminState>,
     Operator(session): Operator,
@@ -272,25 +261,49 @@ pub(crate) async fn set_equipment(
     Json(body): Json<EquipmentBody>,
 ) -> Result<Response, AdminError> {
     let account_id = account_id(id)?;
-    let equipment = state
-        .repository
-        .set_equipment(AdminEquipmentUpdate {
+    let (Some(players), Some(catalog)) = (state.players.as_ref(), state.catalog.as_ref()) else {
+        return Err(AdminError::Conflict("game_disabled"));
+    };
+    let character_id = CharacterId::new(body.character_id)
+        .map_err(|_| AdminError::BadRequest("invalid_character_id"))?;
+    let snapshot = players.load_player_snapshot(account_id).await?;
+    let character = snapshot
+        .characters
+        .iter()
+        .find(|character| character.id == character_id)
+        .ok_or(AdminError::Conflict("not_owned"))?;
+    let selector = |item: Option<i64>| -> Result<Option<EconomyItemSelector>, AdminError> {
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let inventory_id =
+            InventoryItemId::new(item).map_err(|_| AdminError::BadRequest("invalid_item_id"))?;
+        let row = snapshot
+            .inventory
+            .iter()
+            .find(|row| row.id == inventory_id)
+            .ok_or(AdminError::Conflict("not_owned"))?;
+        let definition = catalog
+            .item_definition(row.item_type_id)
+            .ok_or(AdminError::Conflict("incompatible"))?;
+        Ok(Some(EconomyItemSelector {
+            inventory_id,
+            definition: *definition,
+        }))
+    };
+    let (equipment, _) = players
+        .equip(EquipmentChange {
             account_id,
-            character_id: CharacterId::new(body.character_id)
-                .map_err(|_| AdminError::BadRequest("invalid_character_id"))?,
-            club_item_id: body
-                .club_item_id
-                .map(InventoryItemId::new)
-                .transpose()
-                .map_err(|_| AdminError::BadRequest("invalid_item_id"))?,
-            ball_item_id: body
-                .ball_item_id
-                .map(InventoryItemId::new)
-                .transpose()
-                .map_err(|_| AdminError::BadRequest("invalid_item_id"))?,
+            operation_id: EconomyOperationId::new(uuid::Uuid::new_v4()),
+            catalog: catalog.fingerprint(),
             expected_version: body.expected_version,
+            character_id,
+            character_type_id: character.item_type_id,
+            club: selector(body.club_item_id)?,
+            ball: selector(body.ball_item_id)?,
         })
-        .await?;
+        .await?
+        .into_parts();
     audit(
         &state,
         session.account_id,
@@ -313,11 +326,32 @@ pub(crate) async fn set_equipment(
     .into_response())
 }
 
-fn account_id(value: i64) -> Result<AccountId, AdminError> {
+/// The inventory class an item of `kind` is stored under; `None` for a character, which is not
+/// an inventory row.
+pub(crate) const fn class_for(kind: ItemKind) -> Option<InventoryClass> {
+    Some(match kind {
+        ItemKind::ClubSet => InventoryClass::ClubSet,
+        ItemKind::Ball => InventoryClass::Ball,
+        ItemKind::Consumable => InventoryClass::Consumable,
+        ItemKind::CharacterPart => InventoryClass::CharacterPart,
+        ItemKind::Caddie => InventoryClass::Caddie,
+        ItemKind::CaddieItem => InventoryClass::CaddieItem,
+        ItemKind::Mascot => InventoryClass::Mascot,
+        ItemKind::Card => InventoryClass::Card,
+        ItemKind::Furniture => InventoryClass::Furniture,
+        ItemKind::Skin => InventoryClass::Skin,
+        ItemKind::HairStyle => InventoryClass::HairStyle,
+        ItemKind::SetItem => InventoryClass::SetItem,
+        ItemKind::AuxPart => InventoryClass::AuxPart,
+        ItemKind::Character => return None,
+    })
+}
+
+pub(crate) fn account_id(value: i64) -> Result<AccountId, AdminError> {
     AccountId::new(value).map_err(|_| AdminError::BadRequest("invalid_account_id"))
 }
 
-const fn class_text(value: InventoryClass) -> &'static str {
+pub(crate) const fn class_text(value: InventoryClass) -> &'static str {
     match value {
         InventoryClass::Legacy => "legacy",
         InventoryClass::ClubSet => "club_set",

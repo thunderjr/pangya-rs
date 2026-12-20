@@ -53,6 +53,7 @@ use uuid::Uuid;
 
 mod admin;
 mod boxes;
+mod builder;
 mod caddies;
 mod cards;
 mod club_sets;

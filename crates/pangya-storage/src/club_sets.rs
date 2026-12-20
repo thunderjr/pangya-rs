@@ -190,9 +190,9 @@ fn stat_at(index: i16) -> Result<CharacterStat, RepositoryError> {
         .ok_or(RepositoryError::CorruptData)
 }
 
-type ProgressRow = (i64, Vec<i16>, i16, Vec<i16>, i32, i32, i32, i32);
+pub(crate) type ProgressRow = (i64, Vec<i16>, i16, Vec<i16>, i32, i32, i32, i32);
 
-fn progress(row: ProgressRow) -> Result<ClubSetProgress, RepositoryError> {
+pub(crate) fn progress(row: ProgressRow) -> Result<ClubSetProgress, RepositoryError> {
     let (inventory_id, stats, flag, workshop_stats, mastery, recovery, level, rank) = row;
     let mut levels = [0_u8; CHARACTER_STAT_COUNT];
     let mut gains = [0_i16; CHARACTER_STAT_COUNT];
