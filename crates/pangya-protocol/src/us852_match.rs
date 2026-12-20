@@ -262,6 +262,29 @@ pub struct RetailMatchInfo {
     pub random_seed: u32,
 }
 
+/// Server `0x008d`: the time elapsed since the tournament began, in milliseconds. SuperSS
+/// `TourneyBase::sendRemainTime` (`GAME/tourney_base.cpp:2030-2043`) sends it to the player at
+/// every tournament hole start, right after the hole's weather (`0x009e`) and wind (`0x005b`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailTourneyElapsed {
+    /// Milliseconds since the tournament started.
+    pub elapsed_ms: u32,
+}
+
+impl EncodePacket for RetailTourneyElapsed {
+    const OPCODE: u16 = 0x008d;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.elapsed_ms);
+        Ok(())
+    }
+}
+
 impl EncodePacket for RetailMatchInfo {
     const OPCODE: u16 = 0x0052;
 
