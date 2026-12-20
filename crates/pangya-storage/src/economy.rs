@@ -56,14 +56,19 @@ impl PgRepository {
                 return Err(EconomyError::Invalid);
             }
         };
-        if request.quantity == 0 || matches!(request.definition.kind, ItemKind::Character) {
+        if request.quantity == 0
+            || request.pack_units == 0
+            || matches!(request.definition.kind, ItemKind::Character)
+        {
             return Err(EconomyError::Invalid);
         }
+        // Units delivered: packs bought times the units in each pack.
+        let units = request.units().ok_or(EconomyError::ArithmeticOverflow)?;
         match request.definition.stacking {
-            ItemStacking::Unique if request.quantity != 1 => return Err(EconomyError::Invalid),
+            ItemStacking::Unique if units != 1 => return Err(EconomyError::Invalid),
             ItemStacking::Unique => {}
             ItemStacking::Stackable { max_stack } => {
-                if max_stack == 0 || request.quantity > max_stack {
+                if max_stack == 0 || units > max_stack {
                     return Err(EconomyError::StackFull);
                 }
             }
@@ -145,7 +150,7 @@ impl PgRepository {
                     }
                     let after = row
                         .quantity
-                        .checked_add(i64::from(request.quantity))
+                        .checked_add(i64::from(units))
                         .ok_or(EconomyError::ArithmeticOverflow)?;
                     if after > i64::from(max_stack) {
                         return Err(EconomyError::StackFull);
@@ -168,12 +173,12 @@ impl PgRepository {
                         request.account_id.get(),
                         i64::from(request.definition.type_id.get()),
                         acquisition,
-                        i64::from(request.quantity)
+                        i64::from(units)
                     )
                     .fetch_one(&mut *transaction)
                     .await
                     .map_err(economy_db_error)?;
-                    (id, 0_i64, i64::from(request.quantity), None)
+                    (id, 0_i64, i64::from(units), None)
                 }
             }
         };
@@ -1387,7 +1392,7 @@ fn replay_purchase(
 ) -> Result<PurchaseResult, EconomyError> {
     if !same_account_command(row, request.account_id, "purchase")
         || row.request_type_id != Some(i64::from(request.definition.type_id.get()))
-        || row.request_quantity != Some(i64::from(request.quantity))
+        || row.request_quantity != request.units().map(i64::from)
     {
         return Err(EconomyError::IdempotencyDrift);
     }
@@ -1525,7 +1530,9 @@ async fn insert_purchase_operation(
     .bind(request.account_id.get())
     .bind(request.catalog.as_bytes().as_slice())
     .bind(i64::from(request.definition.type_id.get()))
-    .bind(i64::from(request.quantity))
+    // The units delivered, which the item ledger's authority trigger matches against its delta;
+    // the packs charged are already reflected in `result_pang_cost`.
+    .bind(request.units().map(i64::from))
     .bind(inventory_id)
     .bind(quantity_after)
     .bind(durability)

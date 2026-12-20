@@ -110,9 +110,22 @@ pub const CLIENT_PRICED_RECORD_BYTES: usize = CLIENT_SHOP_FLAG_OFFSET + 2;
 pub const CLIENT_UNAVAILABLE_PRICE: u32 = 10_000_000;
 /// Stack ceiling applied to client consumables.
 ///
-/// The per-item stack limit has not been located in the client records, so this is a stated
-/// server policy rather than data read from the table.
-pub const CLIENT_CONSUMABLE_MAX_STACK: u32 = 100;
+/// No client record carries a per-item stack limit. The reference server keeps a consumable's
+/// count in `WarehouseItem::c[0]`, a signed 16-bit field (SuperSS-Dev
+/// `Game Server/TYPE/pangya_game_st.h:1219`, `STDA_C_ITEM_QNTD` at `:1886`), and never caps it
+/// lower, so the stack is bounded by that width. The retail shop sells 200- and 300-unit packs
+/// (Auto Caliper, Time Booster), which any smaller ceiling would refuse outright.
+pub const CLIENT_CONSUMABLE_MAX_STACK: u32 = i16::MAX as u32;
+/// Record width of a real client `Item.iff` row: the 168-byte shared base, `tipo_item`,
+/// `mpet[40]`, `c[5]` and `point` (SuperSS-Dev `Projeto IOCP/TYPE/data_iff.h:182-190`).
+pub const CLIENT_ITEM_RECORD_BYTES: usize = 224;
+/// Byte offset of an `Item.iff` record's `c[0]`: the units one shop purchase delivers.
+///
+/// SuperSS-Dev `item_manager::initItemFromBuyItem` (`Game Server/GAME/item_manager.cpp:340-360`)
+/// treats it as the pack size: a client asking for exactly `c[0]` units is buying one pack and is
+/// charged one price. In the U.S. 851 table Auto Caliper (`0x1a000040`) carries 200 and Time
+/// Booster (`0x1a000011`) 300; ordinary consumables carry 1 or 10.
+pub const CLIENT_ITEM_PACK_QUANTITY_OFFSET: usize = 212;
 /// Byte offset of a real client `Part.iff` record's `slot[5]` stat-slot array.
 ///
 /// Five little-endian `u16`, one per stat in power, control, accuracy, spin, curve order, each
@@ -1410,6 +1423,20 @@ impl Catalog {
             .values()
             .find_map(|records| records.get(&type_id.get()))
             .is_some_and(CatalogRecord::mailable)
+    }
+
+    /// Units one shop pack of a consumable delivers (`Item.iff` `c[0]`), or `1` when the item is
+    /// sold by the unit, is not a client consumable, or the record cannot carry the field.
+    #[must_use]
+    pub fn retail_pack_quantity(&self, type_id: ItemTypeId) -> u32 {
+        self.record(CatalogKind::Consumable, type_id)
+            .filter(|record| record_width(record) == CLIENT_ITEM_RECORD_BYTES)
+            .and_then(|record| {
+                let start = CLIENT_ITEM_PACK_QUANTITY_OFFSET - (CLIENT_TYPE_ID_OFFSET + 4);
+                let bytes: [u8; 2] = record.opaque.get(start..start + 2)?.try_into().ok()?;
+                u32::try_from(i16::from_le_bytes(bytes)).ok()
+            })
+            .map_or(1, |units| units.max(1))
     }
 
     /// Returns the stat upgrade slots one worn part opens, in wire stat order.

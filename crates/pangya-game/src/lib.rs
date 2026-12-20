@@ -1711,6 +1711,16 @@ where
     /// overlay's whole purpose is to be able to offer something the client's own tables mark
     /// as unavailable. It still cannot reach a type the catalog has never heard of, so the
     /// client's data remains the outer bound on what exists.
+    /// Units one retail pack of `definition` delivers: the `Item.iff` `c[0]` pack size for a
+    /// consumable, one for everything else.
+    fn pack_units(&self, definition: &ItemDefinition) -> u32 {
+        if matches!(definition.kind, ItemKind::Consumable) {
+            self.catalog.retail_pack_quantity(definition.type_id)
+        } else {
+            1
+        }
+    }
+
     fn resolve_offer(&self, type_id: ItemTypeId) -> Option<ItemDefinition> {
         let definition = self.catalog.item_definition(type_id).copied()?;
         self.shop_overlay.borrow().resolve(definition)
@@ -4230,6 +4240,7 @@ where
                     catalog: self.catalog.fingerprint(),
                     definition,
                     quantity: request.quantity(),
+                    pack_units: 1,
                 };
                 let result =
                     timeout(economy.command_timeout, self.repository.purchase(input)).await;
@@ -12248,12 +12259,8 @@ where
         let mut pang_balance = None;
         let mut granted = Vec::with_capacity(request.items.len());
         for (line_index, item) in request.items.iter().enumerate() {
-            if item.quantity == 0 || item.quantity > economy.max_purchase_quantity {
-                tracing::debug!(
-                    stage = "quantity",
-                    quantity = item.quantity,
-                    "retail purchase refused"
-                );
+            if item.quantity == 0 {
+                tracing::debug!(stage = "quantity", quantity = 0, "retail purchase refused");
                 return self.refuse_retail_purchase(framed, account_id).await;
             }
             let Some(definition) = self.resolve_offer(ItemTypeId::new(item.item_type_id)) else {
@@ -12267,6 +12274,21 @@ where
                 );
                 return self.refuse_retail_purchase(framed, account_id).await;
             };
+            // A consumable sold in packs names its units, not its packs: Auto Caliper's 200 is
+            // one pack at one price. The purchase cap counts packs, so a bundle is not refused
+            // for being larger than the cap.
+            let Some((packs, pack_units)) =
+                retail_packs(self.pack_units(&definition), item.quantity)
+                    .filter(|(packs, _)| *packs <= economy.max_purchase_quantity)
+            else {
+                tracing::debug!(
+                    stage = "quantity",
+                    quantity = item.quantity,
+                    pack_units = self.pack_units(&definition),
+                    "retail purchase refused"
+                );
+                return self.refuse_retail_purchase(framed, account_id).await;
+            };
             // Retail balls are sold as packs: the packet quantity is the pack's displayed ball
             // count (for example 50), while the durable inventory/equipment model owns one ball
             // definition. Other kinds use the packet quantity as their purchase quantity.
@@ -12276,7 +12298,7 @@ where
             ) {
                 1
             } else {
-                item.quantity
+                packs
             };
             // These client assertions are safe to log and are indispensable when a retail row's
             // package semantics disagree with the server definition.
@@ -12335,7 +12357,7 @@ where
                     account_id,
                     operation_id,
                     &definition,
-                    committed_quantity,
+                    committed_quantity.saturating_mul(pack_units),
                 ) else {
                     tracing::debug!(
                         stage = "bundle_contents",
@@ -12410,6 +12432,7 @@ where
                     catalog: self.catalog.fingerprint(),
                     definition,
                     quantity: committed_quantity,
+                    pack_units,
                 }),
             )
             .await;
@@ -18215,6 +18238,26 @@ fn unix_seconds(time: SystemTime) -> u32 {
         })
 }
 
+/// Splits a retail shop quantity into packs charged and units per pack.
+///
+/// The client asks for units. A consumable whose `Item.iff` `c[0]` is above one is sold in
+/// packs of that many units, and the reference charges the price once per pack
+/// (SuperSS-Dev `item_manager::initItemFromBuyItem`, `Game Server/GAME/item_manager.cpp:340-360`,
+/// checked against `price * qntd` in `channel::requestBuyItemShop`, `channel.cpp:5902`). A
+/// quantity that is not a whole number of packs is refused.
+#[must_use]
+pub(crate) fn retail_packs(pack_units: u32, quantity: u32) -> Option<(u32, u32)> {
+    if quantity == 0 {
+        return None;
+    }
+    if pack_units <= 1 {
+        return Some((quantity, 1));
+    }
+    quantity
+        .is_multiple_of(pack_units)
+        .then_some((quantity / pack_units, pack_units))
+}
+
 /// Derives a stable economy operation key for one retail purchase line.
 ///
 /// The retail purchase packet carries no application operation identifier. The connection loop
@@ -18708,6 +18751,25 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn retail_packs_charges_a_200_and_300_unit_bundle_as_one_pack() {
+        assert_eq!(retail_packs(200, 200), Some((1, 200)));
+        assert_eq!(retail_packs(300, 300), Some((1, 300)));
+    }
+
+    #[test]
+    fn retail_packs_sells_unit_items_by_the_unit() {
+        assert_eq!(retail_packs(1, 99), Some((99, 1)));
+        assert_eq!(retail_packs(0, 99), Some((99, 1)));
+    }
+
+    #[test]
+    fn retail_packs_refuses_a_partial_pack_or_nothing() {
+        assert_eq!(retail_packs(200, 250), None);
+        assert_eq!(retail_packs(200, 0), None);
+        assert_eq!(retail_packs(200, 400), Some((2, 200)));
+    }
 
     fn hole_wind_bytes(seed: pangya_domain::MatchSeed, hole: u8) -> Vec<u8> {
         encode_packet_payload(
