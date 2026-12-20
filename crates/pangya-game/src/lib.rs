@@ -935,6 +935,9 @@ struct ConnectionMatchContext {
     /// A tournament card's game data, held from the start until the client sends its
     /// equipment (`0x000c`), as SuperSS's `room::startGame` does.
     tourney_intro: Option<(Vec<MemberSnapshot>, RetailHoleIntro)>,
+    /// A tournament hole's weather, wind and elapsed time went out when its client reported
+    /// the hole (`0x001a`), so its load-finished `0x0011` only starts it.
+    tourney_hole_told: bool,
     /// Weather and wind for the hole being loaded, withheld until the room actor hands out
     /// the first turn.
     ///
@@ -6833,23 +6836,17 @@ where
                         && state == GameState::InMatchLoading
                     {
                         let connection = u32::try_from(connection_id.get()).unwrap_or(0);
+                        if match_context.tourney.is_some() {
+                            self.start_tourney_hole(framed, match_context, connection)
+                                .await?;
+                            return Ok(RoomEventEffect::EnterMatch);
+                        }
                         if let Some(atmosphere) = match_context.atmosphere {
                             self.send_retail_hole_atmosphere(
                                 framed,
                                 atmosphere,
                                 match_context.solo_hole,
                                 match_context.live,
-                            )
-                            .await?;
-                        }
-                        // A tournament hole also tells the player how long the tournament has run (SuperSS
-                        // `TourneyBase::requestInitHole` → `sendRemainTime`, `tourney_base.cpp:226-232`).
-                        if let Some(card) = match_context.tourney {
-                            self.send(
-                                framed,
-                                &RetailTourneyElapsed {
-                                    elapsed_ms: card.elapsed_ms(),
-                                },
                             )
                             .await?;
                         }
@@ -8604,6 +8601,61 @@ where
         })
     }
 
+    /// Tells a tournament player the hole's weather, wind and how long the tournament has run,
+    /// as SuperSS and luismk answer the client's hole report (`0x001a`):
+    /// `TourneyBase::requestInitHole` (`GAME/tourney_base.cpp:211-232`), luismk
+    /// `TourneyBase.cs:172-190`.
+    async fn tell_tourney_hole(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+    ) -> Result<(), GameRuntimeError> {
+        let Some(card) = match_context.tourney else {
+            return Ok(());
+        };
+        if let Some(atmosphere) = match_context.atmosphere {
+            self.send_retail_hole_atmosphere(
+                framed,
+                atmosphere,
+                match_context.solo_hole,
+                match_context.live,
+            )
+            .await?;
+        }
+        self.send(
+            framed,
+            &RetailTourneyElapsed {
+                elapsed_ms: card.elapsed_ms(),
+            },
+        )
+        .await?;
+        match_context.tourney_hole_told = true;
+        Ok(())
+    }
+
+    /// Starts a loaded tournament hole: only `0x0053`, the player's own, as SuperSS's
+    /// `TourneyBase::requestFinishLoadHole` (`tourney_base.cpp:271-275`) and luismk
+    /// (`TourneyBase.cs:236-240`) send it. Neither sends the versus rate tables (`0x0115`).
+    async fn start_tourney_hole(
+        &self,
+        framed: &mut Framed<TcpStream, FrameCodec>,
+        match_context: &mut ConnectionMatchContext,
+        connection: u32,
+    ) -> Result<(), GameRuntimeError> {
+        if !std::mem::take(&mut match_context.tourney_hole_told) {
+            // The client did not report the hole first; tell it now.
+            self.tell_tourney_hole(framed, match_context).await?;
+            match_context.tourney_hole_told = false;
+        }
+        self.send(
+            framed,
+            &RetailPlayerStartHole {
+                connection_id: connection,
+            },
+        )
+        .await
+    }
+
     /// Sends a solo card's game data and keeps its hole atmosphere for the first hole.
     async fn send_retail_card_intro(
         &self,
@@ -9680,6 +9732,14 @@ where
                 .start_retail_tourney(identity, snapshot.summary().profile())
                 .await;
         }
+        // A tournament hole's conditions answer the client's own report of it.
+        if matches!(state, GameState::InMatchLoading | GameState::InMatch)
+            && opcode == <RetailHoleInfo as DecodePacket>::OPCODE
+            && match_context.tourney.is_some()
+            && !match_context.tourney_hole_told
+        {
+            self.tell_tourney_hole(framed, match_context).await?;
+        }
         // A tournament card's game data goes out once the client sends the equipment it takes
         // into the hole, as SuperSS's `room::startGame` does on `0x000c` (`room.cpp:3239`,
         // `:5002-5015`).
@@ -9852,6 +9912,12 @@ where
             // with no hole waiting (a repeat) changes nothing.
             (GameState::InMatch, RETAIL_C2S_HOLE_LOAD_FINISHED) => {
                 if std::mem::take(&mut match_context.solo_intro_pending) {
+                    if match_context.tourney.is_some() {
+                        let connection = u32::try_from(identity.connection_id.get()).unwrap_or(0);
+                        self.start_tourney_hole(framed, match_context, connection)
+                            .await?;
+                        return Ok(state);
+                    }
                     // Each hole of the card draws its own wind (`retail_hole_wind`).
                     if let Some(atmosphere) = match_context.atmosphere {
                         self.send_retail_hole_atmosphere(
@@ -9859,17 +9925,6 @@ where
                             atmosphere,
                             match_context.solo_hole,
                             match_context.live,
-                        )
-                        .await?;
-                    }
-                    // A tournament hole also tells the player how long the tournament has run (SuperSS
-                    // `TourneyBase::requestInitHole` → `sendRemainTime`, `tourney_base.cpp:226-232`).
-                    if let Some(card) = match_context.tourney {
-                        self.send(
-                            framed,
-                            &RetailTourneyElapsed {
-                                elapsed_ms: card.elapsed_ms(),
-                            },
                         )
                         .await?;
                     }

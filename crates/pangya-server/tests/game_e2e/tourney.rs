@@ -112,10 +112,10 @@ async fn start_tourney(players: &mut [Player]) {
         send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
         // Weather, wind, the tournament's elapsed time (`0x008d`, SuperSS `sendRemainTime`),
         // then the shooter and the rate tables.
-        let intro = receive_opcodes(&mut player.stream, player.key, 7).await;
+        let intro = receive_opcodes(&mut player.stream, player.key, 4).await;
         assert_eq!(
             intro,
-            [0x009e, 0x005b, 0x008d, 0x0053, 0x0115, 0x0115, 0x0115],
+            [0x009e, 0x005b, 0x008d, 0x0053],
             "each card's own hole intro"
         );
     }
@@ -482,12 +482,21 @@ async fn game_retail_tournament_starts_alone_from_room_chat(pool: PgPool) {
         opcodes.contains(&0x0076) && opcodes.contains(&0x0052),
         "the card is introduced: {opcodes:04x?}"
     );
-    send_packet(&mut player.stream, player.key, 5, 0x0011, &[]).await;
+    // As SuperSS and luismk do, the hole's report (`0x001a`) is answered with its weather,
+    // wind and the elapsed time, and the load's end (`0x0011`) with the start alone: no
+    // versus rate tables.
+    let mut hole_info = vec![1_u8];
+    hole_info.extend_from_slice(&[0; 8]);
+    hole_info.push(4);
+    for axis in [10.0_f32, 20.0, 110.0, 220.0] {
+        hole_info.extend_from_slice(&axis.to_le_bytes());
+    }
+    send_packet(&mut player.stream, player.key, 5, 0x001a, &hole_info).await;
+    let told = drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
+    assert_eq!(told, [0x009e, 0x005b, 0x008d], "the hole's conditions");
+    send_packet(&mut player.stream, player.key, 6, 0x0011, &[]).await;
     let intro = drain_available(&mut player.stream, player.key, Duration::from_millis(1200)).await;
-    assert_eq!(
-        intro,
-        [0x009e, 0x005b, 0x008d, 0x0053, 0x0115, 0x0115, 0x0115]
-    );
+    assert_eq!(intro, [0x0053], "the hole starts");
 
     let frames = play_hole(player, 9).await;
     assert_eq!(
