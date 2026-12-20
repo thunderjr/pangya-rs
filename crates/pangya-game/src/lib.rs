@@ -845,6 +845,11 @@ pub struct GameRuntimeConfig {
     /// works around it by showing a visual bot in the roster (`GAME/room.cpp:1331-1440`,
     /// `:3559-3563`, `:5941-5943`). Off by default.
     pub allow_solo_tourney: bool,
+    /// The players' clock, in minutes from UTC. SuperSS stamps a game's start with the
+    /// server's local time (`Game::initGameTime`, `GAME/game.cpp:1012-1013`), and a
+    /// tournament client measures its clock against its own: a start stamped in another zone
+    /// reads as hours ago or ahead, and the tournament is over the moment the hole opens.
+    pub client_utc_offset_minutes: i16,
 }
 
 impl Default for GameRuntimeConfig {
@@ -861,6 +866,7 @@ impl Default for GameRuntimeConfig {
             retail_bootstrap: false,
             retail_rewards: None,
             allow_solo_tourney: false,
+            client_utc_offset_minutes: 0,
         }
     }
 }
@@ -8497,7 +8503,9 @@ where
         let seats: Vec<_> = roster
             .iter()
             .enumerate()
-            .map(|(slot, member)| retail_match_player(slot, member))
+            .map(|(slot, member)| {
+                retail_match_player(slot, member, self.config.client_utc_offset_minutes)
+            })
             .collect();
         tracing::info!(players = seats.len(), "retail match roster");
         // The frame's first byte is the room's game type, and the client plays the hole as
@@ -8509,7 +8517,7 @@ where
             self.send(
                 framed,
                 &RetailMatchStart::TimeOnly {
-                    start_time: retail_now(),
+                    start_time: retail_now(self.config.client_utc_offset_minutes),
                 },
             )
             .await?;
@@ -17255,7 +17263,7 @@ where
                 mascot,
                 club_set_iff_id: club_set_iff_id(snapshot),
             },
-            server_time: retail_now(),
+            server_time: retail_now(self.config.client_utc_offset_minutes),
             disabled_features: HandoverReply::DEFAULT_DISABLED_FEATURES,
         };
         self.send(framed, &reply).await?;
@@ -18120,12 +18128,14 @@ fn club_set_iff_id(snapshot: &PlayerSnapshot) -> u32 {
 /// Anything the clock cannot supply packs as the Unix epoch rather than as zeros: a zeroed
 /// block names no date — month zero and day zero exist on no calendar — and the client cannot
 /// convert one back into a time.
-fn retail_now() -> [u8; 16] {
+fn retail_now(utc_offset_minutes: i16) -> [u8; 16] {
     let since_epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     packed_system_time(
-        i64::try_from(since_epoch.as_secs()).unwrap_or(0),
+        i64::try_from(since_epoch.as_secs())
+            .unwrap_or(0)
+            .saturating_add(i64::from(utc_offset_minutes) * 60),
         u16::try_from(since_epoch.subsec_millis()).unwrap_or(0),
     )
 }
@@ -18158,9 +18168,13 @@ fn retail_character_from_snapshot(
     })
 }
 
-fn retail_match_player(slot: usize, member: &MemberSnapshot) -> RetailMatchPlayer {
+fn retail_match_player(
+    slot: usize,
+    member: &MemberSnapshot,
+    utc_offset_minutes: i16,
+) -> RetailMatchPlayer {
     let card = member.card();
-    let start_time = retail_now();
+    let start_time = retail_now(utc_offset_minutes);
     RetailMatchPlayer {
         slot: u16::try_from(slot.saturating_add(1)).unwrap_or(u16::MAX),
         player: RetailPlayerData {

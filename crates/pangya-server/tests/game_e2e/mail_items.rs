@@ -146,6 +146,7 @@ async fn game_retail_letter_attaches_owned_mailable_items(pool: PgPool) {
                 retail_bootstrap: true,
                 retail_rewards: None,
                 allow_solo_tourney: false,
+                client_utc_offset_minutes: 0,
             },
             Arc::new(M2Metrics::default()),
         )
