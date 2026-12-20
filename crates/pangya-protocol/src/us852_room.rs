@@ -1768,6 +1768,29 @@ pub enum RetailEquipmentAnnounce {
     },
 }
 
+/// Server `0x004b` refusing a lobby/room equipment change (`0x000b`/`0x000c`): only the
+/// non-zero error word, as SuperSS `packet_func::pacote04B` writes it when `error != 0`
+/// (`PACKET/packet_func_sv.cpp`, sent from `channel::requestChangePlayerItemChannel`'s catch).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetailEquipmentAnnounceRefused {
+    /// SuperSS sends 1 ("unknown error") for anything that is not a channel error code.
+    pub error: u32,
+}
+
+impl EncodePacket for RetailEquipmentAnnounceRefused {
+    const OPCODE: u16 = 0x004b;
+
+    fn encode(
+        &self,
+        writer: &mut PacketWriter,
+        profile: &CompatibilityProfile,
+    ) -> Result<(), PacketEncodeError> {
+        check_encode_profile(profile)?;
+        writer.u32_le(self.error);
+        Ok(())
+    }
+}
+
 impl EncodePacket for RetailEquipmentAnnounce {
     const OPCODE: u16 = 0x004b;
 

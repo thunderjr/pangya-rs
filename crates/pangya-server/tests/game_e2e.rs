@@ -7500,6 +7500,19 @@ async fn game_retail_room_equipment_changes_are_exactly_broadcast_and_replayed(p
         owner_alt_character
     );
 
+    // A lobby change the server refuses (a character the player doesn't own) is answered
+    // with SuperSS's error 0x004b and the session stays up: it used to disconnect the
+    // player, crashing the client on the start screen.
+    let _ = drain_available(&mut host, host_key, Duration::from_millis(300)).await;
+    let mut refused_change = vec![4];
+    refused_change.extend_from_slice(&0x7fff_fff0_u32.to_le_bytes());
+    send_packet(&mut host, host_key, 3, 0x000b, &refused_change).await;
+    let (opcode, body) = receive_packet(&mut host, host_key).await;
+    assert_eq!(
+        (opcode, body.as_slice()),
+        (0x004b, &1_u32.to_le_bytes()[..])
+    );
+
     let mut create = PacketWriter::default();
     create.u8(0);
     create.u32_le(30_000);
@@ -8148,8 +8161,9 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
         );
     }
 
-    // Malformed payloads are rejected on the encrypted transport; neither client is left with a
-    // silent parser gap. A fresh pre-auth socket also proves social packets are out-of-state.
+    // A malformed chat line is dropped without a broadcast, and the session stays up: closing
+    // it crashed the real client. A fresh pre-auth socket still proves social packets are
+    // out-of-state.
     send_packet(
         &mut first,
         first_key,
@@ -8158,7 +8172,13 @@ async fn game_retail_social_is_encrypted_multiclient_and_exactly_fanned_out(pool
         &[0],
     )
     .await;
-    assert_closed(&mut first).await;
+    let mut probe = [0_u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), first.read(&mut probe))
+            .await
+            .is_err(),
+        "a malformed chat line is neither answered nor broadcast, and does not close the session"
+    );
     let (mut pre_auth, pre_auth_key) = connect_game_retail(address).await;
     send_packet(
         &mut pre_auth,
@@ -8605,6 +8625,22 @@ async fn game_retail_rooms_create_join_and_leave_over_tcp(pool: PgPool) {
             .count(),
         1,
         "the session survives refused kicks"
+    );
+
+    // A room chat line that doesn't decode, or that names another player, is dropped: the
+    // client crashed when such a line closed its session.
+    send_packet(&mut host, host_key, 10, 0x0003, &[0xff]).await;
+    let mut foreign = pangya_protocol::PacketWriter::default();
+    foreign.u16_le(5);
+    foreign.bytes(b"Other");
+    foreign.u16_le(2);
+    foreign.bytes(b"hi");
+    send_packet(&mut host, host_key, 10, 0x0003, &foreign.into_inner()).await;
+    send_packet(&mut host, host_key, 10, 0x001c, &[0, 0]).await;
+    let after_bad_chat = receive_frames_with(&mut host, host_key, &[0x0048]).await;
+    assert!(
+        after_bad_chat.iter().any(|(opcode, _)| *opcode == 0x0048),
+        "the session survives a bad chat line"
     );
 
     // Repeat-hole has no authoritative semantics in the vendored references. It is a safe
