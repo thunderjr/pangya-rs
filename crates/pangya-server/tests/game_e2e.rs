@@ -12887,6 +12887,7 @@ async fn game_retail_caddie_parts_and_holiday_equip(pool: PgPool) {
                 login_bonus: None,
                 retail_bootstrap: true,
                 retail_rewards: None,
+                allow_solo_tourney: false,
             },
             Arc::new(M2Metrics::default()),
         )
